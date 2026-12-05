@@ -1,0 +1,6 @@
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
+pyqtgraph==0.14.0
+numpy==2.5.5
+pyserial==3.5
+colorama==0.4.6

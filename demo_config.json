@@ -1,0 +1,251 @@
+{
+  "version": 1,
+  "channel_count": 18,
+  "channel_names": [
+    "theta1",
+    "theta2",
+    "phi",
+    "F_L",
+    "L",
+    "tau1",
+    "tau2",
+    "L_des",
+    "leg_swing_torque",
+    "Now_Omega",
+    "Now_Hub_Torque",
+    "tau_w",
+    "Pitch",
+    "Temp",
+    "I14",
+    "Roll",
+    "Yaw",
+    "I17",
+    "CH19",
+    "CH20",
+    "CH21",
+    "CH22",
+    "CH23",
+    "CH24",
+    "CH25",
+    "CH26",
+    "CH27",
+    "CH28",
+    "CH29",
+    "CH30",
+    "CH31",
+    "CH32"
+  ],
+  "visible": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+  ],
+  "panels": [
+    {
+      "title": "关节角/力矩",
+      "channels": [
+        0,
+        1,
+        5,
+        6
+      ],
+      "auto_y": true,
+      "follow": true,
+      "readout": true,
+      "crosshair": true
+    },
+    {
+      "title": "腿长/摆腿",
+      "channels": [
+        3,
+        4,
+        7,
+        8
+      ],
+      "auto_y": true,
+      "follow": true,
+      "readout": true,
+      "crosshair": true
+    },
+    {
+      "title": "轮毂/偏航",
+      "channels": [
+        2,
+        9,
+        10,
+        11
+      ],
+      "auto_y": true,
+      "follow": true,
+      "readout": true,
+      "crosshair": true
+    },
+    {
+      "title": "姿态/温度",
+      "channels": [
+        12,
+        13,
+        14,
+        15,
+        16,
+        17
+      ],
+      "auto_y": true,
+      "follow": true,
+      "readout": true,
+      "crosshair": true
+    }
+  ],
+  "workspaces": [
+    {
+      "name": "腿部总览",
+      "panels": [
+        {
+          "title": "关节角/力矩",
+          "channels": [
+            0,
+            1,
+            5,
+            6
+          ],
+          "auto_y": true,
+          "follow": true,
+          "readout": true,
+          "crosshair": true
+        },
+        {
+          "title": "腿长/摆腿",
+          "channels": [
+            3,
+            4,
+            7,
+            8
+          ],
+          "auto_y": true,
+          "follow": true,
+          "readout": true,
+          "crosshair": true
+        },
+        {
+          "title": "轮毂/偏航",
+          "channels": [
+            2,
+            9,
+            10,
+            11
+          ],
+          "auto_y": true,
+          "follow": true,
+          "readout": true,
+          "crosshair": true
+        },
+        {
+          "title": "姿态/温度",
+          "channels": [
+            12,
+            13,
+            14,
+            15,
+            16,
+            17
+          ],
+          "auto_y": true,
+          "follow": true,
+          "readout": true,
+          "crosshair": true
+        }
+      ]
+    },
+    {
+      "name": "姿态聚焦",
+      "panels": [
+        {
+          "title": "姿态/温度",
+          "channels": [
+            12,
+            13,
+            14,
+            15,
+            16,
+            17
+          ],
+          "auto_y": true,
+          "follow": true,
+          "readout": true,
+          "crosshair": true
+        },
+        {
+          "title": "轮毂/偏航",
+          "channels": [
+            2,
+            9,
+            10,
+            11
+          ],
+          "auto_y": true,
+          "follow": true,
+          "readout": true,
+          "crosshair": true
+        }
+      ]
+    }
+  ],
+  "current_workspace": 0,
+  "window_s": 10.0,
+  "history_s": 120.0,
+  "protocol": "JustFloat",
+  "baud": "115200",
+  "raw_mode": "HEX",
+  "raw_ts": true,
+  "markers": [
+    {
+      "t": 0.5,
+      "label": "起点",
+      "visible": true
+    },
+    {
+      "t": 2.0,
+      "label": "A 点",
+      "visible": true
+    }
+  ],
+  "show_markers": true,
+  "show_marker_labels": true,
+  "snap_enabled": true,
+  "snap_px": 14,
+  "snap_near_point": true,
+  "snap_mode": "point",
+  "auto_unfollow_zoom": true,
+  "auto_unfollow_drag": true,
+  "save_history": true,
+  "port": ""
+}

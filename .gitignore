@@ -1,0 +1,31 @@
+# runtime / local deps
+.deps/
+.wheels/
+.piptmp/
+__pycache__/
+*.pyc
+
+# user configuration
+infinilog_config.json
+test_config.json
+
+# generated screenshots
+screenshot_win.png
+no_data.png
+
+# diagnostics / scratch
+infinilog_crash.log
+crop_readout.png
+history_test.json
+crash_test*.json
+
+# saved waveform history
+infinilog_history.npz
+*_history.npz
+
+# packaging
+.buildtools/
+build/
+dist/
+*.spec
+*_history.bak.npz

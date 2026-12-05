@@ -1,0 +1,4035 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+INFINILOG — 高性能串口示波器 / 串口助手（PySide6 + pyqtgraph）
+
+功能：
+  * JustFloat / FireWater / RawData 三种协议
+  * 多通道实时波形，通道数据面板在右侧（类似 VOFA+）
+  * 多个波形窗口（2×2 网格），每个窗口独立选择通道、独立缩放/拖动
+  * 通道临时重命名、显示/隐藏，配置自动保存到 infinilog_config.json
+  * 原始数据 HEX / ASCII 查看，文本 / HEX 发送
+  * 9600 ~ 2 Mbps 常用波特率，数据位/校验/停止位/流控可配
+  * 内置演示数据，不接硬件也能看效果
+
+运行：
+  python infinilog.py
+  python infinilog.py --demo
+  python infinilog.py --demo --screenshot shot.png
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import traceback
+from collections import deque
+from typing import Optional
+
+# ----------------------------------------------------------------------------
+# 本地依赖目录（pip install --target .deps ...）
+# ----------------------------------------------------------------------------
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_FROZEN = bool(getattr(sys, "frozen", False))
+if _FROZEN:
+    _HERE = os.path.dirname(os.path.abspath(sys.executable))
+_DEPS = os.path.join(_HERE, ".deps")
+if not _FROZEN and os.path.isdir(_DEPS):
+    sys.path.insert(0, _DEPS)
+
+try:
+    import numpy as np
+    import serial
+    from serial.tools import list_ports
+    import pyqtgraph as pg
+    from PySide6 import QtCore, QtGui, QtWidgets
+except ImportError as exc:  # pragma: no cover
+    sys.stderr.write(
+        "\n缺少依赖：%s\n"
+        "请在当前目录执行：\n"
+        "  python bootstrap_deps.py\n\n"
+        % exc
+    )
+    raise
+
+
+# ----------------------------------------------------------------------------
+# 常量
+# ----------------------------------------------------------------------------
+APP_NAME = "INFINILOG"
+BAUD_RATES = [
+    "9600", "19200", "38400", "57600", "115200",
+    "230400", "460800", "921600", "1000000", "2000000",
+]
+PROTOCOLS = ["JustFloat", "FireWater", "RawData"]
+JF_TAIL = b"\x00\x00\x80\x7f"
+MAX_CHANNELS = 32
+CAPACITY = 600000
+PLOT_INTERVAL_MS = 40
+RAW_DISPLAY_BYTES = 4096
+RAW_BUFFER_LIMIT = 262144
+CONFIG_PATH = os.path.join(_HERE, "infinilog_config.json")
+HISTORY_PATH = os.path.join(_HERE, "infinilog_history.npz")
+CRASH_LOG = os.path.join(_HERE, "infinilog_crash.log")
+ICON_PATH = os.path.join(_HERE, "INFINILOG.ico")
+CHANNEL_MIME = "application/x-infinilog-channel"
+COLORS = [
+    "#ff4d4f", "#00d4ff", "#ffd166", "#52c41a", "#ff4dd2", "#ff9f43",
+    "#4d8dff", "#e6edf3", "#b388ff", "#00e5a0", "#ff7a00", "#7cf5ff",
+    "#f759ab", "#95de64", "#ffc53d", "#40a9ff", "#ff85c0", "#d3adf7",
+]
+
+
+def fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
+def channel_color(index: int) -> str:
+    return COLORS[index % len(COLORS)]
+
+
+def ignore_auto_range(item) -> None:
+    """让十字线/文本/标记不参与 pyqtgraph 的自动缩放。"""
+    try:
+        item.dataBounds = lambda *args, **kwargs: None
+    except Exception:
+        pass
+
+
+def load_config(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_config(path: str, data: dict) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+# ----------------------------------------------------------------------------
+# 协议解析
+# ----------------------------------------------------------------------------
+class ParserBase:
+    name = "Base"
+
+    def __init__(self, max_channels: int = MAX_CHANNELS):
+        self.max_channels = max_channels
+        self.buf = bytearray()
+        self.frames = 0
+        self.resyncs = 0
+        self.channels = 0
+
+    def feed(self, data: bytes) -> list[np.ndarray]:
+        raise NotImplementedError
+
+
+class JustFloatParser(ParserBase):
+    name = "JustFloat"
+
+    def __init__(self, max_channels: int = MAX_CHANNELS):
+        super().__init__(max_channels=max_channels)
+        self._candidate_n = 0
+        self._stable = 0
+
+    def feed(self, data: bytes) -> list[np.ndarray]:
+        self.buf.extend(data)
+        if len(self.buf) > 2_000_000:
+            del self.buf[:-1_000_000]
+
+        out: list[np.ndarray] = []
+        pos = 0
+        while True:
+            idx = self.buf.find(JF_TAIL, pos)
+            if idx < 0:
+                break
+            frame = self.buf[pos:idx]
+            pos = idx + len(JF_TAIL)
+            if len(frame) < 4 or len(frame) % 4 != 0:
+                self.resyncs += 1
+                continue
+            n = len(frame) // 4
+            if n < 1 or n > self.max_channels:
+                self.resyncs += 1
+                continue
+            arr = np.frombuffer(bytes(frame), dtype="<f4").astype(np.float32, copy=True)
+            if not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > 1e12:
+                self.resyncs += 1
+                continue
+            # 连接/重连时第一包可能是从半帧开始的残帧；
+            # 连续两帧通道数一致才认可，避免一次截断把通道数永久加多。
+            if n != self._candidate_n:
+                self._candidate_n = n
+                self._stable = 1
+            else:
+                self._stable += 1
+            if self._stable < 2:
+                continue
+            self.channels = n
+            self.frames += 1
+            out.append(arr)
+
+        if pos:
+            del self.buf[:pos]
+        return out
+
+
+class FireWaterParser(ParserBase):
+    name = "FireWater"
+
+    def feed(self, data: bytes) -> list[np.ndarray]:
+        self.buf.extend(data)
+        if len(self.buf) > 2_000_000:
+            del self.buf[:-1_000_000]
+
+        out: list[np.ndarray] = []
+        while True:
+            idx = self.buf.find(b"\n")
+            if idx < 0:
+                break
+            line = bytes(self.buf[:idx]).strip()
+            del self.buf[: idx + 1]
+            if not line:
+                continue
+            text = line.decode("utf-8", "replace").strip()
+            if not text:
+                continue
+            values: list[float] = []
+            for token in re.split(r"[,;\s]+", text):
+                if not token:
+                    continue
+                if ":" in token:
+                    token = token.rsplit(":", 1)[-1]
+                try:
+                    values.append(float(token))
+                except ValueError:
+                    continue
+            if not values:
+                continue
+            if len(values) > self.max_channels:
+                values = values[: self.max_channels]
+            self.channels = max(self.channels, len(values))
+            self.frames += 1
+            out.append(np.asarray(values, dtype=np.float32))
+        return out
+
+
+class RawParser(ParserBase):
+    name = "RawData"
+
+    def feed(self, data: bytes) -> list[np.ndarray]:
+        return []
+
+
+def make_parser(name: str) -> ParserBase:
+    return {
+        "JustFloat": JustFloatParser,
+        "FireWater": FireWaterParser,
+        "RawData": RawParser,
+    }.get(name, JustFloatParser)()
+
+
+# ----------------------------------------------------------------------------
+# 环形缓冲
+# ----------------------------------------------------------------------------
+class ChannelBuffer:
+    """
+    线性缓冲 + 满时批量丢弃最旧数据（每次丢 10%）。
+    好处：snapshot_range 可以直接二分查找，不需要每次生成环形索引；
+    600000 点 @1 kHz ≈ 10 分钟历史。
+    """
+
+    def __init__(self, channels: int = 1, capacity: int = CAPACITY):
+        self.capacity = capacity
+        self.channels = 0
+        self.data: Optional[np.ndarray] = None
+        self.ts: Optional[np.ndarray] = None
+        self.count = 0
+        self.lock = threading.Lock()
+        self.reset(channels)
+
+    def reset(self, channels: Optional[int] = None) -> None:
+        with self.lock:
+            if channels is not None:
+                self.channels = max(1, min(int(channels), MAX_CHANNELS))
+            self.channels = max(1, self.channels)
+            self.data = np.full((self.channels, self.capacity), np.nan, dtype=np.float32)
+            self.ts = np.zeros(self.capacity, dtype=np.float64)
+            self.count = 0
+
+    def ensure_channels(self, channels: int) -> None:
+        """只增不减：保留已有历史，新通道填 NaN。"""
+        channels = max(1, min(int(channels), MAX_CHANNELS))
+        with self.lock:
+            if channels <= self.channels:
+                return
+            old = self.data
+            new = np.full((channels, self.capacity), np.nan, dtype=np.float32)
+            if old is not None:
+                new[: self.channels, :] = old
+            self.data = new
+            self.channels = channels
+
+    def resize_channels(self, channels: int) -> None:
+        """连接后稳定检测到更少通道时，缩列并保留能对上的旧历史。"""
+        channels = max(1, min(int(channels), MAX_CHANNELS))
+        with self.lock:
+            if channels == self.channels:
+                return
+            old = self.data
+            new = np.full((channels, self.capacity), np.nan, dtype=np.float32)
+            m = min(channels, self.channels)
+            if old is not None and self.count > 0:
+                new[:m, : self.count] = old[:m, : self.count]
+            self.data = new
+            self.channels = channels
+
+    def append(self, frame: np.ndarray, t: float) -> None:
+        n = int(frame.size)
+        if n <= 0:
+            return
+        if n > self.channels:
+            self.ensure_channels(n)
+        with self.lock:
+            if self.data is None:
+                return
+            if frame.size < self.channels:
+                frame = np.pad(frame, (0, self.channels - frame.size), constant_values=np.nan)
+            elif frame.size > self.channels:
+                frame = frame[: self.channels]
+            if self.count >= self.capacity:
+                drop = max(1, self.capacity // 10)
+                keep = self.capacity - drop
+                self.data[:, :keep] = self.data[:, drop:]
+                self.ts[:keep] = self.ts[drop:]
+                self.count = keep
+            i = self.count
+            self.data[:, i] = frame
+            self.ts[i] = t
+            self.count += 1
+
+    def latest_ts(self) -> Optional[float]:
+        with self.lock:
+            if self.count < 1 or self.ts is None:
+                return None
+            return float(self.ts[self.count - 1])
+
+    def export(self):
+        with self.lock:
+            if self.count < 1 or self.data is None or self.ts is None:
+                return None, None
+            n = self.count
+            return self.ts[:n].copy(), self.data[:, :n].copy()
+
+    def load(self, ts: np.ndarray, data: np.ndarray) -> None:
+        if ts is None or data is None:
+            return
+        n = min(len(ts), data.shape[1], self.capacity)
+        if n < 1:
+            return
+        ts = np.asarray(ts, dtype=np.float64)[-n:]
+        data = np.asarray(data, dtype=np.float32)[:, -n:]
+        with self.lock:
+            if data.shape[0] > self.channels:
+                self.channels = min(MAX_CHANNELS, data.shape[0])
+                self.data = np.full((self.channels, self.capacity), np.nan, dtype=np.float32)
+            if self.data is None:
+                self.data = np.full((self.channels, self.capacity), np.nan, dtype=np.float32)
+            if self.ts is None:
+                self.ts = np.zeros(self.capacity, dtype=np.float64)
+            self.data[:, :n] = np.nan
+            m = min(self.channels, data.shape[0])
+            self.data[:m, :n] = data[:m, :]
+            self.ts[:n] = ts
+            self.count = n
+
+    def latest(self):
+        with self.lock:
+            if self.count < 1 or self.data is None or self.ts is None:
+                return None, None
+            i = self.count - 1
+            return float(self.ts[i]), self.data[:, i].copy()
+
+    def snapshot_range(self, t0: float, t1: float, max_points: int = 12000):
+        with self.lock:
+            n = self.count
+            if n < 1 or self.data is None or self.ts is None:
+                return None, None
+            ts = self.ts[:n]
+            data = self.data[:, :n]
+            k0 = int(np.searchsorted(ts, float(t0), side="left"))
+            k1 = int(np.searchsorted(ts, float(t1), side="right"))
+            if k1 - k0 < 2:
+                return None, None
+            ts = ts[k0:k1]
+            data = data[:, k0:k1]
+            if ts.size > max_points:
+                step = int(math.ceil(ts.size / max_points))
+                ts = ts[::step]
+                data = data[:, ::step]
+            return ts.copy(), data.copy()
+
+    def snapshot(self, window_s: float, max_points: int = 20000):
+        with self.lock:
+            if self.count < 1 or self.ts is None:
+                return None, None
+            t1 = float(self.ts[self.count - 1])
+        return self.snapshot_range(t1 - float(window_s), t1, max_points)
+
+
+# ----------------------------------------------------------------------------
+# 数据源线程
+# ----------------------------------------------------------------------------
+class BaseSource(QtCore.QThread):
+    error = QtCore.Signal(str)
+    closed = QtCore.Signal()
+    channels_changed = QtCore.Signal(int)
+
+    def __init__(self, buffer: ChannelBuffer):
+        super().__init__()
+        self.buffer = buffer
+        self.running = True
+        self.rx_bytes = 0
+        self.tx_bytes = 0
+        self.frames = 0
+        self.paused = False
+        self.dropped_frames = 0
+        self.dropped_bytes = 0
+        self.raw_lock = threading.Lock()
+        self.raw_chunks: deque[tuple[float, bytes]] = deque(maxlen=512)
+        self._narrow_streak = 0
+
+    def set_paused(self, paused: bool) -> None:
+        """停止接收：串口保持打开，期间新数据丢弃。"""
+        self.paused = bool(paused)
+
+    def drain_raw(self) -> list[tuple[float, bytes]]:
+        with self.raw_lock:
+            if not self.raw_chunks:
+                return []
+            chunks = list(self.raw_chunks)
+            self.raw_chunks.clear()
+            return chunks
+
+    def send(self, data: bytes) -> bool:
+        return False
+
+    def stop(self) -> None:
+        self.running = False
+
+
+class SerialWorker(BaseSource):
+    def __init__(
+        self,
+        buffer: ChannelBuffer,
+        port: str,
+        baud: int,
+        protocol: str,
+        bytesize: int = 8,
+        parity: str = "N",
+        stopbits: float = 1,
+        xonxoff: bool = False,
+        rtscts: bool = False,
+        dsrdtr: bool = False,
+        time_offset: float = 0.0,
+    ):
+        super().__init__(buffer)
+        self.port = port
+        self.baud = baud
+        self.parser = make_parser(protocol)
+        self.bytesize = bytesize
+        self.parity = parity
+        self.stopbits = stopbits
+        self.xonxoff = xonxoff
+        self.rtscts = rtscts
+        self.dsrdtr = dsrdtr
+        self.time_offset = float(time_offset)
+        self.ser: Optional[serial.Serial] = None
+        self.tx_lock = threading.Lock()
+        self._t0 = time.perf_counter()
+
+    def stop(self) -> None:
+        self.running = False
+        try:
+            if self.ser is not None and self.ser.is_open:
+                self.ser.close()
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        try:
+            self.ser = serial.Serial(
+                port=self.port,
+                baudrate=self.baud,
+                bytesize=self.bytesize,
+                parity=self.parity,
+                stopbits=self.stopbits,
+                timeout=0.02,
+                write_timeout=0.2,
+                xonxoff=self.xonxoff,
+                rtscts=self.rtscts,
+                dsrdtr=self.dsrdtr,
+            )
+        except Exception as exc:
+            self.error.emit(f"打开 {self.port} 失败：{exc}")
+            self.closed.emit()
+            return
+
+        try:
+            while self.running:
+                try:
+                    waiting = int(self.ser.in_waiting)
+                    data = self.ser.read(min(waiting, 65536) if waiting > 0 else 1)
+                except Exception as exc:
+                    if self.running:
+                        self.error.emit(f"串口读取失败：{exc}")
+                    break
+                if not data:
+                    continue
+                self.rx_bytes += len(data)
+                if not self.paused:
+                    with self.raw_lock:
+                        self.raw_chunks.append((time.time(), data))
+                frames = self.parser.feed(data)
+                if self.paused:
+                    self.dropped_frames += len(frames)
+                    self.dropped_bytes += len(data)
+                    continue
+                for arr in frames:
+                    self._append_frame(arr)
+        finally:
+            try:
+                if self.ser and self.ser.is_open:
+                    self.ser.close()
+            except Exception:
+                pass
+            self.closed.emit()
+
+    def _append_frame(self, arr: np.ndarray) -> None:
+        n = int(arr.size)
+        if n <= 0:
+            return
+        if n > MAX_CHANNELS:
+            arr = arr[:MAX_CHANNELS]
+            n = MAX_CHANNELS
+        ch = self.buffer.channels
+        if n > ch:
+            self._narrow_streak = 0
+            self.buffer.ensure_channels(n)
+            self.channels_changed.emit(n)
+        elif n < ch:
+            self._narrow_streak += 1
+            if self._narrow_streak >= 20:
+                # 连续 20 帧更少通道，认为新连接确实变少，缩列而不是永久补 NaN
+                self.buffer.resize_channels(n)
+                self.channels_changed.emit(n)
+                self._narrow_streak = 0
+            else:
+                arr = np.pad(arr, (0, ch - n), constant_values=np.nan)
+        else:
+            self._narrow_streak = 0
+        t = self.time_offset + time.perf_counter() - self._t0
+        self.buffer.append(arr.astype(np.float32, copy=False), t)
+        self.frames += 1
+
+    def send(self, data: bytes) -> bool:
+        if not self.ser or not self.ser.is_open:
+            return False
+        try:
+            with self.tx_lock:
+                self.ser.write(data)
+            self.tx_bytes += len(data)
+            return True
+        except Exception as exc:
+            self.error.emit(f"发送失败：{exc}")
+            return False
+
+
+class DemoWorker(BaseSource):
+    def __init__(self, buffer: ChannelBuffer, channels: int = 18, rate: int = 1000):
+        super().__init__(buffer)
+        self.channels = channels
+        self.rate = rate
+
+    def run(self) -> None:
+        t0 = time.perf_counter()
+        next_t = t0
+        while self.running:
+            now = time.perf_counter()
+            if now < next_t:
+                time.sleep(min(0.003, next_t - now))
+                continue
+            t = now - t0
+            vals = np.empty(self.channels, dtype=np.float32)
+            for k in range(self.channels):
+                freq = 0.25 + 0.13 * k
+                amp = 1.0 + 0.28 * k
+                vals[k] = (
+                    amp * math.sin(2.0 * math.pi * freq * t + 0.55 * k)
+                    + 0.06 * math.sin(2.0 * math.pi * 19.0 * t + k)
+                )
+            if self.channels > 3:
+                vals[2] = 3.0 if int(t * 0.5) % 2 else -3.0
+            if self.paused:
+                self.dropped_frames += 1
+                self.dropped_bytes += vals.nbytes + len(JF_TAIL)
+            else:
+                self.buffer.append(vals, t)
+                with self.raw_lock:
+                    self.raw_chunks.append((time.time(), vals.tobytes() + JF_TAIL))
+                self.rx_bytes += vals.nbytes + len(JF_TAIL)
+                self.frames += 1
+            next_t += 1.0 / self.rate
+            if next_t < now - 0.2:
+                next_t = now
+
+
+# ----------------------------------------------------------------------------
+# 右侧通道行
+# ----------------------------------------------------------------------------
+class ChannelRow(QtWidgets.QWidget):
+    renamed = QtCore.Signal(int, str)
+    visibility_changed = QtCore.Signal(int, bool)
+
+    def __init__(self, index: int, color: str, name: str, visible: bool = True, parent=None):
+        super().__init__(parent)
+        self.index = index
+        self.color = color
+        self._drag_start = None
+        self.setToolTip("拖动到子窗口可把该通道加入")
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(2, 1, 2, 1)
+        lay.setSpacing(5)
+
+        self.swatch = QtWidgets.QFrame()
+        self.swatch.setFixedSize(9, 9)
+        self.swatch.setStyleSheet(f"background:{color}; border-radius:2px;")
+
+        self.edit = QtWidgets.QLineEdit(name)
+        self.edit.setFrame(False)
+        self.edit.setMaxLength(24)
+        self.edit.setToolTip("临时名称，仅本工具显示；改完回车或点别处生效")
+        self.edit.setStyleSheet(
+            f"QLineEdit {{ background:transparent; border:none; color:{color}; "
+            f"font-weight:600; padding:0 2px; }}"
+            "QLineEdit:focus { background:#0b1117; border:1px solid #2f81f7; "
+            "border-radius:3px; }"
+        )
+        self.edit.editingFinished.connect(self._emit_rename)
+
+        self.value = QtWidgets.QLabel("—")
+        self.value.setFixedWidth(68)
+        self.value.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        self.value.setStyleSheet("color:#9fb3c8; font-family:Consolas,monospace;")
+
+        self.check = QtWidgets.QCheckBox()
+        self.check.setObjectName("rowCheck")
+        self.check.setChecked(bool(visible))
+        self.check.setToolTip("在所有波形窗口中显示 / 隐藏")
+        self.check.toggled.connect(self._on_checked)
+
+        lay.addWidget(self.swatch)
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(self.value)
+        lay.addWidget(self.check)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._drag_start = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_start is None or not (event.buttons() & QtCore.Qt.MouseButton.LeftButton):
+            super().mouseMoveEvent(event)
+            return
+        if (event.position().toPoint() - self._drag_start).manhattanLength() < 8:
+            return
+        drag = QtGui.QDrag(self)
+        mime = QtCore.QMimeData()
+        mime.setData(CHANNEL_MIME, str(self.index).encode("ascii"))
+        drag.setMimeData(mime)
+        drag.exec(QtCore.Qt.DropAction.CopyAction)
+        self._drag_start = None
+
+    def _on_checked(self, visible: bool) -> None:
+        self.set_visible_style(visible)
+        self.visibility_changed.emit(self.index, bool(visible))
+
+    def set_visible_style(self, visible: bool) -> None:
+        color = self.color if visible else "#5d6b7a"
+        self.swatch.setStyleSheet(f"background:{color}; border-radius:2px;")
+        self.edit.setStyleSheet(
+            f"QLineEdit {{ background:transparent; border:none; color:{color}; "
+            f"font-weight:600; padding:0 2px; }}"
+            "QLineEdit:focus { background:#0b1117; border:1px solid #2f81f7; "
+            "border-radius:3px; }"
+        )
+        self.value.setStyleSheet(
+            f"color:{'#9fb3c8' if visible else '#4f5d6a'}; font-family:Consolas,monospace;"
+        )
+
+    def _emit_rename(self) -> None:
+        name = self.edit.text().strip()
+        if not name:
+            name = f"通道{self.index + 1}"
+            self.edit.setText(name)
+        self.renamed.emit(self.index, name)
+
+    def set_name(self, name: str) -> None:
+        self.edit.blockSignals(True)
+        self.edit.setText(name)
+        self.edit.blockSignals(False)
+
+    def set_value(self, v: float) -> None:
+        if v is None or not math.isfinite(v):
+            self.value.setText("—")
+        else:
+            self.value.setText(f"{v:.4f}")
+
+
+# ----------------------------------------------------------------------------
+# 波形窗口（可多个，2×2 网格）
+# ----------------------------------------------------------------------------
+class ChinesePlotWidget(pg.PlotWidget):
+    """带中文右键菜单的 PlotWidget（屏蔽 pyqtgraph 默认英文菜单）。"""
+
+    marker_requested = QtCore.Signal(float)
+    mouse_left = QtCore.Signal()
+    zoomed = QtCore.Signal(bool, bool)
+    range_fit_requested = QtCore.Signal()
+    range_toggle_requested = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent=parent)
+        self._grid_on = True
+
+    def _axis_at(self, scene_pos) -> str:
+        try:
+            vb = self.getPlotItem().getViewBox()
+            r = vb.sceneBoundingRect()
+            # 数据区下方是 X 轴，左侧是 Y 轴
+            if scene_pos.y() > r.bottom() and scene_pos.x() >= r.left() - 2:
+                return "bottom"
+            if scene_pos.x() < r.left() and scene_pos.y() <= r.bottom() + 2:
+                return "left"
+        except Exception:
+            pass
+        return ""
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        mods = event.modifiers()
+        ctrl = bool(mods & QtCore.Qt.KeyboardModifier.ControlModifier)
+        alt = bool(mods & QtCore.Qt.KeyboardModifier.AltModifier)
+        try:
+            axis = self._axis_at(self.mapToScene(event.position().toPoint()))
+        except Exception:
+            axis = ""
+        if axis == "bottom":
+            ctrl, alt = True, False
+        elif axis == "left":
+            ctrl, alt = False, True
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta == 0:
+            event.ignore()
+            return
+        factor = 0.8 if delta > 0 else 1.25
+        vb = self.getPlotItem().getViewBox()
+        try:
+            center = vb.mapSceneToView(self.mapToScene(event.position().toPoint()))
+            cx, cy = float(center.x()), float(center.y())
+        except Exception:
+            x0, x1 = vb.viewRange()[0]
+            y0, y1 = vb.viewRange()[1]
+            cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        x0, x1 = vb.viewRange()[0]
+        y0, y1 = vb.viewRange()[1]
+        if ctrl:
+            width = (x1 - x0) * factor
+            vb.setXRange(cx - width / 2.0, cx + width / 2.0, padding=0)
+        if alt:
+            height = (y1 - y0) * factor
+            vb.setYRange(cy - height / 2.0, cy + height / 2.0, padding=0)
+        if not ctrl and not alt:
+            width = (x1 - x0) * factor
+            height = (y1 - y0) * factor
+            vb.setXRange(cx - width / 2.0, cx + width / 2.0, padding=0)
+            vb.setYRange(cy - height / 2.0, cy + height / 2.0, padding=0)
+        self.zoomed.emit(ctrl or (not ctrl and not alt), alt or (not ctrl and not alt))
+        event.accept()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.mouse_left.emit()
+        super().leaveEvent(event)
+
+    def _event_time(self, event) -> float:
+        try:
+            scene_pos = self.mapToScene(event.pos())
+            return float(self.getPlotItem().getViewBox().mapSceneToView(scene_pos).x())
+        except Exception:
+            return float(self.getPlotItem().viewRange()[0][1])
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        menu = QtWidgets.QMenu(self)
+
+        menu.addAction(
+            "在此处添加标记…",
+            lambda: self.marker_requested.emit(self._event_time(event)),
+        )
+        menu.addAction("显示/隐藏时间段选区", self.range_toggle_requested.emit)
+        menu.addAction("缩放到时间段选区", self.range_fit_requested.emit)
+        menu.addSeparator()
+        menu.addAction("查看全部", self.autoRange)
+
+        x_menu = menu.addMenu("X 轴")
+        x_menu.addAction("自动缩放", lambda: self.enableAutoRange(axis="x"))
+        x_menu.addAction("关闭自动缩放", lambda: self.disableAutoRange(axis="x"))
+
+        y_menu = menu.addMenu("Y 轴")
+        y_menu.addAction("自动缩放", lambda: self.enableAutoRange(axis="y"))
+        y_menu.addAction("关闭自动缩放", lambda: self.disableAutoRange(axis="y"))
+
+        mouse_menu = menu.addMenu("鼠标模式")
+        mouse_menu.addAction(
+            "平移",
+            lambda: self.getPlotItem().getViewBox().setMouseMode(pg.ViewBox.PanMode),
+        )
+        mouse_menu.addAction(
+            "框选缩放",
+            lambda: self.getPlotItem().getViewBox().setMouseMode(pg.ViewBox.RectMode),
+        )
+
+        grid = menu.addAction("显示网格")
+        grid.setCheckable(True)
+        grid.setChecked(self._grid_on)
+        grid.toggled.connect(self._toggle_grid)
+
+        menu.addSeparator()
+        menu.addAction("导出图片…", self._export_image)
+
+        menu.exec(event.globalPos())
+        event.accept()
+
+    def _toggle_grid(self, enabled: bool) -> None:
+        self._grid_on = bool(enabled)
+        self.showGrid(x=bool(enabled), y=bool(enabled), alpha=0.18 if enabled else 0.0)
+
+    def _export_image(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "导出波形图片",
+            "waveform.png",
+            "PNG 图片 (*.png);;JPEG 图片 (*.jpg)",
+        )
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".png"
+        self.grab().save(path)
+
+
+class PlotPanel(QtWidgets.QWidget):
+    changed = QtCore.Signal()
+    close_requested = QtCore.Signal()
+    marker_requested = QtCore.Signal(float)
+    marker_delete_requested = QtCore.Signal(float)
+    maximize_requested = QtCore.Signal()
+    new_requested = QtCore.Signal()
+
+    def __init__(
+        self,
+        title: str,
+        channels: list[int],
+        auto_y: bool = True,
+        follow: bool = True,
+        readout: bool = False,
+        crosshair: bool = True,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.channel_indices: set[int] = set(int(x) for x in channels)
+        self.channel_names: list[str] = []
+        self.channel_colors: list[str] = []
+        self.channel_visible: list[bool] = []
+        self.curves: dict[int, pg.PlotDataItem] = {}
+        self.readout_items: dict[int, pg.TextItem] = {}
+        self.menu_actions: list[QtGui.QAction] = []
+        self.menu_checks: list[QtWidgets.QCheckBox] = []
+        self.marker_lines: list[pg.InfiniteLine] = []
+        self._last_readout = 0.0
+        self.snap_enabled = False
+        self.snap_px = 12
+        self.snap_near_point = True
+        self.snap_mode = "point"
+        self.auto_unfollow_zoom = True
+        self.auto_unfollow_drag = True
+        self._last_mouse_scene = None
+        self.setMinimumHeight(160)
+        self.setObjectName("panelCard")
+        self.setAcceptDrops(True)
+        self._build_ui(title, auto_y, follow, readout, crosshair)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self, title: str, auto_y: bool, follow: bool, readout: bool, crosshair: bool) -> None:
+        v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(6, 5, 6, 6)
+        v.setSpacing(3)
+
+        bar = QtWidgets.QHBoxLayout()
+        bar.setSpacing(5)
+
+        self.title_edit = QtWidgets.QLineEdit(title)
+        self.title_edit.setObjectName("panelTitle")
+        self.title_edit.setMaxLength(32)
+        self.title_edit.setFixedWidth(115)
+        self.title_edit.setToolTip("波形窗口名称（可改）")
+        self.title_edit.editingFinished.connect(self._title_done)
+        bar.addWidget(self.title_edit)
+
+        self.channel_btn = QtWidgets.QToolButton()
+        self.channel_btn.setText("通道")
+        self.channel_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.channel_menu = QtWidgets.QMenu(self)
+        self.channel_btn.setMenu(self.channel_menu)
+        bar.addWidget(self.channel_btn)
+
+        self.count_label = QtWidgets.QLabel("0/0")
+        self.count_label.setStyleSheet("color:#7d8fa3;")
+        bar.addWidget(self.count_label)
+
+        bar.addStretch(1)
+
+        self.fit_btn = QtWidgets.QToolButton()
+        self.fit_btn.setText("自适应")
+        self.fit_btn.setToolTip("只按当前窗口内的数据缩放 Y（不改 X）")
+        self.fit_btn.clicked.connect(self.fit)
+        bar.addWidget(self.fit_btn)
+
+        self.new_btn = QtWidgets.QToolButton()
+        self.new_btn.setText("+")
+        self.new_btn.setToolTip("在它后面新建子窗口")
+        self.new_btn.setFixedWidth(24)
+        self.new_btn.clicked.connect(self.new_requested.emit)
+        bar.addWidget(self.new_btn)
+
+        self.max_btn = QtWidgets.QToolButton()
+        self.max_btn.setText("全屏")
+        self.max_btn.setToolTip("覆盖/还原当前波形窗口")
+        self.max_btn.clicked.connect(self.maximize_requested.emit)
+        bar.addWidget(self.max_btn)
+
+        self.close_btn = QtWidgets.QToolButton()
+        self.close_btn.setText("×")
+        self.close_btn.setToolTip("关闭这个波形窗口")
+        self.close_btn.clicked.connect(self.close_requested.emit)
+        bar.addWidget(self.close_btn)
+
+        v.addLayout(bar)
+
+        bar2 = QtWidgets.QHBoxLayout()
+        bar2.setSpacing(8)
+        self.auto_y = QtWidgets.QCheckBox("自动 Y")
+        self.auto_y.setChecked(bool(auto_y))
+        self.auto_y.toggled.connect(self._on_auto_y)
+        bar2.addWidget(self.auto_y)
+
+        self.follow = QtWidgets.QCheckBox("跟随最新")
+        self.follow.setChecked(bool(follow))
+        self.follow.toggled.connect(lambda _: self.changed.emit())
+        bar2.addWidget(self.follow)
+
+        self.readout = QtWidgets.QCheckBox("末端读数")
+        self.readout.setToolTip("在每条曲线右端显示通道名和当前值")
+        self.readout.setChecked(bool(readout))
+        self.readout.toggled.connect(self._on_readout_toggled)
+        bar2.addWidget(self.readout)
+
+        self.crosshair = QtWidgets.QCheckBox("十字光标")
+        self.crosshair.setToolTip("鼠标移动时显示 X/Y 虚线，并在左上角显示坐标")
+        self.crosshair.setChecked(bool(crosshair))
+        self.crosshair.toggled.connect(self._on_crosshair_toggled)
+        bar2.addWidget(self.crosshair)
+        bar2.addStretch(1)
+        v.addLayout(bar2)
+
+        self.plot = ChinesePlotWidget()
+        self.plot.marker_requested.connect(self.marker_requested)
+        self.plot.zoomed.connect(self._on_zoomed)
+        self.plot.range_fit_requested.connect(self._fit_region)
+        self.plot.range_toggle_requested.connect(self._toggle_region)
+        self.plot.setBackground("#0b1016")
+        self.plot.setMenuEnabled(False)
+        self.plot.showGrid(x=True, y=True, alpha=0.18)
+        self.plot.setLabel("bottom", "时间", units="s")
+        self.plot.setLabel("left", "数值")
+        self.plot.setMouseEnabled(x=True, y=True)
+        self.plot.setXRange(0, 10, padding=0)
+        self.plot.getPlotItem().getViewBox().setMouseMode(pg.ViewBox.PanMode)
+        # 右键拖动在 pyqtgraph 默认是缩放；这里改成不响应，右键只保留菜单
+        vb = self.plot.getPlotItem().getViewBox()
+        original_drag = vb.mouseDragEvent
+
+        def pan_only(ev, axis=None):
+            if ev.button() == QtCore.Qt.MouseButton.RightButton:
+                ev.ignore()
+                return
+            if ev.button() == QtCore.Qt.MouseButton.LeftButton:
+                self._cancel_follow()
+            return original_drag(ev, axis)
+
+        vb.mouseDragEvent = pan_only
+        # 禁止在坐标轴上拖动缩放，避免“拖动变缩放”；坐标轴只用于显示
+        for axis_name in ("bottom", "left"):
+            try:
+                self.plot.getPlotItem().getAxis(axis_name).setAcceptedMouseButtons(
+                    QtCore.Qt.MouseButton.NoButton
+                )
+            except Exception:
+                pass
+        self.legend = self.plot.addLegend(offset=(8, 8))
+        try:
+            self.legend.setBrush(pg.mkBrush(12, 18, 26, 210))
+            self.legend.setPen(pg.mkPen("#2a3a4b"))
+        except Exception:
+            pass
+
+        cross_pen = pg.mkPen("#7d8fa3", width=1, style=QtCore.Qt.PenStyle.DashLine)
+        self.cross_v = pg.InfiniteLine(angle=90, movable=False, pen=cross_pen)
+        self.cross_h = pg.InfiniteLine(angle=0, movable=False, pen=cross_pen)
+        for line in (self.cross_v, self.cross_h):
+            line.setZValue(30)
+            line.setVisible(False)
+            ignore_auto_range(line)
+            self.plot.addItem(line)
+        self.cursor_text = pg.TextItem(
+            "",
+            color="#ffffff",
+            anchor=(0, 1),
+            fill=pg.mkBrush(12, 18, 26, 235),
+            border=pg.mkPen("#2f81f7", width=1),
+        )
+        self.cursor_text.setZValue(35)
+        self.cursor_text.setVisible(False)
+        try:
+            font = QtGui.QFont("Microsoft YaHei UI", 9)
+            font.setBold(True)
+            self.cursor_text.setFont(font)
+        except Exception:
+            pass
+        ignore_auto_range(self.cursor_text)
+        self.plot.addItem(self.cursor_text)
+        self.snap_dot = pg.ScatterPlotItem(
+            size=9,
+            pen=pg.mkPen("#ffd166", width=2),
+            brush=pg.mkBrush("#ffd166"),
+        )
+        self.snap_dot.setZValue(45)
+        self.snap_dot.setVisible(False)
+        self.plot.addItem(self.snap_dot)
+        self.latest_line = pg.InfiniteLine(
+            angle=90,
+            movable=False,
+            pen=pg.mkPen("#00e5a0", width=2),
+        )
+        self.latest_line.setZValue(18)
+        self.latest_line.setVisible(False)
+        ignore_auto_range(self.latest_line)
+        self.plot.addItem(self.latest_line)
+        self.region = pg.LinearRegionItem(
+            values=(0.0, 1.0),
+            movable=True,
+            brush=pg.mkBrush(47, 129, 247, 38),
+            pen=pg.mkPen("#4da3ff", width=1),
+        )
+        self.region.setZValue(16)
+        self.region.setVisible(False)
+        ignore_auto_range(self.region)
+        self.plot.addItem(self.region)
+        self.plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
+        self.plot.mouse_left.connect(self._hide_crosshair)
+        if auto_y:
+            self.plot.enableAutoRange(axis="y")
+        else:
+            self.plot.disableAutoRange(axis="y")
+        v.addWidget(self.plot, 1)
+
+    def _toggle_region(self) -> None:
+        if self.region.isVisible():
+            self.region.setVisible(False)
+        else:
+            x0, x1 = self.plot.viewRange()[0]
+            width = max(1e-6, x1 - x0)
+            self.region.setRegion((x0 + width * 0.15, x1 - width * 0.15))
+            self.region.setVisible(True)
+        self.changed.emit()
+
+    def _fit_region(self) -> None:
+        if not self.region.isVisible():
+            return
+        x0, x1 = self.region.getRegion()
+        if x1 <= x0:
+            return
+        self.plot.setXRange(float(x0), float(x1), padding=0)
+        self.fit()
+
+    def _on_auto_y(self, enabled: bool) -> None:
+        if enabled:
+            self.plot.enableAutoRange(axis="y")
+        else:
+            self.plot.disableAutoRange(axis="y")
+        self.changed.emit()
+
+    def _on_zoomed(self, x_changed: bool, y_changed: bool) -> None:
+        # 手动缩放 Y 时关闭自动 Y，否则下一帧会被自动范围覆盖
+        if y_changed and self.auto_y.isChecked():
+            self.auto_y.blockSignals(True)
+            self.auto_y.setChecked(False)
+            self.auto_y.blockSignals(False)
+            self.plot.disableAutoRange(axis="y")
+            self.changed.emit()
+        # 只有改变 X 轴（平移/横向缩放）才取消跟随；Alt+滚轮只缩 Y 不影响
+        if x_changed and self.auto_unfollow_zoom and self.follow.isChecked():
+            self.follow.blockSignals(True)
+            self.follow.setChecked(False)
+            self.follow.blockSignals(False)
+            self.changed.emit()
+
+    def _on_crosshair_toggled(self, enabled: bool) -> None:
+        if not enabled:
+            self._hide_crosshair()
+        self.changed.emit()
+
+    def _hide_crosshair(self) -> None:
+        for line in (self.cross_v, self.cross_h):
+            line.setVisible(False)
+        self.cursor_text.setVisible(False)
+        self.snap_dot.setVisible(False)
+        self.snap_dot.setData([], [])
+        self._last_mouse_scene = None
+
+    def set_interaction_options(self, zoom_unfollow: bool, drag_unfollow: bool) -> None:
+        self.auto_unfollow_zoom = bool(zoom_unfollow)
+        self.auto_unfollow_drag = bool(drag_unfollow)
+
+    def set_snap(self, enabled: bool, px: int, near_point: bool = True, mode: str = "point") -> None:
+        self.snap_enabled = bool(enabled)
+        self.snap_px = max(4, min(60, int(px)))
+        self.snap_near_point = bool(near_point)
+        self.snap_mode = mode if mode in ("point", "all") else "point"
+        if not self.snap_enabled:
+            self.snap_dot.setVisible(False)
+            self.snap_dot.setData([], [])
+
+    def _nearest_point(self, scene_pos):
+        vb = self.plot.getPlotItem().getViewBox()
+        view_pos = vb.mapSceneToView(scene_pos)
+        try:
+            cursor_x = float(view_pos.x())
+        except Exception:
+            return None
+        best = None
+        best_dist = float(self.snap_px) ** 2
+        for idx, curve in self.curves.items():
+            if idx >= len(self.channel_visible) or not self.channel_visible[idx]:
+                continue
+            x, y = curve.getData()
+            if x is None or y is None or len(x) < 1:
+                continue
+            x = np.asarray(x)
+            y = np.asarray(y)
+            j = int(np.searchsorted(x, cursor_x))
+            for k in range(max(0, j - 2), min(len(x), j + 3)):
+                yy = float(y[k])
+                if not math.isfinite(yy):
+                    continue
+                pt = vb.mapViewToScene(QtCore.QPointF(float(x[k]), yy))
+                dx = pt.x() - scene_pos.x()
+                dy = pt.y() - scene_pos.y()
+                dist = dx * dx + dy * dy
+                if dist < best_dist:
+                    best_dist = dist
+                    name = self.channel_names[idx] if idx < len(self.channel_names) else f"通道{idx + 1}"
+                    best = (float(x[k]), yy, name, yy)
+        return best
+
+    def _visible_values_at_x(self, x: float):
+        vals = []
+        for idx, curve in self.curves.items():
+            if idx >= len(self.channel_visible) or not self.channel_visible[idx]:
+                continue
+            xa, ya = curve.getData()
+            if xa is None or ya is None or len(xa) < 1:
+                continue
+            xa = np.asarray(xa)
+            ya = np.asarray(ya)
+            j = int(np.searchsorted(xa, x))
+            best = None
+            for k in (max(0, j - 1), min(len(xa) - 1, j)):
+                yy = float(ya[k])
+                if math.isfinite(yy):
+                    if best is None or abs(float(xa[k]) - x) < abs(float(xa[best]) - x):
+                        best = k
+            if best is None:
+                continue
+            name = self.channel_names[idx] if idx < len(self.channel_names) else f"通道{idx + 1}"
+            vals.append((name, float(xa[best]), float(ya[best])))
+        return vals
+
+    def _on_mouse_moved(self, scene_pos) -> None:
+        if not self.crosshair.isChecked():
+            return
+        if not self.plot.sceneBoundingRect().contains(scene_pos):
+            self._hide_crosshair()
+            return
+        self._last_mouse_scene = scene_pos
+        vb = self.plot.getPlotItem().getViewBox()
+        p = vb.mapSceneToView(scene_pos)
+        x0, x1 = vb.viewRange()[0]
+        y0, y1 = vb.viewRange()[1]
+
+        if self.snap_enabled and self.snap_mode == "all":
+            x = float(p.x())
+            pts = self._visible_values_at_x(x)
+            self.cross_v.setPos(x)
+            self.cross_v.setVisible(True)
+            self.cross_h.setVisible(False)
+            if pts:
+                text = f"X = {x:.3f} s"
+                for name, _, value in pts:
+                    text += f"\n{name}  {value:.4g}"
+                self.snap_dot.setData([q[1] for q in pts], [q[2] for q in pts])
+                self.snap_dot.setVisible(True)
+            else:
+                text = f"X = {x:.3f} s"
+                self.snap_dot.setVisible(False)
+                self.snap_dot.setData([], [])
+            self.cursor_text.setText(text)
+            try:
+                self.cursor_text.setAnchor((0, 1))
+            except Exception:
+                pass
+            self.cursor_text.setPos(x0 + (x1 - x0) * 0.01, y0 + (y1 - y0) * 0.03)
+            self.cursor_text.setVisible(True)
+            return
+
+        snap = self._nearest_point(scene_pos) if self.snap_enabled else None
+        if snap is not None:
+            x, y, name, value = snap
+            text = f"{name}\n时间 {x:.3f} s   数值 {value:.4g}"
+            self.snap_dot.setData([x], [y])
+            self.snap_dot.setVisible(True)
+        else:
+            x, y = float(p.x()), float(p.y())
+            text = f"时间 {x:.3f} s   数值 {y:.4g}"
+            self.snap_dot.setVisible(False)
+            self.snap_dot.setData([], [])
+        self.cross_v.setPos(x)
+        self.cross_h.setPos(y)
+        self.cross_v.setVisible(True)
+        self.cross_h.setVisible(True)
+        self.cursor_text.setText(text)
+
+        if snap is not None and self.snap_near_point:
+            dx = (x1 - x0) * 0.02
+            dy = (y1 - y0) * 0.035
+            ax, ay = 0, 1
+            tx, ty = x + dx, y + dy
+            if x > x0 + (x1 - x0) * 0.65:
+                tx, ax = x - dx, 1
+            if y > y0 + (y1 - y0) * 0.78:
+                ty, ay = y - dy, 0
+            tx = max(x0 + (x1 - x0) * 0.01, min(x1 - (x1 - x0) * 0.01, tx))
+            ty = max(y0 + (y1 - y0) * 0.01, min(y1 - (y1 - y0) * 0.01, ty))
+            try:
+                self.cursor_text.setAnchor((ax, ay))
+            except Exception:
+                pass
+            self.cursor_text.setPos(tx, ty)
+        else:
+            try:
+                self.cursor_text.setAnchor((0, 1))
+            except Exception:
+                pass
+            self.cursor_text.setPos(x0 + (x1 - x0) * 0.01, y0 + (y1 - y0) * 0.03)
+        self.cursor_text.setVisible(True)
+
+    def _cancel_follow(self) -> None:
+        # 拖动是否取消“跟随最新”由设置决定
+        if self.auto_unfollow_drag and self.follow.isChecked():
+            self.follow.blockSignals(True)
+            self.follow.setChecked(False)
+            self.follow.blockSignals(False)
+            self.changed.emit()
+
+    def _on_readout_toggled(self, enabled: bool) -> None:
+        if not enabled:
+            for item in self.readout_items.values():
+                item.setVisible(False)
+        self._rebuild_legend()
+        self.changed.emit()
+
+    def _title_done(self) -> None:
+        t = self.title_edit.text().strip()
+        if not t:
+            t = "波形"
+            self.title_edit.setText(t)
+        self.changed.emit()
+
+    def title(self) -> str:
+        return self.title_edit.text().strip() or "波形"
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(CHANNEL_MIME):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        if not event.mimeData().hasFormat(CHANNEL_MIME):
+            super().dropEvent(event)
+            return
+        try:
+            idx = int(bytes(event.mimeData().data(CHANNEL_MIME)).decode("ascii"))
+        except (TypeError, ValueError):
+            return
+        if 0 <= idx < len(self.channel_names):
+            self.select_channels(set(self.channel_indices) | {idx})
+            event.acceptProposedAction()
+
+    def set_maximized(self, active: bool) -> None:
+        self.max_btn.setText("分屏" if active else "全屏")
+        self.max_btn.setToolTip("还原分屏" if active else "覆盖当前标签页")
+
+    def set_closable(self, closable: bool) -> None:
+        self.close_btn.setVisible(bool(closable))
+
+    def set_markers(self, markers: list[dict], show_lines: bool = True, show_labels: bool = True) -> None:
+        for line in self.marker_lines:
+            self.plot.removeItem(line)
+        self.marker_lines.clear()
+        if not show_lines:
+            return
+        for m in markers:
+            try:
+                t = float(m.get("t", 0.0))
+            except (TypeError, ValueError):
+                continue
+            label = str(m.get("label", "")) if show_labels else ""
+            try:
+                line = pg.InfiniteLine(
+                    pos=t,
+                    angle=90,
+                    movable=False,
+                    pen=pg.mkPen("#ffd166", width=1, style=QtCore.Qt.PenStyle.DashLine),
+                    label=label or None,
+                    labelOpts={"position": 0.92, "color": "#ffd166"},
+                )
+            except Exception:
+                line = pg.InfiniteLine(
+                    pos=t,
+                    angle=90,
+                    movable=False,
+                    pen=pg.mkPen("#ffd166", width=1, style=QtCore.Qt.PenStyle.DashLine),
+                )
+            line.setZValue(40)
+            ignore_auto_range(line)
+            try:
+                line.setHoverPen(pg.mkPen("#ffd166", width=3, style=QtCore.Qt.PenStyle.DashLine))
+            except Exception:
+                pass
+            line.sigClicked.connect(
+                lambda _line, ev, marker_t=t: self._on_marker_line_clicked(marker_t, ev)
+            )
+            self.plot.addItem(line)
+            self.marker_lines.append(line)
+
+    def _on_marker_line_clicked(self, t: float, event) -> None:
+        try:
+            if event.button() != QtCore.Qt.MouseButton.RightButton:
+                return
+            menu = QtWidgets.QMenu(self)
+            action = menu.addAction("删除此标记")
+            action.triggered.connect(lambda: self.marker_delete_requested.emit(float(t)))
+            menu.exec(event.screenPos())
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------- channels
+    def set_channels(self, count: int, names: list[str], colors: list[str], visible: list[bool]) -> None:
+        count = max(1, min(int(count), MAX_CHANNELS))
+        self.channel_names = list(names[:count])
+        self.channel_colors = list(colors[:count])
+        self.channel_visible = list(visible[:count])
+        self.channel_indices = {i for i in self.channel_indices if 0 <= i < count}
+        self._rebuild_menu()
+        self._rebuild_curves()
+        self._update_count()
+
+    def _rebuild_menu(self) -> None:
+        self.channel_menu.clear()
+        self.menu_actions = []
+        self.menu_checks = []
+        n = len(self.channel_names)
+        for i in range(n):
+            cb = QtWidgets.QCheckBox(self.channel_names[i])
+            cb.setObjectName("chanMenuCheck")
+            cb.setChecked(i in self.channel_indices)
+            cb.toggled.connect(lambda checked, idx=i: self._toggle_channel(idx, checked))
+            act = QtWidgets.QWidgetAction(self.channel_menu)
+            act.setDefaultWidget(cb)
+            self.channel_menu.addAction(act)
+            self.menu_actions.append(act)
+            self.menu_checks.append(cb)
+        self.channel_menu.addSeparator()
+        all_act = self.channel_menu.addAction("全选")
+        all_act.triggered.connect(lambda: self.select_channels(range(n)))
+        none_act = self.channel_menu.addAction("清空")
+        none_act.triggered.connect(lambda: self.select_channels([]))
+        first_act = self.channel_menu.addAction("前 4 路")
+        first_act.triggered.connect(lambda: self.select_channels(range(min(4, n))))
+        self.channel_btn.setText(f"通道 {len(self.channel_indices)}")
+
+    def _toggle_channel(self, index: int, checked: bool) -> None:
+        if checked:
+            self.channel_indices.add(index)
+        else:
+            self.channel_indices.discard(index)
+        self.channel_btn.setText(f"通道 {len(self.channel_indices)}")
+        self._rebuild_curves()
+        self._update_count()
+        self.changed.emit()
+
+    def select_channels(self, indices) -> None:
+        n = len(self.channel_names)
+        self.channel_indices = {int(i) for i in indices if 0 <= int(i) < n}
+        self._rebuild_menu()
+        self._rebuild_curves()
+        self._update_count()
+        self.changed.emit()
+
+    def _update_count(self) -> None:
+        n = len(self.channel_names)
+        self.count_label.setText(f"{len(self.channel_indices)}/{n}")
+
+    def _rebuild_curves(self) -> None:
+        for curve in self.curves.values():
+            self.plot.removeItem(curve)
+        for item in self.readout_items.values():
+            self.plot.removeItem(item)
+        self.curves.clear()
+        self.readout_items.clear()
+        for idx in sorted(self.channel_indices):
+            if idx >= len(self.channel_names):
+                continue
+            color = self.channel_colors[idx] if idx < len(self.channel_colors) else channel_color(idx)
+            curve = pg.PlotDataItem(pen=pg.mkPen(color, width=1.25), connect="finite")
+            curve.setDownsampling(auto=True, method="peak")
+            curve.setClipToView(True)
+            self.plot.addItem(curve)
+            if idx < len(self.channel_visible):
+                curve.setVisible(bool(self.channel_visible[idx]))
+            self.curves[idx] = curve
+
+            label = pg.TextItem(
+                "",
+                color=color,
+                anchor=(1, 0.5),
+                fill=pg.mkBrush(10, 16, 22, 190),
+                border=pg.mkPen(color, width=1),
+            )
+            label.setZValue(100)
+            ignore_auto_range(label)
+            try:
+                label.setFont(QtGui.QFont("Microsoft YaHei UI", 8))
+            except Exception:
+                pass
+            label.setVisible(False)
+            self.plot.addItem(label)
+            self.readout_items[idx] = label
+        self._rebuild_legend()
+
+    def _rebuild_legend(self) -> None:
+        try:
+            self.legend.clear()
+            for idx, curve in self.curves.items():
+                name = self.channel_names[idx] if idx < len(self.channel_names) else f"通道{idx + 1}"
+                self.legend.addItem(curve, name)
+            self.legend.setVisible(0 < len(self.curves) <= 8 and not self.readout.isChecked())
+        except Exception:
+            pass
+
+    def update_channel_name(self, index: int, name: str) -> None:
+        if 0 <= index < len(self.channel_names):
+            self.channel_names[index] = name
+            if index < len(self.menu_checks):
+                self.menu_checks[index].setText(name)
+            self._rebuild_legend()
+
+    # ----------------------------------------------------------------- data
+    def update_data(
+        self,
+        ts: np.ndarray,
+        data: np.ndarray,
+        visible: list[bool],
+        window_s: float,
+        latest_ts: Optional[float] = None,
+    ) -> None:
+        if ts is None or ts.size < 2 or data is None:
+            return
+        for idx, curve in self.curves.items():
+            if idx >= data.shape[0] or idx >= len(visible) or not visible[idx]:
+                curve.setVisible(False)
+                continue
+            curve.setVisible(True)
+            curve.setData(ts, data[idx], connect="finite")
+
+        if self.follow.isChecked():
+            t_end = float(ts[-1])
+            self.plot.setXRange(max(0.0, t_end - float(window_s)), t_end, padding=0)
+        marker_ts = float(ts[-1]) if latest_ts is None else float(latest_ts)
+        self.latest_line.setPos(marker_ts)
+        x0, x1 = self.plot.viewRange()[0]
+        self.latest_line.setVisible(x0 <= marker_ts <= x1)
+        if self.cursor_text.isVisible() and self._last_mouse_scene is not None:
+            self._on_mouse_moved(self._last_mouse_scene)
+
+        now = time.perf_counter()
+        if self.readout.isChecked():
+            if now - self._last_readout >= 0.1:
+                self._last_readout = now
+                self._update_readouts(ts, data, visible)
+        else:
+            for item in self.readout_items.values():
+                item.setVisible(False)
+
+    def _update_readouts(self, ts: np.ndarray, data: np.ndarray, visible: list[bool]) -> None:
+        if ts.size < 1:
+            return
+        x0, x1 = self.plot.viewRange()[0]
+        y0, y1 = self.plot.viewRange()[1]
+        x = float(ts[-1])
+        if x1 > x0:
+            x = min(x, x1 - (x1 - x0) * 0.004)
+
+        h = max(80, int(self.plot.height()))
+        dy = (y1 - y0) * 28.0 / h if y1 > y0 else 0.0
+
+        rows: list[list[float]] = []
+        for idx, item in self.readout_items.items():
+            if (
+                idx not in self.curves
+                or idx >= data.shape[0]
+                or idx >= len(visible)
+                or not visible[idx]
+            ):
+                item.setVisible(False)
+                continue
+            y = float(data[idx, -1])
+            if not math.isfinite(y):
+                item.setVisible(False)
+                continue
+            rows.append([idx, y])
+
+        rows.sort(key=lambda r: r[1])
+        for i in range(1, len(rows)):
+            if rows[i][1] - rows[i - 1][1] < dy:
+                rows[i][1] = rows[i - 1][1] + dy
+
+        if rows and rows[-1][1] > y1 - dy * 0.5:
+            shift = rows[-1][1] - (y1 - dy * 0.5)
+            for r in rows:
+                r[1] -= shift
+        if rows and rows[0][1] < y0 + dy * 0.5:
+            shift = (y0 + dy * 0.5) - rows[0][1]
+            for r in rows:
+                r[1] += shift
+
+        for idx, y in rows:
+            item = self.readout_items[idx]
+            name = self.channel_names[idx] if idx < len(self.channel_names) else f"通道{idx + 1}"
+            value = float(data[int(idx), -1])
+            item.setText(f"{name} {value:.4g}")
+            item.setPos(x, y)
+            item.setVisible(True)
+
+    def fit(self) -> None:
+        """只按当前窗口内、当前窗口所选通道的数据缩放 Y，不改 X。"""
+        vb = self.plot.getPlotItem().getViewBox()
+        x0, x1 = vb.viewRange()[0]
+        ymin = None
+        ymax = None
+        for idx, curve in self.curves.items():
+            if idx >= len(self.channel_visible) or not self.channel_visible[idx]:
+                continue
+            x, y = curve.getData()
+            if x is None or y is None or len(x) < 1:
+                continue
+            x = np.asarray(x)
+            y = np.asarray(y)
+            mask = (x >= x0) & (x <= x1)
+            if not bool(np.any(mask)):
+                continue
+            yy = y[mask]
+            yy = yy[np.isfinite(yy)]
+            if yy.size < 1:
+                continue
+            lo = float(np.min(yy))
+            hi = float(np.max(yy))
+            ymin = lo if ymin is None else min(ymin, lo)
+            ymax = hi if ymax is None else max(ymax, hi)
+        if ymin is None or ymax is None:
+            return
+        if ymin == ymax:
+            pad = max(1.0, abs(ymin) * 0.05)
+            ymin -= pad
+            ymax += pad
+        self.auto_y.blockSignals(True)
+        self.auto_y.setChecked(False)
+        self.auto_y.blockSignals(False)
+        self.plot.disableAutoRange(axis="y")
+        vb.setYRange(ymin, ymax, padding=0.05)
+        self.changed.emit()
+
+    def clear_data(self) -> None:
+        self.latest_line.setVisible(False)
+        self._hide_crosshair()
+        for curve in self.curves.values():
+            curve.setData([], [])
+        for item in self.readout_items.values():
+            item.setVisible(False)
+
+    def to_dict(self) -> dict:
+        return {
+            "title": self.title(),
+            "channels": sorted(int(i) for i in self.channel_indices),
+            "auto_y": bool(self.auto_y.isChecked()),
+            "follow": bool(self.follow.isChecked()),
+            "readout": bool(self.readout.isChecked()),
+            "crosshair": bool(self.crosshair.isChecked()),
+        }
+
+
+class BottomResizeHandle(QtWidgets.QWidget):
+    def __init__(self, on_start, on_delta, on_end=None, parent=None):
+        super().__init__(parent)
+        self._start_y = 0.0
+        self._dragging = False
+        self._on_start = on_start
+        self._on_delta = on_delta
+        self._on_end = on_end
+        self.setObjectName("bottomResize")
+        self.setFixedHeight(9)
+        self.setCursor(QtCore.Qt.CursorShape.SizeVerCursor)
+        self.setToolTip("拖动调整最下方子窗口高度")
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._start_y = event.globalPosition().y()
+            if self._on_start:
+                self._on_start()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._dragging:
+            self._on_delta(int(event.globalPosition().y() - self._start_y))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._dragging and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._dragging = False
+            if self._on_end:
+                self._on_end()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QtGui.QPainter(self)
+        bg = "#2f81f7" if self.underMouse() else "#16222e"
+        painter.fillRect(self.rect(), QtGui.QColor(bg))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#2b3d50"), 1))
+        painter.drawLine(0, 0, self.width(), 0)
+        if not self.underMouse():
+            painter.setPen(QtGui.QPen(QtGui.QColor("#3b5064"), 2))
+            cy = self.height() // 2
+            for x in range(16, self.width(), 28):
+                painter.drawPoint(x, cy)
+        painter.end()
+
+class HelpDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("INFINILOG 使用说明")
+        self.resize(840, 700)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        browser = QtWidgets.QTextBrowser()
+        browser.setOpenExternalLinks(False)
+        browser.setStyleSheet(
+            "QTextBrowser { background:#0b1117; color:#d7e0e8; "
+            "border:1px solid #2a3a4b; padding:10px; }"
+        )
+        browser.setHtml(
+            """
+            <style>
+              h2 { color:#7fd1ff; margin-top:18px; margin-bottom:6px; }
+              h3 { color:#ffd166; margin-top:12px; margin-bottom:4px; }
+              code { color:#9fe6a0; }
+              li { margin:4px 0; }
+              p { margin:6px 0; }
+            </style>
+            <h1 style="color:#e6edf3;">INFINILOG 使用说明</h1>
+
+            <h2>1. 连接</h2>
+            <ul>
+              <li>先关闭 Vofa+ 或其它占用串口的程序，再插无线 DAPLink 接收端。</li>
+              <li>端口选 <code>COMxx — USB 串行设备</code>，波特率按固件设置（CDC 往往忽略波特率），协议选 <code>JustFloat（浮点）</code>。</li>
+              <li>点“连接”。如果选到蓝牙串口，会先二次确认；错误端口只弹提示，不会闪退。</li>
+              <li>协议：JustFloat = <code>N×float32 + 00 00 80 7F</code>；FireWater = CSV 文本 + 换行；RawData = 只看原始字节。</li>
+            </ul>
+
+            <h2>2. 停止接收与冻结画面</h2>
+            <ul>
+              <li><b>停止接收</b>：串口保持连接，但不再写入波形/原始数据，停止期间的新数据丢弃；恢复后继续接收，时间轴会出现空档。</li>
+              <li>底部“原始数据”里的“停止接收”与左侧“停止接收”联动。</li>
+              <li><b>冻结画面</b>：只冻结画面刷新，后台仍继续接收。</li>
+              <li><b>清空</b>：删除当前波形和原始数据，会先确认；断开/重连不会自动清空历史。</li>
+            </ul>
+
+            <h2>3. 工作区与子窗口</h2>
+            <ul>
+              <li>点击波形区顶部的“+ 新建工作区”，可像浏览器标签页一样建立多个工作区。</li>
+              <li>每个工作区里有自己的若干子窗口；子窗口标题栏里的“+”会直接在它后面新建一个子窗口。</li>
+              <li>工作区标签可双击重命名，点 × 关闭；至少保留一个。</li>
+              <li>每个子窗口的“通道”菜单是可保持打开的多选复选框，连续勾选不会关掉；“全选/清空/前 4 路”是快捷操作。</li>
+              <li>子窗口标题可直接改；“×”关闭子窗口；“+”在它后面新建；“全屏”让该子窗口覆盖当前工作区，再点“分屏”还原。</li>
+              <li>子窗口之间的分隔条可以自由拖动，横向/纵向调整大小；最下方子窗口的底部边界也可拖动；</li>
+              <li>“设置 → 重置所有窗口大小”可一键恢复等分分屏；右键工作区标签也有同样选项。</li>
+              <li>从右侧通道行拖到任意子窗口，可以直接把该通道加入该子窗口。</li>
+              <li>每个窗口的标题、通道、自动 Y、跟随、末端读数、十字光标都会保存。</li>
+            </ul>
+
+            <h2>4. 缩放与平移</h2>
+            <ul>
+              <li>普通滚轮：X/Y 同时缩放；鼠标在 X 轴上只缩 X，在 Y 轴上只缩 Y。</li>
+              <li><b>Ctrl + 滚轮</b>：只缩放 X 轴。</li>
+              <li><b>Alt + 滚轮</b>：只缩放 Y 轴；手动缩放 Y 会自动关闭“自动 Y”，否则会被下一帧覆盖。</li>
+              <li>左键拖动绘图区：平移；默认自动取消“跟随最新”，可在设置里关闭。</li>
+              <li>坐标轴不响应拖动；右键拖动不缩放，右键只弹菜单。</li>
+              <li>拖动/改变 X 轴缩放是否取消“跟随最新”，可在设置中开关；Alt+滚轮只缩 Y，不影响跟随。</li>
+              <li>“自适应”只按当前窗口、当前 X 范围内的数据缩放 Y，不改 X，也不影响其它窗口。</li>
+              <li>右键菜单还有“查看全部 / X 轴 / Y 轴 / 鼠标模式 / 网格 / 导出图片”。</li>
+            </ul>
+
+            <h2>5. 十字光标与吸附</h2>
+            <ul>
+              <li>每个窗口勾选“十字光标”后，鼠标移动显示 X/Y 虚线，左下角显示当前时间和值。</li>
+              <li>左侧“吸附波形”开启后，可选“最近一点”或“X 轴全曲线”：
+                <br>最近一点：吸附到鼠标附近的数据点，显示“通道名 + 时间 + 值”；
+                <br>X 轴全曲线：显示光标垂直 X 线穿过的所有曲线读数。</li>
+              <li>“吸附范围”可在 4–60 px 之间调整；吸附关闭时不吸附。</li>
+              <li>每个子窗口有一条亮绿色竖线标出最新数据位置；只有最新数据在视野内才显示。</li>
+              <li>右键“显示/隐藏时间段选区”可打开横轴区间，拖动两端选择后，右键“缩放到时间段选区”放大该段。</li>
+              <li>顶部“设置”里可选“标签显示在吸附点旁边”或固定在左下角；吸附标签已加粗、加深色背景。</li>
+              <li>十字光标、标记线、末端读数不参与自动缩放，鼠标移动不会改变量程。</li>
+            </ul>
+
+            <h2>6. 标记 / 断点</h2>
+            <ul>
+              <li>底部“标记”页 → “添加当前时间标记”，在最新时间点加一条竖线。</li>
+              <li>也可以在波形上右键 → “在此处添加标记…”，按点击位置加标记。</li>
+              <li>表格里可以改名称、单独显示/隐藏、删除；选中多行后点“删除选中标记”或按 Delete。</li>
+              <li>“显示标记”控制竖线，“显示名称”控制标签；“清除全部标记”不会删除波形历史。</li>
+              <li>标记会显示在所有波形窗口，并随配置保存。</li>
+            </ul>
+
+            <h2>7. 历史与时间戳</h2>
+            <ul>
+              <li>左侧“历史缓冲”可设 10–600 秒；取消“跟随最新”后，用滚轮/拖动回看更早数据。</li>
+              <li>“自适应”只缩 Y，不改变当前 X 范围。</li>
+              <li>断开/重连保留历史；JustFloat 连续两帧通道数一致才认可，避免截断半帧加多通道；连续较少通道会缩列；</li>
+              <li>“清空”会把通道数重置为 1，之后按新数据重新识别。</li>
+              <li>底部“原始数据”勾选“时间戳”后，按接收批次显示 <code>[时:分:秒.毫秒]</code>，文本/十六进制都生效；时间戳与第一行数据同行，后续行对齐。</li>
+              <li>关闭程序时当前波形自动保存到 <code>infinilog_history.npz</code>，下次启动自动加载；点“清空”或“启动演示”会删除它。</li>
+              <li>“设置 → 历史持久化”可以关闭保存/加载；关闭后不会自动读写历史文件。</li>
+            </ul>
+
+            <h2>8. 配置</h2>
+            <ul>
+              <li>窗口布局、通道名、显示开关、历史缓冲、标记、吸附设置、协议、波特率、端口等自动保存到 <code>infinilog_config.json</code>。</li>
+              <li>顶部“设置”汇总时间窗、历史缓冲、吸附、标记、时间戳、历史持久化等通用选项。</li>
+              <li>下次启动自动恢复；删除该文件可恢复默认。</li>
+              <li>“启动演示”会清空当前历史并启动 18 路 1 kHz 演示，执行前会确认。</li>
+            </ul>
+
+            <h2>9. 常见问题</h2>
+            <ul>
+              <li>COM 口打不开：关闭 Vofa+/串口助手；换 USB 口；点 ↻ 刷新。</li>
+              <li>有数据但没波形：协议选错；看底部十六进制是否有字节。</li>
+              <li>程序异常：查看同目录 <code>infinilog_crash.log</code>。</li>
+            </ul>
+            """
+        )
+        lay.addWidget(browser, 1)
+
+        btn = QtWidgets.QPushButton("关闭")
+        btn.clicked.connect(self.accept)
+        row = QtWidgets.QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(btn)
+        lay.addLayout(row)
+
+
+class SettingsDialog(QtWidgets.QDialog):
+    def __init__(self, main, parent=None):
+        super().__init__(parent or main)
+        self.main = main
+        self.setWindowTitle("通用设置")
+        self.resize(460, 620)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+        form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+
+        self.window_spin = QtWidgets.QDoubleSpinBox()
+        self.window_spin.setRange(1, 60)
+        self.window_spin.setDecimals(0)
+        self.window_spin.setSuffix(" s")
+        self.window_spin.setValue(float(main.window_spin.value()))
+        form.addRow("时间窗", self.window_spin)
+
+        self.history_spin = QtWidgets.QDoubleSpinBox()
+        self.history_spin.setRange(10, 600)
+        self.history_spin.setDecimals(0)
+        self.history_spin.setSuffix(" s")
+        self.history_spin.setValue(float(main.history_spin.value()))
+        form.addRow("历史缓冲", self.history_spin)
+
+        self.snap_cb = QtWidgets.QCheckBox("吸附波形")
+        self.snap_cb.setChecked(bool(main.snap_enabled))
+        form.addRow("吸附", self.snap_cb)
+
+        self.snap_spin = QtWidgets.QSpinBox()
+        self.snap_spin.setRange(4, 60)
+        self.snap_spin.setSuffix(" px")
+        self.snap_spin.setValue(int(main.snap_px))
+        form.addRow("吸附范围", self.snap_spin)
+
+        self.snap_mode_combo = QtWidgets.QComboBox()
+        self.snap_mode_combo.addItem("吸附最近一点", "point")
+        self.snap_mode_combo.addItem("X 轴全曲线读数", "all")
+        si = self.snap_mode_combo.findData(main.snap_mode)
+        self.snap_mode_combo.setCurrentIndex(max(0, si))
+        form.addRow("吸附模式", self.snap_mode_combo)
+
+        self.near_cb = QtWidgets.QCheckBox("标签显示在吸附点旁边")
+        self.near_cb.setChecked(bool(main.snap_near_point))
+        form.addRow("吸附标签", self.near_cb)
+
+        self.markers_cb = QtWidgets.QCheckBox("显示标记")
+        self.markers_cb.setChecked(bool(main.show_markers))
+        form.addRow("标记", self.markers_cb)
+
+        self.labels_cb = QtWidgets.QCheckBox("显示标记名称")
+        self.labels_cb.setChecked(bool(main.show_marker_labels))
+        form.addRow("标记名称", self.labels_cb)
+
+        self.raw_ts_cb = QtWidgets.QCheckBox("原始数据时间戳")
+        self.raw_ts_cb.setChecked(bool(main.raw_ts.isChecked()))
+        form.addRow("时间戳", self.raw_ts_cb)
+
+        self.zoom_unfollow_cb = QtWidgets.QCheckBox("缩放 X 轴时取消“跟随最新”")
+        self.zoom_unfollow_cb.setChecked(bool(main.auto_unfollow_zoom))
+        form.addRow("缩放联动", self.zoom_unfollow_cb)
+
+        self.drag_unfollow_cb = QtWidgets.QCheckBox("拖动时取消“跟随最新”")
+        self.drag_unfollow_cb.setChecked(bool(main.auto_unfollow_drag))
+        form.addRow("拖动联动", self.drag_unfollow_cb)
+
+        self.history_enabled_cb = QtWidgets.QCheckBox("关闭时保存、启动时加载历史")
+        self.history_enabled_cb.setChecked(bool(main.save_history_enabled))
+        form.addRow("历史持久化", self.history_enabled_cb)
+
+        self.reset_sizes_btn = QtWidgets.QPushButton("重置所有窗口大小")
+        self.reset_sizes_btn.clicked.connect(main._reset_all_window_sizes)
+        form.addRow("窗口大小", self.reset_sizes_btn)
+
+        lay.addLayout(form)
+        lay.addStretch(1)
+
+        row = QtWidgets.QHBoxLayout()
+        row.addStretch(1)
+        apply_btn = QtWidgets.QPushButton("应用")
+        apply_btn.setObjectName("primary")
+        apply_btn.clicked.connect(self._apply)
+        cancel_btn = QtWidgets.QPushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
+        row.addWidget(apply_btn)
+        row.addWidget(cancel_btn)
+        lay.addLayout(row)
+
+    def _apply(self) -> None:
+        m = self.main
+        m.window_spin.setValue(float(self.window_spin.value()))
+        m.history_spin.setValue(float(self.history_spin.value()))
+        m.save_history_enabled = bool(self.history_enabled_cb.isChecked())
+        m.snap_near_point = bool(self.near_cb.isChecked())
+        m.snap_mode = str(self.snap_mode_combo.currentData() or "point")
+        if hasattr(m, "snap_mode_combo"):
+            mi = m.snap_mode_combo.findData(m.snap_mode)
+            m.snap_mode_combo.setCurrentIndex(max(0, mi))
+        m.auto_unfollow_zoom = bool(self.zoom_unfollow_cb.isChecked())
+        m.auto_unfollow_drag = bool(self.drag_unfollow_cb.isChecked())
+        m.snap_cb.setChecked(bool(self.snap_cb.isChecked()))
+        m.snap_spin.setValue(int(self.snap_spin.value()))
+        m.show_markers_cb.setChecked(bool(self.markers_cb.isChecked()))
+        m.show_marker_labels_cb.setChecked(bool(self.labels_cb.isChecked()))
+        m.raw_ts.setChecked(bool(self.raw_ts_cb.isChecked()))
+        m._on_snap_changed()
+        m._refresh_markers()
+        m._schedule_save()
+        self.accept()
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self, config_path: str = "", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} — 高性能串口示波器")
+        if os.path.isfile(ICON_PATH):
+            try:
+                self.setWindowIcon(QtGui.QIcon(ICON_PATH))
+            except Exception:
+                pass
+        self.resize(1500, 920)
+        self.setMinimumSize(1120, 700)
+
+        self.config_path = config_path or CONFIG_PATH
+        if os.path.abspath(self.config_path) == os.path.abspath(CONFIG_PATH):
+            self.history_path = HISTORY_PATH
+        else:
+            stem = os.path.splitext(os.path.basename(self.config_path))[0]
+            self.history_path = os.path.join(_HERE, f"{stem}_history.npz")
+        self.cfg = load_config(self.config_path)
+
+        cfg_count = 1
+        try:
+            cfg_count = int(self.cfg.get("channel_count", 1))
+        except (TypeError, ValueError):
+            pass
+        max_idx = 1
+        for p in self.cfg.get("panels", []) if isinstance(self.cfg.get("panels"), list) else []:
+            for x in p.get("channels", []) if isinstance(p, dict) else []:
+                try:
+                    max_idx = max(max_idx, int(x) + 1)
+                except (TypeError, ValueError):
+                    pass
+        self.channel_count = max(1, min(MAX_CHANNELS, max(cfg_count, max_idx)))
+
+        self.channel_names = [f"通道{i + 1}" for i in range(MAX_CHANNELS)]
+        for i, name in enumerate(self.cfg.get("channel_names", [])[:MAX_CHANNELS]):
+            if isinstance(name, str) and name.strip():
+                self.channel_names[i] = name.strip()[:24]
+
+        self.channel_visible = [True] * MAX_CHANNELS
+        for i, v in enumerate(self.cfg.get("visible", [])[:MAX_CHANNELS]):
+            self.channel_visible[i] = bool(v)
+
+        self.markers: list[dict] = []
+        for item in self.cfg.get("markers", []) if isinstance(self.cfg.get("markers"), list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                t = float(item.get("t", 0.0))
+            except (TypeError, ValueError):
+                continue
+            self.markers.append({
+                "t": t,
+                "label": str(item.get("label", ""))[:40],
+                "visible": bool(item.get("visible", True)),
+            })
+        self.markers.sort(key=lambda m: m["t"])
+        self.show_markers = bool(self.cfg.get("show_markers", True))
+        self.show_marker_labels = bool(self.cfg.get("show_marker_labels", True))
+        self.snap_enabled = bool(self.cfg.get("snap_enabled", False))
+        try:
+            self.snap_px = max(4, min(60, int(self.cfg.get("snap_px", 12))))
+        except (TypeError, ValueError):
+            self.snap_px = 12
+        self.snap_near_point = bool(self.cfg.get("snap_near_point", True))
+        self.snap_mode = str(self.cfg.get("snap_mode", "point"))
+        if self.snap_mode not in ("point", "all"):
+            self.snap_mode = "point"
+        self.auto_unfollow_zoom = bool(self.cfg.get("auto_unfollow_zoom", True))
+        self.auto_unfollow_drag = bool(self.cfg.get("auto_unfollow_drag", True))
+        self.save_history_enabled = bool(self.cfg.get("save_history", True))
+        self._skip_history_on_close = False
+
+        self.buffer = ChannelBuffer(self.channel_count, CAPACITY)
+        self._history_loaded = False
+        self._load_history_file()
+        self.worker: Optional[BaseSource] = None
+        self.is_demo = False
+        self.connected_text = "未连接"
+
+        self.workspaces: list[dict] = []
+        self.current_workspace = 0
+        self.rows: list[ChannelRow] = []
+        self._channel_stretch = None
+        self.raw_segments: deque[tuple[float, bytes]] = deque()
+        self.raw_total = 0
+        self.raw_paused = False
+        self.plot_paused = False
+
+        self.last_stat_t = time.perf_counter()
+        self.last_frames = 0
+        self.fps = 0.0
+        self._last_raw_update = 0.0
+        self._tick_error = False
+        self._closing = False
+
+        self._save_timer = QtCore.QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self._save_now)
+
+        self.qsettings = QtCore.QSettings("INFINILOG", "INFINILOG")
+
+        self._build_ui()
+        self._apply_style()
+        self._refresh_ports()
+        self._apply_config()
+        self._refresh_markers()
+        self._restore_geometry()
+        if self._history_loaded:
+            QtCore.QTimer.singleShot(0, self._update_plots_from_buffer)
+        if self._history_loaded:
+            self.state_label.setText(f"已加载历史 · {self.buffer.count} 点")
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(PLOT_INTERVAL_MS)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self) -> None:
+        central = QtWidgets.QWidget()
+        root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(8, 6, 8, 8)
+        root.setSpacing(6)
+
+        header = QtWidgets.QHBoxLayout()
+        header.setContentsMargins(4, 0, 4, 0)
+        header.setSpacing(6)
+        brand = QtWidgets.QLabel(APP_NAME)
+        brand.setStyleSheet(
+            "font-size:10.5pt; font-weight:700; color:#4dd0e1; letter-spacing:1px;"
+        )
+        header.addWidget(brand)
+        header.addSpacing(2)
+        self.settings_btn = QtWidgets.QToolButton()
+        self.settings_btn.setText("⚙")
+        self.settings_btn.setObjectName("topIcon")
+        self.settings_btn.setToolTip("设置")
+        self.settings_btn.setFixedSize(26, 26)
+        self.settings_btn.clicked.connect(self._show_settings)
+        header.addWidget(self.settings_btn)
+        self.help_btn = QtWidgets.QToolButton()
+        self.help_btn.setText("?")
+        self.help_btn.setObjectName("topIcon")
+        self.help_btn.setToolTip("使用说明")
+        self.help_btn.setFixedSize(26, 26)
+        self.help_btn.clicked.connect(self._show_help)
+        header.addWidget(self.help_btn)
+        header.addStretch(1)
+        self.fps_label = QtWidgets.QLabel("0 帧/秒")
+        self.fps_label.setMinimumWidth(72)
+        self.fps_label.setStyleSheet("color:#7d8fa3;")
+        header.addWidget(self.fps_label)
+        root.addLayout(header)
+
+        main_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        top_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+
+        left = self._build_left_panel()
+        center = self._build_plot_area()
+        right = self._build_channel_panel()
+        top_split.addWidget(left)
+        top_split.addWidget(center)
+        top_split.addWidget(right)
+        top_split.setStretchFactor(0, 0)
+        top_split.setStretchFactor(1, 1)
+        top_split.setStretchFactor(2, 0)
+        top_split.setSizes([300, 880, 330])
+
+        main_split.addWidget(top_split)
+        self.bottom_tabs = self._build_bottom_tabs()
+        main_split.addWidget(self.bottom_tabs)
+        main_split.setStretchFactor(0, 3)
+        main_split.setStretchFactor(1, 1)
+        main_split.setSizes([650, 220])
+        root.addWidget(main_split)
+        self.setCentralWidget(central)
+
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(True)
+        self.state_label = QtWidgets.QLabel("未连接")
+        self.state_label.setStyleSheet("color:#8fa6b8;")
+        self.rx_label = QtWidgets.QLabel("接收 0 B")
+        self.tx_label = QtWidgets.QLabel("发送 0 B")
+        self.frame_label = QtWidgets.QLabel("帧 0")
+        self.drop_label = QtWidgets.QLabel("重同步 0")
+        for lbl in (self.rx_label, self.tx_label, self.frame_label, self.drop_label):
+            lbl.setStyleSheet("color:#7d8fa3; padding:0 8px;")
+            sb.addPermanentWidget(lbl)
+        sb.addWidget(self.state_label, 1)
+
+    def _build_left_panel(self) -> QtWidgets.QWidget:
+        panel = QtWidgets.QWidget()
+        panel.setObjectName("leftPanel")
+        v = QtWidgets.QVBoxLayout(panel)
+        v.setContentsMargins(2, 2, 2, 2)
+        v.setSpacing(8)
+
+        g1 = QtWidgets.QGroupBox("连接")
+        f1 = QtWidgets.QFormLayout(g1)
+        f1.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        f1.setContentsMargins(8, 8, 8, 8)
+
+        self.port_combo = QtWidgets.QComboBox()
+        self.port_combo.setMinimumWidth(150)
+        self.refresh_btn = QtWidgets.QPushButton("↻")
+        self.refresh_btn.setFixedWidth(30)
+        self.refresh_btn.setToolTip("刷新串口列表")
+        self.refresh_btn.clicked.connect(self._refresh_ports)
+        port_row = QtWidgets.QHBoxLayout()
+        port_row.setSpacing(4)
+        port_row.addWidget(self.port_combo, 1)
+        port_row.addWidget(self.refresh_btn)
+        f1.addRow("端口", port_row)
+
+        self.baud_combo = QtWidgets.QComboBox()
+        self.baud_combo.setEditable(True)
+        self.baud_combo.addItems(BAUD_RATES)
+        self.baud_combo.setCurrentText("115200")
+        f1.addRow("波特率", self.baud_combo)
+
+        self.protocol_combo = QtWidgets.QComboBox()
+        self.protocol_combo.addItem("JustFloat（浮点）", "JustFloat")
+        self.protocol_combo.addItem("FireWater（文本）", "FireWater")
+        self.protocol_combo.addItem("RawData（原始）", "RawData")
+        self.protocol_combo.setToolTip(
+            "JustFloat: N×float32 LE + 00 00 80 7F\n"
+            "FireWater: CSV 文本 + 换行\n"
+            "RawData: 仅原始字节，不绘图"
+        )
+        f1.addRow("协议", self.protocol_combo)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.connect_btn = QtWidgets.QPushButton("连接")
+        self.connect_btn.setObjectName("primary")
+        self.connect_btn.clicked.connect(self.toggle_connection)
+        self.demo_btn = QtWidgets.QPushButton("演示数据")
+        self.demo_btn.clicked.connect(self.toggle_demo)
+        btn_row.addWidget(self.connect_btn, 1)
+        btn_row.addWidget(self.demo_btn, 1)
+        f1.addRow(btn_row)
+        v.addWidget(g1)
+
+        g2 = QtWidgets.QGroupBox("串口参数")
+        f2 = QtWidgets.QFormLayout(g2)
+        f2.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        f2.setContentsMargins(8, 8, 8, 8)
+
+        self.databits_combo = QtWidgets.QComboBox()
+        self.databits_combo.addItems(["5", "6", "7", "8"])
+        self.databits_combo.setCurrentText("8")
+        f2.addRow("数据位", self.databits_combo)
+
+        self.parity_combo = QtWidgets.QComboBox()
+        for label, code in (("无", "N"), ("偶校验", "E"), ("奇校验", "O"), ("标记", "M"), ("空格", "S")):
+            self.parity_combo.addItem(label, code)
+        f2.addRow("校验", self.parity_combo)
+
+        self.stopbits_combo = QtWidgets.QComboBox()
+        for label, val in (("1", 1), ("1.5", 1.5), ("2", 2)):
+            self.stopbits_combo.addItem(label, val)
+        f2.addRow("停止位", self.stopbits_combo)
+
+        self.flow_combo = QtWidgets.QComboBox()
+        self.flow_combo.addItem("无", (False, False, False))
+        self.flow_combo.addItem("RTS/CTS", (False, True, False))
+        self.flow_combo.addItem("XON/XOFF", (True, False, False))
+        self.flow_combo.addItem("DSR/DTR", (False, False, True))
+        f2.addRow("流控", self.flow_combo)
+        v.addWidget(g2)
+
+        g3 = QtWidgets.QGroupBox("显示")
+        f3 = QtWidgets.QFormLayout(g3)
+        f3.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        f3.setContentsMargins(8, 8, 8, 8)
+
+        self.window_spin = QtWidgets.QDoubleSpinBox()
+        self.window_spin.setRange(1, 60)
+        self.window_spin.setDecimals(0)
+        self.window_spin.setValue(10)
+        self.window_spin.setSuffix(" s")
+        f3.addRow("时间窗", self.window_spin)
+
+        self.history_spin = QtWidgets.QDoubleSpinBox()
+        self.history_spin.setRange(10, 600)
+        self.history_spin.setDecimals(0)
+        self.history_spin.setValue(120)
+        self.history_spin.setSuffix(" s")
+        self.history_spin.setToolTip(
+            "取消“跟随最新”后可回看的历史长度；\n"
+            "缓冲最多保留 600 秒（1 kHz 时约 10 分钟）"
+        )
+        f3.addRow("历史缓冲", self.history_spin)
+
+        self.snap_cb = QtWidgets.QCheckBox("吸附波形")
+        self.snap_cb.setChecked(bool(self.snap_enabled))
+        self.snap_cb.setToolTip("鼠标靠近曲线时自动吸附到最近的数据点，并显示通道名和值")
+        self.snap_cb.toggled.connect(self._on_snap_changed)
+        self.snap_spin = QtWidgets.QSpinBox()
+        self.snap_spin.setRange(4, 60)
+        self.snap_spin.setValue(int(self.snap_px))
+        self.snap_spin.setSuffix(" px")
+        self.snap_spin.setEnabled(bool(self.snap_enabled))
+        self.snap_spin.valueChanged.connect(self._on_snap_changed)
+        self.snap_mode_combo = QtWidgets.QComboBox()
+        self.snap_mode_combo.addItem("最近一点", "point")
+        self.snap_mode_combo.addItem("X 轴全曲线", "all")
+        si = self.snap_mode_combo.findData(self.snap_mode)
+        self.snap_mode_combo.setCurrentIndex(max(0, si))
+        self.snap_mode_combo.currentIndexChanged.connect(self._on_snap_changed)
+        snap_row = QtWidgets.QHBoxLayout()
+        snap_row.addWidget(self.snap_cb)
+        snap_row.addWidget(QtWidgets.QLabel("范围"))
+        snap_row.addWidget(self.snap_spin, 1)
+        f3.addRow("吸附", snap_row)
+        f3.addRow("模式", self.snap_mode_combo)
+
+        hint = QtWidgets.QLabel("每个波形窗口可独立\n选择通道、缩放/拖动")
+        hint.setStyleSheet("color:#6f8396; font-size:8.5pt;")
+        f3.addRow(hint)
+
+        self.rx_pause_btn = QtWidgets.QPushButton("停止接收")
+        self.rx_pause_btn.setObjectName("warn")
+        self.rx_pause_btn.setCheckable(True)
+        self.rx_pause_btn.setToolTip(
+            "保持串口连接，但停止写入缓冲；停止期间收到的数据会丢弃。\n"
+            "恢复后继续接收，时间轴会留下一个空档。"
+        )
+        self.rx_pause_btn.toggled.connect(self._on_rx_pause)
+        self.rx_pause_btn.setEnabled(False)
+        f3.addRow(self.rx_pause_btn)
+
+        self.pause_btn = QtWidgets.QPushButton("冻结画面")
+        self.pause_btn.setObjectName("primary")
+        self.pause_btn.setCheckable(True)
+        self.pause_btn.toggled.connect(self._on_pause)
+        self.pause_btn.setToolTip("只冻结绘图刷新，串口和缓冲继续接收")
+        self.clear_btn = QtWidgets.QPushButton("清空")
+        self.clear_btn.setObjectName("danger")
+        self.clear_btn.clicked.connect(self._clear_data)
+        row2 = QtWidgets.QHBoxLayout()
+        row2.addWidget(self.pause_btn)
+        row2.addWidget(self.clear_btn)
+        f3.addRow(row2)
+        v.addWidget(g3)
+        v.addStretch(1)
+        return panel
+
+    @property
+    def panels(self) -> list[PlotPanel]:
+        if 0 <= self.current_workspace < len(self.workspaces):
+            return self.workspaces[self.current_workspace]["panels"]
+        return []
+
+    def _all_panels(self) -> list[PlotPanel]:
+        return [p for ws in self.workspaces for p in ws["panels"]]
+
+    @property
+    def panel_scroll(self):
+        if 0 <= self.current_workspace < len(self.workspaces):
+            return self.workspaces[self.current_workspace]["scroll"]
+        return None
+
+    @property
+    def panel_grid(self):
+        if 0 <= self.current_workspace < len(self.workspaces):
+            return self.workspaces[self.current_workspace]["layout"]
+        return None
+
+    def _build_plot_area(self) -> QtWidgets.QWidget:
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        v.setContentsMargins(2, 2, 2, 2)
+        v.setSpacing(4)
+
+        self.workspace_tabs = QtWidgets.QTabWidget()
+        self.workspace_tabs.setObjectName("workspaceTabs")
+        self.workspace_tabs.setDocumentMode(True)
+        self.workspace_tabs.setStyleSheet(
+            "QTabWidget::pane { border: 0; background: transparent; }"
+            "QTabBar { border: 0; background: transparent; }"
+        )
+        self.workspace_tabs.setTabsClosable(False)
+        self.workspace_tabs.tabBar().setExpanding(False)
+        self.workspace_tabs.tabBar().setDrawBase(False)
+        self.workspace_tabs.tabBar().setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.workspace_tabs.tabBar().customContextMenuRequested.connect(self._tab_context_menu)
+        self.workspace_tabs.tabCloseRequested.connect(self._close_workspace)
+        self.workspace_tabs.currentChanged.connect(self._switch_workspace)
+        self.workspace_tabs.tabBarDoubleClicked.connect(self._rename_workspace)
+        self.ws_add_btn = QtWidgets.QToolButton()
+        self.ws_add_btn.setText("+")
+        self.ws_add_btn.setObjectName("topIcon")
+        self.ws_add_btn.setToolTip("新建工作区")
+        self.ws_add_btn.setFixedSize(26, 26)
+        self.ws_add_btn.clicked.connect(self._add_workspace)
+        self.workspace_tabs.setCornerWidget(self.ws_add_btn, QtCore.Qt.Corner.TopRightCorner)
+        v.addWidget(self.workspace_tabs, 1)
+
+        self.workspace_tabs.blockSignals(True)
+        saved_ws = self.cfg.get("workspaces") if isinstance(self.cfg.get("workspaces"), list) else []
+        if not saved_ws:
+            saved = self.cfg.get("panels") if isinstance(self.cfg.get("panels"), list) else []
+            if not saved:
+                saved = [{
+                    "title": "波形 1",
+                    "channels": list(range(min(4, self.channel_count))),
+                    "auto_y": True,
+                    "follow": True,
+                }]
+            saved_ws = [{"name": "工作区 1", "panels": saved}]
+        for ws_cfg in saved_ws:
+            if isinstance(ws_cfg, dict):
+                self._create_workspace(ws_cfg)
+        if not self.workspaces:
+            self._create_workspace({"name": "工作区 1", "panels": []})
+        try:
+            idx = int(self.cfg.get("current_workspace", 0))
+        except (TypeError, ValueError):
+            idx = 0
+        self.current_workspace = max(0, min(idx, len(self.workspaces) - 1))
+        self.workspace_tabs.setCurrentIndex(self.current_workspace)
+        self.workspace_tabs.blockSignals(False)
+        self._reflow_panels()
+        return w
+
+    def _create_workspace(self, ws_cfg: dict) -> dict:
+        name = str(ws_cfg.get("name") or f"工作区 {len(self.workspaces) + 1}")[:24]
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        layout_scroll = QtWidgets.QScrollArea()
+        layout_scroll.setWidgetResizable(True)
+        layout_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        host = QtWidgets.QWidget()
+        host_layout = QtWidgets.QVBoxLayout(host)
+        host_layout.setContentsMargins(0, 0, 0, 0)
+        host_layout.setSpacing(0)
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(10)
+        host_layout.addWidget(splitter, 1)
+        layout_scroll.setWidget(host)
+        lay.addWidget(layout_scroll, 1)
+        ws = {
+            "name": name,
+            "page": page,
+            "scroll": layout_scroll,
+            "host": host,
+            "layout": host_layout,
+            "splitter": splitter,
+            "panels": [],
+            "maximized": None,
+            "bottom_handle": None,
+        }
+        bottom_handle = BottomResizeHandle(
+            lambda w=ws: self._bottom_resize_start(w),
+            lambda delta, w=ws: self._bottom_resize_move(w, delta),
+            parent=host,
+        )
+        ws["bottom_handle"] = bottom_handle
+        host_layout.addWidget(bottom_handle, 0)
+        self.workspaces.append(ws)
+        self.workspace_tabs.addTab(page, name)
+        self._refresh_tab_buttons()
+        saved = ws_cfg.get("panels") if isinstance(ws_cfg.get("panels"), list) else []
+        for cfg in saved:
+            if isinstance(cfg, dict):
+                self._create_panel(cfg, ws)
+        if not ws["panels"]:
+            self._create_panel({
+                "title": "波形 1",
+                "channels": list(range(min(4, self.channel_count))),
+                "auto_y": True,
+                "follow": True,
+            }, ws)
+        self._reflow_workspace(ws)
+        return ws
+
+    def _create_panel(self, cfg: dict, ws: Optional[dict] = None) -> PlotPanel:
+        ws = ws or (self.workspaces[self.current_workspace] if self.workspaces else None)
+        if ws is None:
+            raise RuntimeError("no workspace")
+        title = str(cfg.get("title") or f"波形 {len(ws["panels"]) + 1}")[:32]
+        channels = []
+        for x in cfg.get("channels", []):
+            try:
+                x = int(x)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= x < MAX_CHANNELS:
+                channels.append(x)
+        panel = PlotPanel(
+            title,
+            channels,
+            auto_y=bool(cfg.get("auto_y", True)),
+            follow=bool(cfg.get("follow", True)),
+            readout=bool(cfg.get("readout", False)),
+            crosshair=bool(cfg.get("crosshair", True)),
+        )
+        panel.set_channels(self.channel_count, self.channel_names, self._channel_colors(), self.channel_visible)
+        panel.set_markers(
+            [m for m in self.markers if m.get("visible", True)],
+            self.show_markers,
+            self.show_marker_labels,
+        )
+        panel.set_snap(self.snap_enabled, self.snap_px, self.snap_near_point, self.snap_mode)
+        panel.set_interaction_options(self.auto_unfollow_zoom, self.auto_unfollow_drag)
+        panel.changed.connect(lambda p=panel: self._on_panel_changed(p))
+        panel.close_requested.connect(lambda p=panel: self._remove_panel(p))
+        panel.marker_requested.connect(self._add_marker_at)
+        panel.marker_delete_requested.connect(self._delete_marker_at)
+        panel.maximize_requested.connect(lambda p=panel: self._toggle_maximize(p))
+        panel.new_requested.connect(lambda p=panel: self._add_panel_after(p))
+        ws["panels"].append(panel)
+        return panel
+
+    def _reflow_workspace(self, ws: dict) -> None:
+        panels = ws["panels"]
+        maxp = ws.get("maximized")
+        if maxp not in panels:
+            maxp = None
+            ws["maximized"] = None
+        old = ws.get("splitter")
+        if old is not None:
+            for p in panels:
+                p.setParent(None)
+            ws["layout"].removeWidget(old)
+            old.deleteLater()
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(10)
+        splitter.splitterMoved.connect(
+            lambda _pos, idx, w=ws: self._grow_workspace(w, idx)
+        )
+        ws["splitter"] = splitter
+        ws["_split_sizes"] = None
+        ws["layout"].insertWidget(0, splitter, 1)
+
+        if maxp is not None:
+            for p in panels:
+                p.setVisible(p is maxp)
+                p.set_closable(len(panels) > 1)
+                p.set_maximized(p is maxp)
+            splitter.addWidget(maxp)
+            maxp.show()
+            ws["host"].setMinimumHeight(480)
+            return
+
+        for p in panels:
+            p.setVisible(True)
+            p.set_maximized(False)
+        cols = 1 if len(panels) <= 1 else 2
+        for start in range(0, len(panels), cols):
+            row_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+            row_split.setChildrenCollapsible(False)
+            row_split.setHandleWidth(10)
+            for panel in panels[start:start + cols]:
+                row_split.addWidget(panel)
+                panel.set_closable(len(panels) > 1)
+                panel.show()
+            splitter.addWidget(row_split)
+            row_split.setSizes([1] * row_split.count())
+        ws["host"].setMinimumHeight(0)
+
+    def _grow_workspace(self, ws: dict, index: int) -> None:
+        if ws.get("maximized") is not None:
+            return
+        splitter = ws.get("splitter")
+        if splitter is None:
+            return
+        sizes = list(splitter.sizes())
+        prev = ws.get("_split_sizes")
+        if prev is None or len(prev) != len(sizes) or index >= len(sizes):
+            ws["_split_sizes"] = sizes
+            return
+        delta = sizes[index] - prev[index]
+        if delta <= 0:
+            ws["_split_sizes"] = sizes
+            return
+        # 只把增加的高度补给分隔条上方那一行，下方窗口保持原高度
+        host = ws["host"]
+        target = list(prev)
+        target[index] += delta
+        ws["_split_sizes"] = target
+        host.setMinimumHeight(min(12000, max(host.height(), sum(prev)) + delta))
+        QtCore.QTimer.singleShot(0, lambda s=splitter, z=target: s.setSizes(z))
+
+    def _bottom_resize_start(self, ws: dict) -> None:
+        splitter = ws.get("splitter")
+        if splitter is None:
+            return
+        sizes = list(splitter.sizes())
+        if not sizes:
+            return
+        ws["_bottom_sizes"] = sizes
+        ws["_bottom_last"] = sizes[-1]
+        ws["_bottom_host"] = max(ws["host"].height(), sum(sizes))
+
+    def _bottom_resize_move(self, ws: dict, delta: int) -> None:
+        splitter = ws.get("splitter")
+        sizes = ws.get("_bottom_sizes")
+        last0 = ws.get("_bottom_last")
+        host0 = ws.get("_bottom_host")
+        if splitter is None or sizes is None or last0 is None or host0 is None:
+            return
+        delta = int(delta)
+        if last0 + delta < 160:
+            delta = 160 - last0
+        if host0 + delta < 160:
+            delta = 160 - host0
+        if delta == 0:
+            return
+        target = list(sizes)
+        target[-1] = last0 + delta
+        ws["host"].setMinimumHeight(max(0, host0 + delta))
+        QtCore.QTimer.singleShot(0, lambda s=splitter, z=target: s.setSizes(z))
+
+    def _reset_all_window_sizes(self) -> None:
+        for ws in self.workspaces:
+            ws["maximized"] = None
+            ws["host"].setMinimumHeight(0)
+            ws["_split_sizes"] = None
+            self._reflow_workspace(ws)
+            ws["scroll"].verticalScrollBar().setValue(0)
+        self._reflow_panels()
+        self._schedule_save()
+
+    def _reflow_panels(self) -> None:
+        if 0 <= self.current_workspace < len(self.workspaces):
+            self._reflow_workspace(self.workspaces[self.current_workspace])
+
+    def _toggle_maximize(self, panel: PlotPanel) -> None:
+        ws = self.workspaces[self.current_workspace]
+        ws["maximized"] = None if ws.get("maximized") is panel else panel
+        self._reflow_workspace(ws)
+
+    def _tab_context_menu(self, pos) -> None:
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("新建工作区", self._add_workspace)
+        menu.addAction("重置所有窗口大小", self._reset_all_window_sizes)
+        menu.exec(self.workspace_tabs.tabBar().mapToGlobal(pos))
+
+    def _refresh_tab_buttons(self) -> None:
+        bar = self.workspace_tabs.tabBar()
+        for i in range(self.workspace_tabs.count()):
+            btn = QtWidgets.QToolButton()
+            btn.setText("×")
+            btn.setObjectName("tabClose")
+            btn.setToolTip("关闭工作区")
+            btn.setFixedSize(17, 17)
+            btn.setVisible(self.workspace_tabs.count() > 1)
+            btn.clicked.connect(lambda _=False, idx=i: self._close_workspace(idx))
+            bar.setTabButton(i, QtWidgets.QTabBar.ButtonPosition.RightSide, btn)
+
+    def _switch_workspace(self, index: int) -> None:
+        if index < 0 or index >= len(self.workspaces):
+            return
+        self.current_workspace = index
+        self._reflow_panels()
+        self._refresh_markers()
+        self._update_plots_from_buffer()
+        self._schedule_save()
+
+    def _add_workspace(self) -> None:
+        ws = self._create_workspace({"name": f"工作区 {len(self.workspaces) + 1}", "panels": []})
+        self.workspace_tabs.blockSignals(True)
+        self.workspace_tabs.setCurrentWidget(ws["page"])
+        self.workspace_tabs.blockSignals(False)
+        self.current_workspace = len(self.workspaces) - 1
+        self._refresh_tab_buttons()
+        self._reflow_panels()
+        self._schedule_save()
+
+    def _close_workspace(self, index: int) -> None:
+        if len(self.workspaces) <= 1 or index < 0 or index >= len(self.workspaces):
+            return
+        ws = self.workspaces.pop(index)
+        self.workspace_tabs.blockSignals(True)
+        self.workspace_tabs.removeTab(index)
+        self.workspace_tabs.blockSignals(False)
+        ws["page"].deleteLater()
+        if index < self.current_workspace:
+            self.current_workspace -= 1
+        elif self.current_workspace >= len(self.workspaces):
+            self.current_workspace = len(self.workspaces) - 1
+        self.workspace_tabs.blockSignals(True)
+        self.workspace_tabs.setCurrentIndex(self.current_workspace)
+        self.workspace_tabs.blockSignals(False)
+        self._refresh_tab_buttons()
+        self._reflow_panels()
+        self._refresh_markers()
+        self._update_plots_from_buffer()
+        self._schedule_save()
+
+    def _rename_workspace(self, index: int) -> None:
+        if index < 0 or index >= len(self.workspaces):
+            return
+        ws = self.workspaces[index]
+        name, ok = QtWidgets.QInputDialog.getText(self, "重命名工作区", "名称：", text=ws["name"])
+        if ok and name.strip():
+            ws["name"] = name.strip()[:24]
+            self.workspace_tabs.setTabText(index, ws["name"])
+            self._schedule_save()
+
+    def _add_panel(self) -> None:
+        self._add_panel_after(None)
+
+    def _add_panel_after(self, anchor: Optional[PlotPanel]) -> None:
+        ws = self.workspaces[self.current_workspace]
+        n = self.channel_count
+        panel = self._create_panel({
+            "title": f"波形 {len(self.panels) + 1}",
+            "channels": list(range(min(4, n))),
+            "auto_y": True,
+            "follow": True,
+        }, ws)
+        if anchor in ws["panels"]:
+            idx = ws["panels"].index(anchor) + 1
+            ws["panels"].remove(panel)
+            ws["panels"].insert(idx, panel)
+        ws["maximized"] = None
+        self._reflow_panels()
+        self.panel_scroll.ensureWidgetVisible(panel)
+        self._schedule_save()
+
+    def _remove_panel(self, panel: PlotPanel) -> None:
+        if len(self.panels) <= 1:
+            return
+        if panel in self.panels:
+            self.panels.remove(panel)
+        panel.setParent(None)
+        panel.deleteLater()
+        self._reflow_panels()
+        self._schedule_save()
+
+    def _on_panel_changed(self, panel: PlotPanel) -> None:
+        self._schedule_save()
+
+    def _show_help(self) -> None:
+        HelpDialog(self).exec()
+
+    def _show_settings(self) -> None:
+        SettingsDialog(self).exec()
+
+    # ------------------------------------------------------------- markers
+    def _refresh_markers(self) -> None:
+        visible = [m for m in self.markers if m.get("visible", True)]
+        for panel in self._all_panels():
+            panel.set_markers(visible, self.show_markers, self.show_marker_labels)
+
+    def _refresh_marker_table(self) -> None:
+        if not hasattr(self, "marker_table"):
+            return
+        self.marker_table.setRowCount(0)
+        for i, m in enumerate(self.markers):
+            row = self.marker_table.rowCount()
+            self.marker_table.insertRow(row)
+
+            cb = QtWidgets.QCheckBox()
+            cb.setChecked(bool(m.get("visible", True)))
+            cb.toggled.connect(lambda checked, idx=i: self._on_marker_visible(idx, checked))
+            self.marker_table.setCellWidget(row, 0, cb)
+
+            t_item = QtWidgets.QTableWidgetItem(f"{float(m.get('t', 0.0)):.3f} s")
+            t_item.setFlags(t_item.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            self.marker_table.setItem(row, 1, t_item)
+
+            edit = QtWidgets.QLineEdit(str(m.get("label", "")))
+            edit.setMaxLength(40)
+            edit.editingFinished.connect(
+                lambda idx=i, widget=edit: self._on_marker_label(idx, widget.text())
+            )
+            self.marker_table.setCellWidget(row, 2, edit)
+
+            btn = QtWidgets.QPushButton("删除")
+            btn.clicked.connect(lambda _=False, idx=i: self._delete_marker(idx))
+            self.marker_table.setCellWidget(row, 3, btn)
+            self.marker_table.setRowHeight(row, 30)
+
+    def _add_marker_latest(self) -> None:
+        t = self.buffer.latest_ts()
+        if t is None:
+            self.statusBar().showMessage("还没有收到数据，无法在最新时间添加标记", 3000)
+            return
+        self._add_marker_at(t)
+
+    def _add_marker_at(self, t: float) -> None:
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(t):
+            return
+        default = f"标记 {len(self.markers) + 1}"
+        text, ok = QtWidgets.QInputDialog.getText(
+            self,
+            "添加标记",
+            "标记名称（可留空）：",
+            QtWidgets.QLineEdit.EchoMode.Normal,
+            default,
+        )
+        if not ok:
+            return
+        self.markers.append({"t": t, "label": str(text).strip()[:40], "visible": True})
+        self.markers.sort(key=lambda m: float(m.get("t", 0.0)))
+        self._refresh_markers()
+        self._refresh_marker_table()
+        self._schedule_save()
+
+    def _on_marker_visible(self, index: int, checked: bool) -> None:
+        if 0 <= index < len(self.markers):
+            self.markers[index]["visible"] = bool(checked)
+            self._refresh_markers()
+            self._schedule_save()
+
+    def _on_marker_label(self, index: int, text: str) -> None:
+        if 0 <= index < len(self.markers):
+            label = str(text).strip()[:40]
+            if self.markers[index].get("label", "") == label:
+                return
+            self.markers[index]["label"] = label
+            self._refresh_markers()
+            self._schedule_save()
+
+    def _delete_marker(self, index: int) -> None:
+        if 0 <= index < len(self.markers):
+            self.markers.pop(index)
+            self._refresh_markers()
+            self._refresh_marker_table()
+            self._schedule_save()
+
+    def _delete_marker_at(self, t: float) -> None:
+        if not self.markers:
+            return
+        target = float(t)
+        idx = min(
+            range(len(self.markers)),
+            key=lambda i: abs(float(self.markers[i].get("t", 0.0)) - target),
+        )
+        if abs(float(self.markers[idx].get("t", 0.0)) - target) > 1e-6:
+            return
+        label = str(self.markers[idx].get("label", ""))
+        self.markers.pop(idx)
+        self._refresh_markers()
+        self._refresh_marker_table()
+        self._schedule_save()
+        self.statusBar().showMessage(f"已删除标记：{label or '未命名'}", 3000)
+
+    def _delete_selected_markers(self) -> None:
+        if not hasattr(self, "marker_table"):
+            return
+        rows = sorted({i.row() for i in self.marker_table.selectionModel().selectedRows()}, reverse=True)
+        if not rows:
+            self.statusBar().showMessage("请先在标记表格里选中要删除的行", 3000)
+            return
+        for row in rows:
+            if 0 <= row < len(self.markers):
+                self.markers.pop(row)
+        self._refresh_markers()
+        self._refresh_marker_table()
+        self._schedule_save()
+
+    def _clear_markers(self) -> None:
+        if not self.markers:
+            return
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("清除标记")
+        box.setText("确定清除全部标记吗？（不会删除波形历史）")
+        yes = box.addButton("清除", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        self.markers.clear()
+        self._refresh_markers()
+        self._refresh_marker_table()
+        self._schedule_save()
+
+    def _on_show_markers(self, checked: bool) -> None:
+        self.show_markers = bool(checked)
+        self._refresh_markers()
+        self._schedule_save()
+
+    def _on_show_marker_labels(self, checked: bool) -> None:
+        self.show_marker_labels = bool(checked)
+        self._refresh_markers()
+        self._schedule_save()
+
+    def _on_snap_changed(self, *args) -> None:
+        self.snap_enabled = bool(self.snap_cb.isChecked())
+        self.snap_px = int(self.snap_spin.value())
+        if hasattr(self, "snap_mode_combo"):
+            self.snap_mode = str(self.snap_mode_combo.currentData() or "point")
+        self.snap_spin.setEnabled(self.snap_enabled)
+        for panel in self._all_panels():
+            panel.set_snap(self.snap_enabled, self.snap_px, self.snap_near_point, self.snap_mode)
+            panel.set_interaction_options(self.auto_unfollow_zoom, self.auto_unfollow_drag)
+        self._schedule_save()
+
+    def _build_channel_panel(self) -> QtWidgets.QWidget:
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        v.setContentsMargins(2, 2, 2, 2)
+        v.setSpacing(4)
+
+        g = QtWidgets.QGroupBox("通道数据")
+        lay = QtWidgets.QVBoxLayout(g)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(4)
+
+        head = QtWidgets.QHBoxLayout()
+        self.channel_count_label = QtWidgets.QLabel(f"通道数 {self.channel_count}")
+        self.channel_count_label.setStyleSheet("font-weight:600; color:#e6edf3;")
+        self.reset_names_btn = QtWidgets.QPushButton("重置名称")
+        self.reset_names_btn.setToolTip("把所有通道名恢复为 通道1、通道2 ...")
+        self.reset_names_btn.clicked.connect(self._reset_names)
+        head.addWidget(self.channel_count_label)
+        head.addStretch(1)
+        head.addWidget(self.reset_names_btn)
+        lay.addLayout(head)
+
+        self.channel_scroll = QtWidgets.QScrollArea()
+        self.channel_scroll.setWidgetResizable(True)
+        self.channel_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.channel_host = QtWidgets.QWidget()
+        self.channel_layout = QtWidgets.QVBoxLayout(self.channel_host)
+        self.channel_layout.setContentsMargins(0, 0, 0, 0)
+        self.channel_layout.setSpacing(1)
+        self.channel_scroll.setWidget(self.channel_host)
+        lay.addWidget(self.channel_scroll, 1)
+        v.addWidget(g, 1)
+
+        self._rebuild_channel_rows(self.channel_count)
+        return w
+
+    def _channel_colors(self) -> list[str]:
+        return [channel_color(i) for i in range(MAX_CHANNELS)]
+
+    def _rebuild_channel_rows(self, count: int) -> None:
+        count = max(1, min(int(count), MAX_CHANNELS))
+        for row in self.rows:
+            row.setParent(None)
+            row.deleteLater()
+        self.rows.clear()
+        if self._channel_stretch is not None:
+            self.channel_layout.removeItem(self._channel_stretch)
+            self._channel_stretch = None
+        for i in range(count):
+            row = ChannelRow(i, channel_color(i), self.channel_names[i], self.channel_visible[i])
+            row.set_visible_style(self.channel_visible[i])
+            row.renamed.connect(self._on_rename)
+            row.visibility_changed.connect(self._on_visibility)
+            self.channel_layout.addWidget(row)
+            self.rows.append(row)
+        self._channel_stretch = self.channel_layout.addStretch(1)
+        self.channel_count_label.setText(f"通道数 {count}")
+
+    def _build_bottom_tabs(self) -> QtWidgets.QTabWidget:
+        tabs = QtWidgets.QTabWidget()
+
+        raw = QtWidgets.QWidget()
+        self.raw_page = raw
+        rv = QtWidgets.QVBoxLayout(raw)
+        rv.setContentsMargins(4, 4, 4, 4)
+        rv.setSpacing(4)
+
+        rbar = QtWidgets.QHBoxLayout()
+        rbar.addWidget(QtWidgets.QLabel("显示"))
+        self.raw_mode = QtWidgets.QComboBox()
+        self.raw_mode.addItem("文本", "ASCII")
+        self.raw_mode.addItem("十六进制", "HEX")
+        rbar.addWidget(self.raw_mode)
+
+        self.raw_ts = QtWidgets.QCheckBox("时间戳")
+        self.raw_ts.setToolTip("按接收批次显示 时:分:秒.毫秒；文本/十六进制模式都生效")
+        rbar.addWidget(self.raw_ts)
+
+        self.raw_pause_btn = QtWidgets.QPushButton("停止接收")
+        self.raw_pause_btn.setObjectName("warn")
+        self.raw_pause_btn.setCheckable(True)
+        self.raw_pause_btn.setToolTip("与左侧“停止接收”联动：停止后串口保持连接，新数据丢弃")
+        self.raw_pause_btn.toggled.connect(self._on_raw_pause)
+        self.raw_pause_btn.setEnabled(False)
+        rbar.addWidget(self.raw_pause_btn)
+
+        self.raw_clear_btn = QtWidgets.QPushButton("清空")
+        self.raw_clear_btn.setObjectName("danger")
+        self.raw_clear_btn.clicked.connect(self._clear_raw)
+        rbar.addWidget(self.raw_clear_btn)
+
+        self.raw_copy_btn = QtWidgets.QPushButton("复制")
+        self.raw_copy_btn.clicked.connect(self._copy_raw)
+        rbar.addWidget(self.raw_copy_btn)
+
+        rbar.addStretch(1)
+        self.raw_info = QtWidgets.QLabel("0 B")
+        self.raw_info.setStyleSheet("color:#7d8fa3;")
+        rbar.addWidget(self.raw_info)
+        rv.addLayout(rbar)
+
+        self.raw_edit = QtWidgets.QPlainTextEdit()
+        self.raw_edit.setReadOnly(True)
+        self.raw_edit.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        self.raw_edit.setMaximumBlockCount(6000)
+        self.raw_edit.setStyleSheet(
+            "font-family: Consolas, 'Cascadia Mono', monospace; font-size: 9pt;"
+        )
+        rv.addWidget(self.raw_edit, 1)
+        tabs.addTab(raw, "原始数据")
+
+        send = QtWidgets.QWidget()
+        sv = QtWidgets.QVBoxLayout(send)
+        sv.setContentsMargins(4, 4, 4, 4)
+        sv.setSpacing(4)
+
+        self.send_edit = QtWidgets.QPlainTextEdit()
+        self.send_edit.setPlaceholderText("输入要发送的内容…  Ctrl+回车 发送")
+        self.send_edit.setMaximumHeight(90)
+        sv.addWidget(self.send_edit, 1)
+
+        sbar = QtWidgets.QHBoxLayout()
+        self.send_hex = QtWidgets.QCheckBox("十六进制")
+        sbar.addWidget(self.send_hex)
+        sbar.addWidget(QtWidgets.QLabel("行尾"))
+        self.send_eol = QtWidgets.QComboBox()
+        self.send_eol.addItems(["无", "\\n", "\\r", "\\r\\n"])
+        sbar.addWidget(self.send_eol)
+        sbar.addStretch(1)
+        self.send_btn = QtWidgets.QPushButton("发送")
+        self.send_btn.setObjectName("primary")
+        self.send_btn.clicked.connect(self._send_data)
+        sbar.addWidget(self.send_btn)
+        sv.addLayout(sbar)
+
+        shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Return"), self.send_edit)
+        shortcut.activated.connect(self._send_data)
+        tabs.addTab(send, "发送")
+
+        # 标记 -------------------------------------------------------------
+        marker = QtWidgets.QWidget()
+        mv = QtWidgets.QVBoxLayout(marker)
+        mv.setContentsMargins(4, 4, 4, 4)
+        mv.setSpacing(4)
+
+        mbar = QtWidgets.QHBoxLayout()
+        self.add_marker_btn = QtWidgets.QPushButton("添加当前时间标记")
+        self.add_marker_btn.setObjectName("primary")
+        self.add_marker_btn.clicked.connect(self._add_marker_latest)
+        mbar.addWidget(self.add_marker_btn)
+
+        self.delete_marker_btn = QtWidgets.QPushButton("删除选中标记")
+        self.delete_marker_btn.clicked.connect(self._delete_selected_markers)
+        mbar.addWidget(self.delete_marker_btn)
+
+        self.show_markers_cb = QtWidgets.QCheckBox("显示标记")
+        self.show_markers_cb.setChecked(bool(self.show_markers))
+        self.show_markers_cb.toggled.connect(self._on_show_markers)
+        mbar.addWidget(self.show_markers_cb)
+
+        self.show_marker_labels_cb = QtWidgets.QCheckBox("显示名称")
+        self.show_marker_labels_cb.setChecked(bool(self.show_marker_labels))
+        self.show_marker_labels_cb.toggled.connect(self._on_show_marker_labels)
+        mbar.addWidget(self.show_marker_labels_cb)
+
+        self.clear_markers_btn = QtWidgets.QPushButton("清除全部标记")
+        self.clear_markers_btn.clicked.connect(self._clear_markers)
+        mbar.addWidget(self.clear_markers_btn)
+        mbar.addStretch(1)
+        mv.addLayout(mbar)
+
+        self.marker_table = QtWidgets.QTableWidget(0, 4)
+        self.marker_table.setHorizontalHeaderLabels(["显示", "时间", "名称", "删除"])
+        self.marker_table.verticalHeader().setVisible(False)
+        self.marker_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.marker_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.marker_table.setMinimumHeight(100)
+        self.marker_table.horizontalHeader().setSectionResizeMode(
+            0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.marker_table.horizontalHeader().setSectionResizeMode(
+            1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.marker_table.horizontalHeader().setSectionResizeMode(
+            2, QtWidgets.QHeaderView.ResizeMode.Stretch
+        )
+        self.marker_table.horizontalHeader().setSectionResizeMode(
+            3, QtWidgets.QHeaderView.ResizeMode.ResizeToContents
+        )
+        mv.addWidget(self.marker_table, 1)
+        del_shortcut = QtGui.QShortcut(QtGui.QKeySequence.Delete, self.marker_table)
+        del_shortcut.activated.connect(self._delete_selected_markers)
+        tabs.addTab(marker, "标记")
+        self._refresh_marker_table()
+        return tabs
+
+    # ------------------------------------------------------------- styling
+    def _apply_style(self) -> None:
+        self.setStyleSheet(
+            """
+            QMainWindow, QWidget {
+                background: #0f141a;
+                color: #d7e0e8;
+                font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+                font-size: 9.5pt;
+            }
+            QWidget#panelCard {
+                background: #0e151d;
+                border: 1px solid #1b2936;
+                border-top: 0;
+                border-radius: 0 0 7px 7px;
+            }
+            QWidget#panelCard QLabel,
+            QWidget#panelCard QCheckBox {
+                background: transparent;
+            }
+            QWidget#panelCard QCheckBox {
+                font-size: 8.5pt;
+                padding: 1px 3px;
+            }
+            QWidget#leftPanel, QWidget#rightPanel {
+                background: #0b1016;
+            }
+            QWidget#leftPanel QGroupBox,
+            QWidget#rightPanel QGroupBox {
+                background: #0d141b;
+                border-color: #1d2935;
+            }
+            QGroupBox {
+                border: 1px solid #243241;
+                border-radius: 7px;
+                margin-top: 9px;
+                padding-top: 7px;
+                background: #111820;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 4px;
+                color: #8fa6b8;
+            }
+            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+                background: #0b1117;
+                border: 1px solid #2a3a4b;
+                border-radius: 4px;
+                padding: 3px 6px;
+                min-height: 24px;
+                selection-background-color: #2f81f7;
+            }
+            QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus {
+                border-color: #2f81f7;
+            }
+            QComboBox QAbstractItemView {
+                background: #111820;
+                border: 1px solid #2a3a4b;
+                selection-background-color: #1f3a5a;
+            }
+            QPushButton {
+                background: #17222e;
+                border: 1px solid #2b3d50;
+                border-radius: 5px;
+                padding: 5px 10px;
+                min-height: 22px;
+            }
+            QPushButton:hover { background: #213244; }
+            QPushButton:pressed { background: #0f1922; }
+            QPushButton:checked { background: #2f81f7; color: #fff; border-color: #2f81f7; }
+            QPushButton#primary {
+                background: #2f81f7;
+                color: #ffffff;
+                border: 1px solid #2f81f7;
+                font-weight: 600;
+            }
+            QPushButton#primary:hover { background: #3d8ef8; }
+            QPushButton#warn {
+                color: #ffd166;
+                border-color: #6b5424;
+                background: #1e1a12;
+            }
+            QPushButton#warn:hover { background: #2a2415; }
+            QPushButton#warn:checked {
+                background: #8a6d1f;
+                color: #ffffff;
+                border-color: #ffd166;
+            }
+            QPushButton#danger {
+                color: #ff7875;
+                border-color: #5c2b2b;
+                background: #1b1214;
+            }
+            QPushButton#danger:hover { background: #2b171a; border-color: #ff7875; }
+            QPushButton:disabled { color: #5d6b7a; background: #121920; }
+            QPushButton#primary:disabled {
+                color: #5d6b7a;
+                background: #17222e;
+                border-color: #2b3d50;
+            }
+            QToolButton {
+                background: #17222e;
+                border: 1px solid #2b3d50;
+                border-radius: 4px;
+                padding: 3px 8px;
+                min-height: 22px;
+            }
+            QToolButton:hover { background: #213244; }
+            QToolButton#topIcon {
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                padding: 0;
+                color: #8fa6b8;
+                font-size: 12pt;
+            }
+            QToolButton#topIcon:hover {
+                background: #17222e;
+                border-color: #2b3d50;
+                color: #ffffff;
+            }
+            QToolButton#tabClose {
+                background: transparent;
+                border: 0;
+                padding: 0;
+                color: #8fa6b8;
+                font-size: 10pt;
+            }
+            QToolButton#tabClose:hover {
+                background: #5c2b2b;
+                border-radius: 3px;
+                color: #ff7875;
+            }
+            QCheckBox {
+                spacing: 4px;
+                color: #a9bac9;
+                padding: 1px 4px;
+                border: 1px solid transparent;
+                border-radius: 3px;
+            }
+            QCheckBox:hover {
+                background: #12202c;
+                border-color: #243241;
+                color: #e6edf3;
+            }
+            QCheckBox:checked {
+                color: #ffffff;
+                background: #152a3d;
+                border-color: #2f81f7;
+            }
+            QCheckBox::indicator {
+                width: 12px;
+                height: 12px;
+                border: 1px solid #3a4b5e;
+                border-radius: 3px;
+                background: #0b1117;
+            }
+            QCheckBox::indicator:checked {
+                background: #2f81f7;
+                border-color: #4da3ff;
+            }
+            QCheckBox::indicator:hover { border-color: #4da3ff; }
+            QCheckBox#rowCheck {
+                padding: 0;
+                background: transparent;
+                border: none;
+            }
+            QLineEdit#panelTitle {
+                background: transparent;
+                border: 1px solid transparent;
+                color: #e6edf3;
+                font-weight: 600;
+                padding: 1px 3px;
+            }
+            QLineEdit#panelTitle:focus {
+                background: #0b1117;
+                border: 1px solid #2f81f7;
+                border-radius: 3px;
+            }
+            QTabWidget#workspaceTabs {
+                border: 0;
+                background: transparent;
+            }
+            QTabWidget#workspaceTabs::pane {
+                border: 0;
+                background: transparent;
+            }
+            QTabWidget#workspaceTabs QTabBar {
+                border: 0;
+                background: transparent;
+            }
+            QTabWidget#workspaceTabs QTabBar {
+                background: transparent;
+            }
+            QTabWidget#workspaceTabs QTabBar::tab {
+                background: transparent;
+                border: 0;
+                border-radius: 6px;
+                padding: 4px 10px;
+                margin-right: 3px;
+                color: #8fa6b8;
+            }
+            QTabWidget#workspaceTabs QTabBar::tab:selected {
+                background: #1a2634;
+                color: #ffffff;
+                border-color: #2f81f7;
+            }
+            QTabWidget#workspaceTabs QTabBar::tab:hover {
+                background: #17222e;
+            }
+            QTabWidget::pane {
+                border: 1px solid #243241;
+                border-radius: 4px;
+                background: #0d1319;
+            }
+            QTabBar::tab {
+                background: #111820;
+                border: 1px solid #243241;
+                border-bottom: none;
+                padding: 5px 14px;
+                margin-right: 2px;
+            }
+            QTabBar::tab:selected { background: #1a2634; color: #ffffff; }
+            QScrollArea { border: none; background: transparent; }
+            QScrollBar:vertical {
+                background: #0d1319; width: 10px; margin: 0;
+            }
+            QScrollBar::handle:vertical {
+                background: #2b3d50; border-radius: 5px; min-height: 24px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QStatusBar {
+                background: #0b1016;
+                border-top: 1px solid #1d2935;
+            }
+            QSplitter::handle { background: #16222e; }
+            QSplitter::handle:hover { background: #2f81f7; }
+            QToolTip {
+                background: #111820; color: #d7e0e8;
+                border: 1px solid #2a3a4b;
+            }
+            QMenu {
+                background: #111820;
+                border: 1px solid #2a3a4b;
+                padding: 4px;
+            }
+            QMenu::item { padding: 4px 18px 4px 8px; }
+            QMenu::item:selected { background: #1f3a5a; }
+            QCheckBox#chanMenuCheck {
+                background: transparent;
+                border: none;
+                padding: 3px 8px;
+                min-height: 18px;
+            }
+            QCheckBox#chanMenuCheck:hover {
+                background: #1f3a5a;
+                border-radius: 3px;
+            }
+            """
+        )
+
+    # -------------------------------------------------------------- sources
+    def _refresh_ports(self) -> None:
+        current = self.port_combo.currentData()
+        self.port_combo.blockSignals(True)
+        self.port_combo.clear()
+        try:
+            ports = sorted(list_ports.comports(), key=lambda p: p.device)
+        except Exception:
+            ports = []
+        for p in ports:
+            desc = p.description or ""
+            self.port_combo.addItem(f"{p.device} — {desc}", p.device)
+        if current:
+            idx = self.port_combo.findData(current)
+            if idx >= 0:
+                self.port_combo.setCurrentIndex(idx)
+        elif self.port_combo.count():
+            preferred = 0
+            for i in range(self.port_combo.count()):
+                text = self.port_combo.itemText(i).lower()
+                if "usb 串行" in text or "usb serial" in text or "cdc" in text:
+                    preferred = i
+                    break
+            self.port_combo.setCurrentIndex(preferred)
+        if self.port_combo.count() == 0:
+            self.port_combo.addItem("未发现串口", None)
+        self.port_combo.blockSignals(False)
+        self._update_port_state()
+
+    def _select_port(self, port: str) -> None:
+        if not port:
+            return
+        idx = self.port_combo.findData(port)
+        if idx < 0:
+            self.port_combo.addItem(port, port)
+            idx = self.port_combo.count() - 1
+        self.port_combo.setCurrentIndex(idx)
+
+    def _update_port_state(self) -> None:
+        connected = self.worker is not None
+        self.refresh_btn.setEnabled(not connected)
+        self.port_combo.setEnabled(not connected)
+        self.baud_combo.setEnabled(not connected)
+        self.protocol_combo.setEnabled(not connected)
+        for w in (self.databits_combo, self.parity_combo, self.stopbits_combo, self.flow_combo):
+            w.setEnabled(not connected)
+        self.rx_pause_btn.setEnabled(connected)
+        self.raw_pause_btn.setEnabled(connected)
+        if not connected:
+            for btn in (self.rx_pause_btn, self.raw_pause_btn):
+                btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.setText("停止接收")
+                btn.blockSignals(False)
+        else:
+            for btn in (self.rx_pause_btn, self.raw_pause_btn):
+                btn.setText("继续接收" if btn.isChecked() else "停止接收")
+        if connected and self.is_demo:
+            self.connect_btn.setText("连接")
+            self.connect_btn.setEnabled(False)
+            self.demo_btn.setText("停止演示")
+            self.demo_btn.setEnabled(True)
+        elif connected:
+            self.connect_btn.setText("断开")
+            self.connect_btn.setEnabled(True)
+            self.demo_btn.setText("演示数据")
+            self.demo_btn.setEnabled(False)
+        else:
+            self.connect_btn.setText("连接")
+            self.connect_btn.setEnabled(True)
+            self.demo_btn.setText("演示数据")
+            self.demo_btn.setEnabled(True)
+
+    def _apply_config(self) -> None:
+        baud = str(self.cfg.get("baud", "115200"))
+        if baud:
+            self.baud_combo.setCurrentText(baud)
+        protocol = str(self.cfg.get("protocol", "JustFloat"))
+        idx = self.protocol_combo.findData(protocol)
+        if idx < 0:
+            idx = self.protocol_combo.findText(protocol)
+        if idx >= 0:
+            self.protocol_combo.setCurrentIndex(idx)
+        try:
+            self.window_spin.setValue(float(self.cfg.get("window_s", 10)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            self.history_spin.setValue(float(self.cfg.get("history_s", 120)))
+        except (TypeError, ValueError):
+            pass
+        raw_mode = str(self.cfg.get("raw_mode", "HEX"))
+        idx = self.raw_mode.findData(raw_mode)
+        if idx < 0:
+            idx = self.raw_mode.findText(raw_mode)
+        if idx >= 0:
+            self.raw_mode.setCurrentIndex(idx)
+        self.raw_ts.setChecked(bool(self.cfg.get("raw_ts", False)))
+        if hasattr(self, "snap_mode_combo"):
+            si = self.snap_mode_combo.findData(self.snap_mode)
+            self.snap_mode_combo.setCurrentIndex(max(0, si))
+        self._select_port(str(self.cfg.get("port", "")))
+
+    def _restore_geometry(self) -> None:
+        try:
+            geo = self.qsettings.value("geometry")
+            if geo:
+                self.restoreGeometry(geo)
+        except Exception:
+            pass
+
+    def toggle_connection(self) -> None:
+        if self.worker is not None:
+            self._stop_source()
+        else:
+            self._start_serial()
+
+    def _start_serial(self) -> None:
+        port = self.port_combo.currentData()
+        if not port:
+            QtWidgets.QMessageBox.warning(self, "没有串口", "没有发现可用串口，请检查 USB 连接后点 ↻ 刷新。")
+            return
+
+        desc = self.port_combo.currentText().lower()
+        if "蓝牙" in desc or "bluetooth" in desc:
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle("确认端口")
+            box.setText(
+                "当前选择的是蓝牙串口，不是 USB 串行设备。\n"
+                "如果这是无线 DAPLink，请选 COM 口描述里带“USB 串行设备”的端口。\n\n"
+                "仍要尝试连接吗？"
+            )
+            yes = box.addButton("继续连接", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is not yes:
+                return
+
+        try:
+            baud = int(str(self.baud_combo.currentText()).strip())
+            if baud <= 0:
+                raise ValueError
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "波特率", "波特率必须是正整数。")
+            return
+
+        xonxoff, rtscts, dsrdtr = self.flow_combo.currentData()
+        parity = self.parity_combo.currentData() or "N"
+        stopbits = float(self.stopbits_combo.currentData() or 1)
+        bytesize = int(self.databits_combo.currentText())
+
+        # 关键：连接/重连不再清空历史，只把新数据追加到旧数据后面
+        if self.channel_count != self.buffer.channels:
+            self.channel_count = self.buffer.channels
+            self._rebuild_channels(self.channel_count)
+        last_ts = self.buffer.latest_ts()
+        time_offset = (last_ts + 0.05) if last_ts is not None else 0.0
+
+        proto = str(self.protocol_combo.currentData() or "JustFloat")
+        raw_mode = "HEX" if proto in ("JustFloat", "RawData") else "ASCII"
+        idx = self.raw_mode.findData(raw_mode)
+        if idx >= 0:
+            self.raw_mode.setCurrentIndex(idx)
+
+        try:
+            self.worker = SerialWorker(
+                self.buffer, port, baud, proto,
+                bytesize=bytesize, parity=parity, stopbits=stopbits,
+                xonxoff=xonxoff, rtscts=rtscts, dsrdtr=dsrdtr,
+                time_offset=time_offset,
+            )
+            self.is_demo = False
+            self._wire_source(self.worker)
+            self.worker.start()
+        except Exception as exc:
+            self.worker = None
+            self._update_port_state()
+            QtWidgets.QMessageBox.warning(self, "串口错误", f"无法启动串口线程：{exc}")
+            return
+        self.last_frames = 0
+        self.last_stat_t = time.perf_counter()
+        keep = " · 历史保留" if self.buffer.count > 0 else ""
+        self.connected_text = f"已连接 {port} @ {baud}{keep}"
+        self.state_label.setText(self.connected_text)
+        self._update_port_state()
+        self._schedule_save()
+
+    def _ack_clear(self, title: str, text: str, ok_text: str) -> bool:
+        if self.buffer.count <= 0 and self.raw_total <= 0:
+            return True
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setText(text)
+        yes = box.addButton(ok_text, QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _start_demo(self) -> None:
+        self._stop_source()
+        self.channel_count = 18
+        self.buffer.reset(18)
+        self._rebuild_channels(18)
+        self._reset_data()
+        if self.save_history_enabled and not self._skip_history_on_close:
+            self._remove_history_file()
+        idx = self.raw_mode.findData("HEX")
+        if idx >= 0:
+            self.raw_mode.setCurrentIndex(idx)
+        self.worker = DemoWorker(self.buffer, channels=18, rate=1000)
+        self.is_demo = True
+        self._wire_source(self.worker)
+        self.worker.start()
+        self.last_frames = 0
+        self.last_stat_t = time.perf_counter()
+        self.connected_text = "演示模式 · 18 路 · 1 kHz · JustFloat（浮点）"
+        self.state_label.setText(self.connected_text)
+        self._update_port_state()
+        self._schedule_save()
+
+    def toggle_demo(self) -> None:
+        if self.worker is not None and self.is_demo:
+            self._stop_source()
+        elif self.worker is None:
+            if not self._ack_clear(
+                "启动演示",
+                "启动演示会清空当前波形和原始数据历史。\n"
+                "如果只想看演示，建议先导出/记录需要的数据。\n\n"
+                "仍要清空并启动演示吗？",
+                "清空并启动",
+            ):
+                return
+            self._start_demo()
+
+    def _wire_source(self, source: BaseSource) -> None:
+        source.error.connect(self._on_source_error)
+        source.finished.connect(self._on_source_finished)
+        source.channels_changed.connect(self._on_channels_changed)
+
+    def _stop_source(self) -> None:
+        w = self.worker
+        self.worker = None
+        self.is_demo = False
+        self.raw_paused = False
+        if w is not None:
+            try:
+                w.stop()
+            except Exception:
+                pass
+            if not w.wait(2500):
+                try:
+                    w.terminate()
+                    w.wait(1000)
+                except Exception:
+                    pass
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
+        self._update_port_state()
+        if self.buffer.count > 0 or self.raw_total > 0:
+            self.state_label.setText("已断开 · 历史保留")
+        else:
+            self.state_label.setText("未连接")
+        # 保留 RX/TX/帧数，避免看起来像“数据被清空”
+        self.fps_label.setText("0 帧/秒")
+
+    def _on_source_finished(self) -> None:
+        w = self.sender()
+        if w is self.worker:
+            self.worker = None
+            self.is_demo = False
+            self.raw_paused = False
+            self._update_port_state()
+            if self.buffer.count > 0 or self.raw_total > 0:
+                self.state_label.setText("已断开 · 历史保留")
+            else:
+                self.state_label.setText("未连接")
+            self.fps_label.setText("0 帧/秒")
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
+
+    def _on_source_error(self, message: str) -> None:
+        if self.sender() is not self.worker:
+            return
+        # 先安全停掉线程，再弹窗；避免线程对象在运行中被回收导致闪退
+        self._stop_source()
+        QtWidgets.QMessageBox.warning(self, "串口错误", message)
+
+    # ------------------------------------------------------------- channels
+    def _on_channels_changed(self, channels: int) -> None:
+        if self.sender() is not self.worker:
+            return
+        old = self.channel_count
+        channels = self.buffer.channels
+        self._rebuild_channels(channels)
+        if old <= 1 and channels > 1:
+            # 第一次收到多通道数据时，把默认的“只显示通道1”扩展成前 4 路
+            for panel in self._all_panels():
+                if panel.channel_indices == {0}:
+                    panel.select_channels(range(min(4, channels)))
+        self._schedule_save()
+
+    def _rebuild_channels(self, channels: int) -> None:
+        channels = max(1, min(int(channels), MAX_CHANNELS))
+        self.channel_count = channels
+        self._rebuild_channel_rows(channels)
+        for panel in self._all_panels():
+            panel.set_channels(channels, self.channel_names, self._channel_colors(), self.channel_visible)
+
+    def _on_rename(self, index: int, name: str) -> None:
+        if 0 <= index < MAX_CHANNELS:
+            self.channel_names[index] = name
+            for panel in self._all_panels():
+                panel.update_channel_name(index, name)
+            self._schedule_save()
+
+    def _on_visibility(self, index: int, visible: bool) -> None:
+        if 0 <= index < MAX_CHANNELS:
+            self.channel_visible[index] = bool(visible)
+            if 0 <= index < len(self.rows):
+                self.rows[index].set_visible_style(bool(visible))
+            self._schedule_save()
+
+    def _reset_names(self) -> None:
+        for i in range(MAX_CHANNELS):
+            self.channel_names[i] = f"通道{i + 1}"
+        for row in self.rows:
+            row.set_name(self.channel_names[row.index])
+        for panel in self._all_panels():
+            for i in range(MAX_CHANNELS):
+                panel.update_channel_name(i, self.channel_names[i])
+        self._schedule_save()
+
+    # ----------------------------------------------------------------- data
+    def _on_rx_pause(self, checked: bool) -> None:
+        self._set_pause(checked)
+
+    def _set_pause(self, checked: bool) -> None:
+        w = self.worker
+        if w is None:
+            for btn in (self.rx_pause_btn, self.raw_pause_btn):
+                btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.setText("停止接收")
+                btn.blockSignals(False)
+            self.raw_paused = False
+            return
+        try:
+            w.set_paused(checked)
+        except Exception:
+            return
+        self.raw_paused = bool(checked)
+        for btn in (self.rx_pause_btn, self.raw_pause_btn):
+            btn.blockSignals(True)
+            btn.setChecked(bool(checked))
+            btn.setText("继续接收" if checked else "停止接收")
+            btn.blockSignals(False)
+        if checked:
+            self.state_label.setText("已停止接收 · 串口保持连接")
+        else:
+            self.state_label.setText(self.connected_text)
+            dropped = int(getattr(w, "dropped_frames", 0))
+            if dropped:
+                self.statusBar().showMessage(f"已恢复接收；停止期间丢弃 {dropped} 帧", 5000)
+
+    def _on_pause(self, checked: bool) -> None:
+        self.plot_paused = checked
+        self.pause_btn.setText("继续刷新" if checked else "冻结画面")
+
+    def _clear_data(self) -> None:
+        if not self._ack_clear(
+            "清空历史",
+            "清空会删除当前所有波形历史和原始数据，且无法恢复。\n\n"
+            "确定要清空吗？",
+            "清空",
+        ):
+            return
+        self.buffer.reset(1)
+        self.channel_count = 1
+        self._rebuild_channels(1)
+        self._reset_data()
+        self._remove_history_file()
+
+    def _reset_data(self) -> None:
+        self._clear_raw_memory()
+        for panel in self._all_panels():
+            panel.clear_data()
+        for row in self.rows:
+            row.set_value(float("nan"))
+        self.last_frames = 0
+        self.last_stat_t = time.perf_counter()
+        self.fps = 0.0
+
+    def _clear_raw_memory(self) -> None:
+        self.raw_segments.clear()
+        self.raw_total = 0
+        self.raw_edit.clear()
+        self.raw_info.setText("0 B")
+
+    def _update_raw_view(self) -> None:
+        if not self.raw_segments:
+            return
+
+        # 只显示最后 8 KB；时间戳按“接收批次”显示，HEX/文本模式都可用
+        selected: list[tuple[float, bytes]] = []
+        total = 0
+        for ts, chunk in reversed(self.raw_segments):
+            selected.append((ts, chunk))
+            total += len(chunk)
+            if total >= RAW_DISPLAY_BYTES:
+                break
+        selected.reverse()
+        if not selected:
+            return
+
+        parts: list[str] = []
+        hex_mode = self.raw_mode.currentData() == "HEX"
+        if self.raw_ts.isChecked():
+            for ts, chunk in selected:
+                stamp = time.strftime("%H:%M:%S", time.localtime(ts))
+                stamp += f".{int((ts % 1) * 1000):03d}"
+                prefix = f"[{stamp}] "
+                if hex_mode:
+                    rows = [
+                        chunk[i:i + 16].hex(" ").upper()
+                        for i in range(0, len(chunk), 16)
+                    ]
+                    if rows:
+                        parts.append(prefix + rows[0])
+                        pad = " " * len(prefix)
+                        parts.extend(pad + r for r in rows[1:])
+                    else:
+                        parts.append(prefix)
+                else:
+                    s = chunk.decode("utf-8", "replace")
+                    text = "".join(ch if ch in "\n\r\t" or ord(ch) >= 32 else "·" for ch in s)
+                    parts.append(prefix + text)
+        else:
+            data = b"".join(chunk for _, chunk in selected)[-RAW_DISPLAY_BYTES:]
+            if hex_mode:
+                parts = [
+                    data[i:i + 16].hex(" ").upper()
+                    for i in range(0, len(data), 16)
+                ]
+            else:
+                s = data.decode("utf-8", "replace")
+                parts = [
+                    "".join(ch if ch in "\n\r\t" or ord(ch) >= 32 else "·" for ch in s)
+                ]
+
+        text = "\n".join(parts)
+        sb = self.raw_edit.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 4
+        self.raw_edit.setPlainText(text)
+        if at_bottom:
+            sb.setValue(sb.maximum())
+        self.raw_info.setText(fmt_bytes(self.raw_total))
+
+    def _on_raw_pause(self, checked: bool) -> None:
+        self._set_pause(checked)
+
+    def _clear_raw(self) -> None:
+        self._clear_raw_memory()
+
+    def _copy_raw(self) -> None:
+        QtWidgets.QApplication.clipboard().setText(self.raw_edit.toPlainText())
+
+    # ---------------------------------------------------------------- send
+    def _send_data(self) -> None:
+        text = self.send_edit.toPlainText()
+        if not text.strip():
+            return
+        try:
+            if self.send_hex.isChecked():
+                cleaned = re.sub(r"[^0-9a-fA-F]", "", text)
+                if len(cleaned) % 2:
+                    raise ValueError("十六进制字符个数必须是偶数")
+                data = bytes.fromhex(cleaned)
+            else:
+                data = text.encode("utf-8")
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, "发送内容", str(exc))
+            return
+
+        eol = self.send_eol.currentText()
+        if eol == "\\n":
+            data += b"\n"
+        elif eol == "\\r":
+            data += b"\r"
+        elif eol == "\\r\\n":
+            data += b"\r\n"
+
+        w = self.worker
+        if w is None or not w.send(data):
+            QtWidgets.QMessageBox.information(self, "未连接", "请先连接串口或启动演示模式。")
+            return
+        self.tx_label.setText(f"发送 {fmt_bytes(w.tx_bytes)}")
+
+    # ---------------------------------------------------------------- tick
+    def _tick(self) -> None:
+        try:
+            self._tick_impl()
+        except Exception:
+            if not self._tick_error:
+                self._tick_error = True
+                try:
+                    with open(CRASH_LOG, "a", encoding="utf-8") as f:
+                        f.write(time.strftime("\n[%Y-%m-%d %H:%M:%S] 绘图更新异常\n"))
+                        traceback.print_exc(file=f)
+                except Exception:
+                    pass
+                self.statusBar().showMessage("绘图更新异常，已记录到 infinilog_crash.log", 5000)
+
+    def _update_plots_from_buffer(self) -> None:
+        if self.plot_paused:
+            return
+        last_ts, last_values = self.buffer.latest()
+        if last_ts is None:
+            return
+        window = float(self.window_spin.value())
+        history = float(self.history_spin.value())
+        for panel in self.panels:
+            if not panel.isVisible():
+                continue
+            if panel.follow.isChecked():
+                t1 = last_ts
+                t0 = max(last_ts - window, last_ts - history)
+            else:
+                x0, x1 = panel.plot.viewRange()[0]
+                t1 = min(max(float(x1), 0.0), last_ts)
+                t0 = max(float(x0), last_ts - history)
+                if t1 <= t0:
+                    continue
+            max_points = max(1200, min(6000, int(panel.plot.width() * 4)))
+            ts, data = self.buffer.snapshot_range(t0, t1, max_points=max_points)
+            if ts is not None:
+                panel.update_data(ts, data, self.channel_visible, window, latest_ts=last_ts)
+        if last_values is not None:
+            for i, row in enumerate(self.rows):
+                row.set_value(float(last_values[i]) if i < last_values.size else float("nan"))
+
+    def _tick_impl(self) -> None:
+        w = self.worker
+        if w is not None:
+            chunks = w.drain_raw()
+            if chunks and not self.raw_paused:
+                for ts, chunk in chunks:
+                    self.raw_segments.append((float(ts), chunk))
+                    self.raw_total += len(chunk)
+                while self.raw_total > RAW_BUFFER_LIMIT and self.raw_segments:
+                    _, old = self.raw_segments.popleft()
+                    self.raw_total -= len(old)
+            now = time.perf_counter()
+            if now - self.last_stat_t >= 1.0:
+                dt = now - self.last_stat_t
+                self.fps = (w.frames - self.last_frames) / dt if dt > 0 else 0.0
+                self.last_stat_t = now
+                self.last_frames = w.frames
+                self.fps_label.setText(f"{self.fps:.0f} 帧/秒")
+                self.rx_label.setText(f"接收 {fmt_bytes(w.rx_bytes)}")
+                self.tx_label.setText(f"发送 {fmt_bytes(w.tx_bytes)}")
+                self.frame_label.setText(f"帧 {w.frames}")
+                resync = int(getattr(getattr(w, "parser", None), "resyncs", 0))
+                self.drop_label.setText(f"重同步 {resync}")
+
+            if not self.plot_paused:
+                self._update_plots_from_buffer()
+
+            if now - self._last_raw_update >= 0.2:
+                self._last_raw_update = now
+                if getattr(self, "raw_page", None) is not None and self.raw_page.isVisible():
+                    self._update_raw_view()
+
+    # ------------------------------------------------------------- config
+    def _load_history_file(self) -> None:
+        if not self.save_history_enabled:
+            return
+        if not os.path.isfile(self.history_path):
+            return
+        try:
+            with np.load(self.history_path, allow_pickle=False) as z:
+                ts = z["ts"]
+                data = z["data"]
+            if ts.ndim != 1 or data.ndim != 2 or len(ts) < 2 or data.shape[1] < 2:
+                return
+            ch = min(int(data.shape[0]), MAX_CHANNELS)
+            if ch < 1:
+                return
+            if ch > self.channel_count:
+                self.channel_count = ch
+            self.buffer.reset(self.channel_count)
+            self.buffer.load(ts, data)
+            self._history_loaded = self.buffer.count > 0
+        except Exception:
+            self._history_loaded = False
+
+    def _save_history(self) -> None:
+        if not self.save_history_enabled or self._skip_history_on_close:
+            return
+        ts, data = self.buffer.export()
+        try:
+            if ts is None or data is None or data.size == 0:
+                self._remove_history_file()
+                return
+            if os.path.isfile(self.history_path):
+                try:
+                    shutil.copy2(self.history_path, self.history_path + ".bak.npz")
+                except Exception:
+                    pass
+            tmp = self.history_path + ".tmp.npz"
+            np.savez(tmp, ts=ts, data=data)
+            os.replace(tmp, self.history_path)
+        except Exception as exc:
+            self.statusBar().showMessage(f"保存历史失败：{exc}", 5000)
+
+    def _remove_history_file(self) -> None:
+        for path in (self.history_path, self.history_path + ".bak.npz"):
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except Exception:
+                pass
+
+    def _schedule_save(self) -> None:
+        self._save_timer.start(400)
+
+    def _save_now(self) -> None:
+        data = {
+            "version": 1,
+            "channel_count": int(self.channel_count),
+            "channel_names": [str(x)[:24] for x in self.channel_names],
+            "visible": [bool(x) for x in self.channel_visible],
+            "panels": [p.to_dict() for p in self.panels],
+            "workspaces": [
+                {"name": ws["name"], "panels": [p.to_dict() for p in ws["panels"]]}
+                for ws in self.workspaces
+            ],
+            "current_workspace": int(self.current_workspace),
+            "window_s": float(self.window_spin.value()),
+            "history_s": float(self.history_spin.value()),
+            "protocol": self.protocol_combo.currentData(),
+            "baud": self.baud_combo.currentText(),
+            "raw_mode": self.raw_mode.currentData(),
+            "raw_ts": bool(self.raw_ts.isChecked()),
+            "markers": self.markers,
+            "show_markers": bool(self.show_markers),
+            "show_marker_labels": bool(self.show_marker_labels),
+            "snap_enabled": bool(self.snap_enabled),
+            "snap_px": int(self.snap_px),
+            "snap_near_point": bool(self.snap_near_point),
+            "snap_mode": self.snap_mode,
+            "auto_unfollow_zoom": bool(self.auto_unfollow_zoom),
+            "auto_unfollow_drag": bool(self.auto_unfollow_drag),
+            "save_history": bool(self.save_history_enabled),
+            "port": self.port_combo.currentData() or "",
+        }
+        try:
+            write_config(self.config_path, data)
+        except Exception as exc:
+            self.statusBar().showMessage(f"保存配置失败：{exc}", 3000)
+
+    def _begin_close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if hasattr(self, "timer"):
+            self.timer.stop()
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+        # 先关闭串口句柄，再保存历史/配置，避免进程退出后端口仍被占用
+        self._stop_source()
+        self._save_history()
+        self._save_now()
+        try:
+            self.qsettings.setValue("geometry", self.saveGeometry())
+        except Exception:
+            pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._begin_close()
+        event.accept()
+        super().closeEvent(event)
+
+
+# ----------------------------------------------------------------------------
+# 入口
+# ----------------------------------------------------------------------------
+def main() -> int:
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} — 串口示波器")
+    parser.add_argument("--demo", action="store_true", help="启动 18 路 1 kHz 演示数据")
+    parser.add_argument("--screenshot", default="", help="N 秒后保存界面截图并退出")
+    parser.add_argument("--port", default="", help="自动选择串口，如 COM32")
+    parser.add_argument("--baud", type=int, default=0, help="波特率，如 115200")
+    parser.add_argument("--protocol", choices=PROTOCOLS, default="", help="协议")
+    parser.add_argument("--config", default="", help="配置文件路径（默认 infinilog_config.json）")
+    args = parser.parse_args()
+
+    pg.setConfigOptions(antialias=False, foreground="#cfd8dc", background="#0b1016")
+    app = QtWidgets.QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setFont(QtGui.QFont("Microsoft YaHei UI", 9))
+
+    def excepthook(exc_type, exc, tb) -> None:
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            with open(CRASH_LOG, "a", encoding="utf-8") as f:
+                f.write(time.strftime("\n[%Y-%m-%d %H:%M:%S] 未处理异常\n"))
+                f.write(text)
+        except Exception:
+            pass
+        try:
+            QtWidgets.QMessageBox.critical(None, "程序错误", "发生未处理错误，详情见 infinilog_crash.log\n\n" + text[-1200:])
+        except Exception:
+            sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = excepthook
+
+    win = MainWindow(config_path=args.config)
+    if args.demo:
+        # 命令行演示不覆盖用户的持久化历史（不修改用户的设置）
+        win._skip_history_on_close = True
+    app.aboutToQuit.connect(win._begin_close)
+    win.show()
+    if args.port:
+        win._select_port(args.port)
+    if args.baud:
+        win.baud_combo.setCurrentText(str(args.baud))
+    if args.protocol:
+        idx = win.protocol_combo.findData(args.protocol)
+        if idx < 0:
+            idx = win.protocol_combo.findText(args.protocol)
+        if idx >= 0:
+            win.protocol_combo.setCurrentIndex(idx)
+    if args.demo:
+        QtCore.QTimer.singleShot(250, win._start_demo)
+    if args.screenshot:
+        target = os.path.abspath(args.screenshot)
+
+        def grab() -> None:
+            win.grab().save(target)
+            win.close()
+            app.quit()
+
+        QtCore.QTimer.singleShot(3500, grab)
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
