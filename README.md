@@ -61,11 +61,7 @@
 
 ## 运行
 
-所有文件都在：
 
-```text
-E:\DSH_Work_Place\轮腿机器人\infinilog\
-```
 
 ### 正常启动
 
@@ -73,14 +69,7 @@ E:\DSH_Work_Place\轮腿机器人\infinilog\
 infinilog\run_infinilog.bat
 ```
 
-或：
 
-```bat
-cd /d E:\DSH_Work_Place\轮腿机器人\infinilog
-run_infinilog.bat
-```
-
-`run_infinilog.bat` 会自动优先使用 Python 3.13（`.deps` 是 3.13 构建的）。
 
 ### 演示模式
 
@@ -92,10 +81,10 @@ infinilog\run_infinilog_demo.bat
 
 ### 连接真实设备
 
-1. **关掉 Vofa+**，避免 COM32 被占用；
+1. **关掉其他串口占用**；
 2. 插上无线 DAPLink 接收端，点端口旁 `↻`；
-3. 选 `COM32 — USB 串行设备`；
-4. 波特率 115200，协议 **JustFloat（浮点）**；
+3. 选 `对应 — USB 串行设备`；
+4. 波特率 115200（或其他），协议 **JustFloat（浮点）**（或其他）；
 5. 点“连接”。
 
 ## 使用说明
