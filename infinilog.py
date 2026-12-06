@@ -52,7 +52,10 @@ try:
     from serial.tools import list_ports
     import pyqtgraph as pg
     from PySide6 import QtCore, QtGui, QtWidgets
-    from workspace_widgets import ChannelNameEdit, FocusWheelGuard, TimeRangeSlider
+    from workspace_widgets import (
+        ActivityButton, ChannelNameEdit, ConnectionLamp, FocusWheelGuard,
+        TimeRangeSlider, WorkbenchSurface,
+    )
     from localization import tr, set_language, is_english
     from serial_commands import CommandPresets, LINE_ENDINGS, encode_payload
     from serial_read_api import CommandGrant, SampleReadServer
@@ -841,7 +844,6 @@ class ChinesePlotWidget(pg.PlotWidget):
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self._grid_on = True
-        self.x_locked = False
 
     def _axis_at(self, scene_pos) -> str:
         try:
@@ -883,7 +885,7 @@ class ChinesePlotWidget(pg.PlotWidget):
             cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
         x0, x1 = vb.viewRange()[0]
         y0, y1 = vb.viewRange()[1]
-        zoom_x = not self.x_locked and (ctrl or not alt)
+        zoom_x = ctrl or not alt
         zoom_y = alt or not ctrl
         if zoom_x:
             width = (x1 - x0) * factor
@@ -1004,6 +1006,7 @@ class PlotPanel(QtWidgets.QWidget):
         self._display_ts = None
         self.setMinimumHeight(160)
         self.setObjectName("panelCard")
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
         self.setAcceptDrops(True)
         self._build_ui(title, auto_y, follow, readout, crosshair)
 
@@ -1014,6 +1017,7 @@ class PlotPanel(QtWidgets.QWidget):
         v.setSpacing(3)
 
         header = QtWidgets.QWidget()
+        header.setObjectName("plotHeader")
         header.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
         self.header_grid = QtWidgets.QGridLayout(header)
         self.header_grid.setContentsMargins(0, 0, 0, 0)
@@ -1049,12 +1053,14 @@ class PlotPanel(QtWidgets.QWidget):
 
 
         self.fit_btn = QtWidgets.QToolButton()
+        self.fit_btn.setObjectName("plotAction")
         self.fit_btn.setText(tr("自适应"))
         self.fit_btn.setToolTip(tr("只按当前窗口内的数据缩放 Y（不改 X）"))
         self.fit_btn.clicked.connect(self.fit)
         actions.addWidget(self.fit_btn)
 
         self.new_btn = QtWidgets.QToolButton()
+        self.new_btn.setObjectName("plotAction")
         self.new_btn.setText("+")
         self.new_btn.setToolTip(tr("在它后面新建子窗口"))
         self.new_btn.setFixedWidth(24)
@@ -1062,12 +1068,14 @@ class PlotPanel(QtWidgets.QWidget):
         actions.addWidget(self.new_btn)
 
         self.max_btn = QtWidgets.QToolButton()
+        self.max_btn.setObjectName("plotAction")
         self.max_btn.setText(tr("全屏"))
         self.max_btn.setToolTip(tr("覆盖/还原当前波形窗口"))
         self.max_btn.clicked.connect(self.maximize_requested.emit)
         actions.addWidget(self.max_btn)
 
         self.close_btn = QtWidgets.QToolButton()
+        self.close_btn.setObjectName("plotAction")
         self.close_btn.setText("×")
         self.close_btn.setToolTip(tr("关闭这个波形窗口"))
         self.close_btn.clicked.connect(self.close_requested.emit)
@@ -1079,6 +1087,8 @@ class PlotPanel(QtWidgets.QWidget):
 
         self.follow = QtWidgets.QCheckBox(tr("跟随最新"))
         self.follow.setChecked(bool(follow))
+        self.follow_width = None
+        self.follow.toggled.connect(self._remember_follow_width)
         self.follow.toggled.connect(lambda _: self.changed.emit())
         bar2.addWidget(self.follow)
 
@@ -1110,12 +1120,21 @@ class PlotPanel(QtWidgets.QWidget):
         self.plot.setMouseEnabled(x=True, y=True)
         self.plot.setXRange(0, 10, padding=0)
         self.time_slider = TimeRangeSlider()
-        self.locked_range = None
-        self.locked_snapshot = None
-        self.time_slider.setAccessibleName(tr("时间范围", "Time range"))
-        self.time_slider.setToolTip(tr("拖动调整区间，双击锁定", "Drag to adjust the range. Double-click to lock."))
+        self.time_slider.setAccessibleName(tr("历史位置", "History position"))
+        self.time_slider.setToolTip(tr("滑条全长对应历史缓冲设置。点击或拖动定位，End 跳到最新。",
+                                       "The track spans the configured history. Click or drag to seek. End jumps to live."))
         self.time_slider.range_edited.connect(self.set_time_view)
-        self.time_slider.lock_requested.connect(self.toggle_time_lock)
+        self.time_scale = QtWidgets.QToolButton()
+        self.time_scale.setObjectName("timeScale")
+        self.time_scale.setMinimumWidth(68)
+        self.time_scale.setText("10 s")
+        self.time_scale.setToolTip(tr("选择 X 轴时间窗宽度", "Choose the X-axis time span"))
+        self.time_scale.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        scale_menu = QtWidgets.QMenu(self.time_scale)
+        for seconds in (0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120):
+            scale_menu.addAction(f"{seconds:g} s", lambda _checked=False, span=seconds: self.set_time_span(span))
+        self.time_scale.setMenu(scale_menu)
+        self.plot.getViewBox().sigXRangeChanged.connect(self._show_time_span)
         self.plot.getPlotItem().getViewBox().setMouseMode(pg.ViewBox.PanMode)
         # 右键拖动在 pyqtgraph 默认是缩放；这里改成不响应，右键只保留菜单
         vb = self.plot.getPlotItem().getViewBox()
@@ -1204,44 +1223,34 @@ class PlotPanel(QtWidgets.QWidget):
         else:
             self.plot.disableAutoRange(axis="y")
         v.addWidget(self.plot, 1)
-        v.addWidget(self.time_slider)
+        navigator = QtWidgets.QHBoxLayout()
+        navigator.setSpacing(7)
+        navigator.addWidget(self.time_scale)
+        navigator.addWidget(self.time_slider, 1)
+        v.addLayout(navigator)
 
     def set_time_view(self, start, end):
-        if self.locked_range is not None:
-            return
         self.follow.setChecked(False)
         self.plot.setXRange(start, end, padding=0)
 
-    def toggle_time_lock(self):
-        if self.locked_range is not None:
-            self.set_time_lock(None)
+    def set_time_span(self, span):
+        start, end = self.plot.viewRange()[0]
+        if self.follow.isChecked():
+            self.follow_width = span
+            anchor = end
         else:
-            start, end = self.plot.viewRange()[0]
-            self.set_time_lock((start, end))
+            anchor = (start + end + span) / 2
+        self.plot.setXRange(anchor - span, anchor, padding=0)
 
-    def set_time_lock(self, interval):
-        locked = interval is not None
-        self.locked_range = interval
-        self.locked_snapshot = None
-        self.time_slider.locked = locked
-        tip = (tr("已锁定 {:.3f}–{:.3f} s，双击解锁",
-                  "Locked to {:.3f}–{:.3f} s. Double-click to unlock.").format(*interval) if locked
-               else tr("拖动调整区间，双击锁定", "Drag to adjust the range. Double-click to lock."))
-        self.time_slider.setToolTip(tip)
-        vb = self.plot.getViewBox()
-        self.plot.x_locked = locked
-        self.follow.setEnabled(not locked)
-        self.plot.setMouseEnabled(x=not locked)
-        if locked:
-            start, end = interval
-            self.follow.setChecked(False)
-            vb.disableAutoRange(axis="x")
-            vb.setLimits(xMin=start, xMax=end, minXRange=end - start, maxXRange=end - start)
-            vb.setXRange(start, end, padding=0)
-            self.time_slider.selection = interval
-        else:
-            vb.setLimits(xMin=-1e307, xMax=1e307, minXRange=None, maxXRange=None)
-        self.time_slider.update()
+    def _show_time_span(self, _view, interval):
+        text = f"{interval[1] - interval[0]:.3g} s"
+        if self.time_scale.text() != text:
+            self.time_scale.setText(text)
+
+    def _remember_follow_width(self, enabled):
+        if enabled:
+            start, end = self.plot.viewRange()[0]
+            self.follow_width = end - start
 
     def apply_theme(self, studio):
         self.plot.setBackground("#101214" if studio else "#0b1016")
@@ -1703,24 +1712,21 @@ class PlotPanel(QtWidgets.QWidget):
         ts: np.ndarray,
         data: np.ndarray,
         visible: list[bool],
-        window_s: float,
         latest_ts: Optional[float] = None,
     ) -> None:
         if ts is None or not ts.size or data is None:
             return
         last_t = float(ts[0, -1] if ts.ndim == 2 else ts[-1])
+        antialias = ts.shape[-1] * len(self.curves) <= 4500
         for idx, curve in self.curves.items():
             if idx >= data.shape[0] or idx >= len(visible) or not visible[idx]:
                 curve.setVisible(False)
                 continue
             if self._display_ts is not ts or not curve.isVisible():
                 curve.setVisible(True)
-                curve.setData(ts[idx] if ts.ndim == 2 else ts, data[idx], connect="finite")
+                curve.setData(ts[idx] if ts.ndim == 2 else ts, data[idx], connect="finite", antialias=antialias)
         self._display_ts = ts
 
-        if self.follow.isChecked():
-            t_end = last_t
-            self.plot.setXRange(max(0.0, t_end - float(window_s)), t_end, padding=0)
         marker_ts = last_t if latest_ts is None else float(latest_ts)
         self.latest_line.setPos(marker_ts)
         x0, x1 = self.plot.viewRange()[0]
@@ -1824,8 +1830,6 @@ class PlotPanel(QtWidgets.QWidget):
         self.changed.emit()
 
     def clear_data(self) -> None:
-        if self.locked_range is not None:
-            self.set_time_lock(None)
         self.time_slider.sync((0.0, 0.0), (0.0, 0.0))
         self._display_ts = None
         self.latest_line.setVisible(False)
@@ -1926,8 +1930,8 @@ class HelpDialog(QtWidgets.QDialog):
             browser.setHtml("""
                 <h2>INFINILOG</h2>
                 <p>Select a port, baud rate and protocol, then click Connect. Demo data runs without hardware.</p>
-                <h3>Waveforms</h3><p>Drag a channel onto a plot to add it. Drag the time slider handles to zoom,
-                or drag its selected range to pan. Turn on Follow live to resume following incoming samples.</p>
+                <h3>Waveforms</h3><p>Drag a channel onto a plot to add it. Use the seconds menu to zoom
+                and the history slider to seek. Follow live moves to incoming samples at the current span.</p>
                 <h3>Capture</h3><p>Record CSV saves incoming frames until stopped. Export a historical range
                 from the plot context menu. Freeze display keeps capture running.</p>
                 <h3>Commands and AI reads</h3><p>Save and organize serial command presets in Commands.
@@ -1995,6 +1999,7 @@ class HelpDialog(QtWidgets.QDialog):
               <li>“吸附范围”可在 4–60 px 之间调整；吸附关闭时不吸附。</li>
               <li>每个子窗口有一条亮绿色竖线标出最新数据位置；只有最新数据在视野内才显示。</li>
               <li>右键“显示/隐藏时间段选区”可打开横轴区间，拖动两端选择后，右键“缩放到时间段选区”放大该段。</li>
+              <li>底部秒数菜单调整 X 轴跨度。历史滑条按固定刻度定位，跟随最新会保留跨度。</li>
               <li>顶部“设置”里可选“标签显示在吸附点旁边”或固定在左下角；吸附标签已加粗、加深色背景。</li>
               <li>十字光标、标记线、末端读数不参与自动缩放，鼠标移动不会改变量程。</li>
             </ul>
@@ -2346,7 +2351,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rail.setContentsMargins(0, 4, 0, 4)
         rail.setSpacing(3)
         shell.addWidget(activity)
-        workbench = QtWidgets.QWidget()
+        workbench = WorkbenchSurface()
         root = QtWidgets.QVBoxLayout(workbench)
         root.setContentsMargins(5, 4, 5, 5)
         root.setSpacing(4)
@@ -2361,25 +2366,15 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         header.addWidget(brand)
         header.addSpacing(2)
-        self.settings_btn = QtWidgets.QToolButton()
-        self.settings_btn.setText("⚙")
-        self.settings_btn.setObjectName("topIcon")
-        self.settings_btn.setToolTip(tr("设置"))
-        self.settings_btn.setFixedSize(26, 26)
+        self.settings_btn = ActivityButton("settings", tr("设置"))
         self.settings_btn.clicked.connect(self._show_settings)
-        self.help_btn = QtWidgets.QToolButton()
-        self.help_btn.setText("?")
-        self.help_btn.setObjectName("topIcon")
-        self.help_btn.setToolTip(tr("使用说明"))
-        self.help_btn.setFixedSize(26, 26)
+        self.help_btn = ActivityButton("help", tr("使用说明"))
         self.help_btn.clicked.connect(self._show_help)
         self.record_btn = QtWidgets.QPushButton(tr("开始录制 CSV"))
         self.record_btn.setToolTip(tr("录制收到的波形帧，结束后自动生成 CSV 文件"))
         self.record_btn.clicked.connect(self._toggle_recording)
         header.addWidget(self.record_btn)
-        self.channels_btn = QtWidgets.QToolButton()
-        self.channels_btn.setText("◫")
-        self.channels_btn.setToolTip(tr("通道"))
+        self.channels_btn = ActivityButton("channels", tr("通道"))
         self.channels_btn.setCheckable(True)
         self.channels_btn.setChecked(True)
         self.channels_btn.toggled.connect(self._update_channel_sidebar)
@@ -2406,7 +2401,9 @@ class MainWindow(QtWidgets.QMainWindow):
         right = self._build_channel_panel()
         self.right_sidebar = right
         self._sidebar_override = False
-        top_split.addWidget(left)
+        self.sidebar = QtWidgets.QStackedWidget()
+        self.sidebar.addWidget(left)
+        top_split.addWidget(self.sidebar)
         top_split.addWidget(center)
         top_split.addWidget(right)
         top_split.setStretchFactor(0, 0)
@@ -2416,27 +2413,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
         main_split.addWidget(top_split)
         self.bottom_tabs = self._build_bottom_tabs()
-        self.connection_btn = QtWidgets.QToolButton()
-        self.connection_btn.setText("⏻")
-        self.connection_btn.setToolTip(tr("连接"))
-        self.connection_btn.setCheckable(True)
-        self.connection_btn.setChecked(True)
-        self.connection_btn.toggled.connect(left.setVisible)
-        rail.addWidget(self._activity_button(self.connection_btn))
-        self.panel_activities = {}
-        for index, icon in enumerate(("≡", "›_", "☷", "◇", "⌘")):
-            button = QtWidgets.QToolButton()
-            button.setText(icon)
-            button.setToolTip(self.bottom_tabs.tabText(index))
+        self.sidebar.addWidget(self.command_presets)
+        self.connection_btn = ActivityButton("connection", tr("连接设置", "Connection settings"))
+        self.commands_btn = ActivityButton("commands", tr("命令"))
+        self.sidebar_actions = QtWidgets.QButtonGroup(self)
+        for index, button in enumerate((self.connection_btn, self.commands_btn)):
             button.setCheckable(True)
-            button.clicked.connect(lambda _checked, tab=index: self._activate_panel(tab))
-            self.panel_activities[index] = button
-            rail.addWidget(self._activity_button(button))
+            self.sidebar_actions.addButton(button, index)
+            rail.addWidget(button)
+        self.connection_btn.setChecked(True)
+        self.sidebar_actions.idClicked.connect(self.sidebar.setCurrentIndex)
         rail.addStretch()
         for button in (self.channels_btn, self.settings_btn, self.help_btn):
-            rail.addWidget(self._activity_button(button))
-        self.bottom_tabs.currentChanged.connect(self._sync_panel_activities)
-        self._sync_panel_activities()
+            rail.addWidget(button)
         main_split.addWidget(self.bottom_tabs)
         main_split.setStretchFactor(0, 3)
         main_split.setStretchFactor(1, 1)
@@ -2456,25 +2445,6 @@ class MainWindow(QtWidgets.QMainWindow):
             lbl.setStyleSheet("color:#7d8fa3; padding:0 8px;")
             sb.addPermanentWidget(lbl)
         sb.addWidget(self.state_label, 1)
-
-    def _activity_button(self, button):
-        button.setObjectName("activityButton")
-        button.setAccessibleName(button.toolTip())
-        button.setFixedSize(42, 39)
-        return button
-
-    def _activate_panel(self, index):
-        tabs = self.bottom_tabs
-        if tabs.currentIndex() == index and not tabs.isHidden():
-            tabs.hide()
-        else:
-            tabs.setCurrentIndex(index)
-            tabs.show()
-        self._sync_panel_activities()
-
-    def _sync_panel_activities(self):
-        for index, button in self.panel_activities.items():
-            button.setChecked(not self.bottom_tabs.isHidden() and self.bottom_tabs.currentIndex() == index)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -2539,6 +2509,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.connect_btn.clicked.connect(self.toggle_connection)
         self.demo_btn = QtWidgets.QPushButton(tr("演示数据"))
         self.demo_btn.clicked.connect(self.toggle_demo)
+        self.connection_lamp = ConnectionLamp()
+        self._lamp_source = None
+        self._lamp_bytes = 0
+        self._lamp_opened = None
+        self._lamp_last_rx = None
+        btn_row.addWidget(self.connection_lamp)
         btn_row.addWidget(self.connect_btn, 1)
         btn_row.addWidget(self.demo_btn, 1)
         f1.addRow(btn_row)
@@ -2595,6 +2571,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.window_spin.setDecimals(0)
         self.window_spin.setValue(10)
         self.window_spin.setSuffix(" s")
+        self.window_spin.valueChanged.connect(self._reset_follow_widths)
         f3.addRow(tr("时间窗"), self.window_spin)
 
         self.history_spin = QtWidgets.QDoubleSpinBox()
@@ -2603,8 +2580,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.history_spin.setValue(120)
         self.history_spin.setSuffix(" s")
         self.history_spin.setToolTip(
-            tr("跟随最新时使用的历史范围。滑条可以定位到缓冲仍保留的任意时间。",
-               "History horizon for live follow. Use the slider to inspect any retained sample.")
+            tr("设定历史滑条全长对应的时长。", "Set the history duration covered by the position slider.")
         )
         f3.addRow(tr("历史缓冲"), self.history_spin)
 
@@ -2629,7 +2605,6 @@ class MainWindow(QtWidgets.QMainWindow):
         f3.addRow(tr("模式"), self.snap_mode_combo)
 
         self.rx_pause_btn = QtWidgets.QPushButton(tr("停止接收"))
-        self.rx_pause_btn.setObjectName("warn")
         self.rx_pause_btn.setCheckable(True)
         self.rx_pause_btn.setToolTip(
             tr("保持串口连接，暂停保存新收到的数据。", "Keep the port open while discarding incoming samples.")
@@ -2639,12 +2614,10 @@ class MainWindow(QtWidgets.QMainWindow):
         f3.addRow(self.rx_pause_btn)
 
         self.pause_btn = QtWidgets.QPushButton(tr("冻结画面"))
-        self.pause_btn.setObjectName("primary")
         self.pause_btn.setCheckable(True)
         self.pause_btn.toggled.connect(self._on_pause)
         self.pause_btn.setToolTip(tr("只冻结绘图刷新，串口和缓冲继续接收"))
         self.clear_btn = QtWidgets.QPushButton(tr("清空"))
-        self.clear_btn.setObjectName("danger")
         self.clear_btn.clicked.connect(self._clear_data)
         row2 = QtWidgets.QHBoxLayout()
         row2.addWidget(self.pause_btn)
@@ -2747,7 +2720,8 @@ class MainWindow(QtWidgets.QMainWindow):
         layout_scroll = QtWidgets.QScrollArea()
         layout_scroll.setWidgetResizable(True)
         layout_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        host = QtWidgets.QWidget()
+        host = WorkbenchSurface()
+        host.setObjectName("workspaceSurface")
         host_layout = QtWidgets.QVBoxLayout(host)
         host_layout.setContentsMargins(0, 0, 0, 0)
         host_layout.setSpacing(0)
@@ -3186,6 +3160,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_channel_panel(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
+        w.setObjectName("rightPanel")
         v = QtWidgets.QVBoxLayout(w)
         v.setContentsMargins(2, 2, 2, 2)
         v.setSpacing(4)
@@ -3243,6 +3218,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_bottom_tabs(self) -> QtWidgets.QTabWidget:
         tabs = QtWidgets.QTabWidget()
+        tabs.setObjectName("utilityTabs")
 
         raw = QtWidgets.QWidget()
         self.raw_page = raw
@@ -3262,7 +3238,6 @@ class MainWindow(QtWidgets.QMainWindow):
         rbar.addWidget(self.raw_ts)
 
         self.raw_pause_btn = QtWidgets.QPushButton(tr("停止接收"))
-        self.raw_pause_btn.setObjectName("warn")
         self.raw_pause_btn.setCheckable(True)
         self.raw_pause_btn.setToolTip(tr("保持串口连接，暂停保存新收到的数据。",
                                         "Keep the port open while discarding incoming samples."))
@@ -3271,7 +3246,6 @@ class MainWindow(QtWidgets.QMainWindow):
         rbar.addWidget(self.raw_pause_btn)
 
         self.raw_clear_btn = QtWidgets.QPushButton(tr("清空"))
-        self.raw_clear_btn.setObjectName("danger")
         self.raw_clear_btn.clicked.connect(self._clear_raw)
         rbar.addWidget(self.raw_clear_btn)
 
@@ -3332,7 +3306,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.command_presets.changed.connect(self._revoke_ai_commands)
         self.command_presets.load_requested.connect(self._load_command)
         self.command_presets.send_requested.connect(self._queue_send)
-        tabs.addTab(self._scroll_bottom_page(self.command_presets), tr("命令"))
 
         # 标记 -------------------------------------------------------------
         marker = QtWidgets.QWidget()
@@ -3689,6 +3662,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.port_combo.setCurrentIndex(idx)
 
     def _update_port_state(self) -> None:
+        self._refresh_connection_lamp(time.perf_counter())
         connected = self.worker is not None
         self.refresh_btn.setEnabled(not connected)
         self.port_combo.setEnabled(not connected)
@@ -4188,7 +4162,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.send_eol.setCurrentIndex(self.send_eol.findData(item["ending"]))
         self.bottom_tabs.setCurrentIndex(self.send_tab)
         self.bottom_tabs.show()
-        self._sync_panel_activities()
 
     def _queue_send(self, data):
         if not data:
@@ -4293,6 +4266,10 @@ class MainWindow(QtWidgets.QMainWindow):
                     pass
                 self.statusBar().showMessage(tr("绘图更新异常，已记录到 infinilog_crash.log", "Plot update failed. See infinilog_crash.log."), 5000)
 
+    def _reset_follow_widths(self) -> None:
+        for panel in self._all_panels():
+            panel.follow_width = None
+
     def _update_plots_from_buffer(self) -> None:
         if self.plot_paused:
             return
@@ -4310,23 +4287,21 @@ class MainWindow(QtWidgets.QMainWindow):
         for panel in self.panels:
             if not panel.isVisible():
                 continue
-            if panel.locked_snapshot is not None:
-                panel.update_data(*panel.locked_snapshot, self.channel_visible, window, latest_ts=last_ts)
-                continue
-            if panel.locked_range is not None:
-                t0, t1 = panel.locked_range
-                t1 = min(t1, last_ts)
-            elif panel.follow.isChecked():
+            bounds = (last_ts - history, last_ts)
+            if panel.follow.isChecked():
                 t1 = last_ts
-                t0 = max(last_ts - window, last_ts - history)
+                span = panel.follow_width or min(window, history)
+                t0 = t1 - span
+                panel.plot.setXRange(t0, t1, padding=0)
             else:
                 x0, x1 = panel.plot.viewRange()[0]
-                panel.time_slider.sync((oldest_ts, last_ts), (x0, x1))
+                panel.time_slider.sync(bounds, (x0, x1), oldest_ts)
                 t1 = min(max(float(x1), 0.0), last_ts)
                 t0 = float(x0)
                 if t1 <= t0:
                     continue
-            max_points = max(600, min(6000, panel.plot.width() * 2))
+            viewport = panel.plot.viewport()
+            max_points = max(600, min(12000, round(viewport.width() * viewport.devicePixelRatioF() * 3)))
             t0 = max(t0, oldest_ts)
             key = (t0, t1, max_points, last_values.size)
             if key not in snapshots:
@@ -4337,16 +4312,41 @@ class MainWindow(QtWidgets.QMainWindow):
                     snapshots[key] = peak_samples(ts, data, max_points) if ts is not None else None
             snapshot = snapshots[key]
             if snapshot is not None:
-                panel.update_data(*snapshot, self.channel_visible, window, latest_ts=last_ts)
-                if panel.locked_range is not None and last_ts >= panel.locked_range[1]:
-                    panel.locked_snapshot = snapshot
-            panel.time_slider.sync((oldest_ts, last_ts), tuple(panel.plot.viewRange()[0]))
+                panel.update_data(*snapshot, self.channel_visible, latest_ts=last_ts)
+            panel.time_slider.sync(bounds, tuple(panel.plot.viewRange()[0]), oldest_ts)
         self.plot_snapshots = snapshots
         if last_values is not None:
             for i, row in enumerate(self.rows):
                 row.set_value(float(last_values[i]) if i < last_values.size else float("nan"))
 
+    def _refresh_connection_lamp(self, now):
+        worker = self.worker
+        if worker is not self._lamp_source:
+            self._lamp_source = worker
+            self._lamp_bytes = 0
+            self._lamp_opened = None
+            self._lamp_last_rx = None
+        if worker is None:
+            state, bright, label = "off", False, tr("未连接")
+        elif isinstance(worker, SerialWorker) and not (worker.ser and worker.ser.is_open):
+            state, bright, label = "opening", int(now * 6) % 2 == 0, tr("正在开启串口", "Opening port")
+        else:
+            if self._lamp_opened is None:
+                self._lamp_opened = now
+            if worker.rx_bytes != self._lamp_bytes:
+                self._lamp_bytes = worker.rx_bytes
+                self._lamp_last_rx = now
+            if self._lamp_last_rx is not None and now - self._lamp_last_rx < 0.7:
+                state, bright, label = "receiving", int(now * 10) % 2 == 0, tr("正在收到数据", "Receiving data")
+            elif now - self._lamp_opened < 0.7:
+                state, bright, label = "opening", True, tr("串口已开启", "Port open")
+            else:
+                state, bright, label = "waiting", int(now * 2) % 2 == 0, tr("尚未收到新数据", "Waiting for data")
+        self.connection_lamp.show_state(state, bright, label)
+
     def _tick_impl(self) -> None:
+        now = time.perf_counter()
+        self._refresh_connection_lamp(now)
         self._poll_ai()
         w = self.worker
         if w is not None:
@@ -4360,7 +4360,6 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.raw_total -= len(old)
                 if self.read_api is not None:
                     self.read_api.raw_segments = tuple(self.raw_segments)
-            now = time.perf_counter()
             if now - self.last_stat_t >= 1.0:
                 dt = now - self.last_stat_t
                 self.fps = (w.frames - self.last_frames) / dt if dt > 0 else 0.0

@@ -162,11 +162,9 @@ class WindowTests(unittest.TestCase):
         slider.sync((0.0, 100.0), (25.0, 50.0))
         QtTest.QTest.keyClick(slider, QtCore.Qt.Key.Key_Right)
         np.testing.assert_allclose(panel.plot.viewRange()[0], [26.0, 51.0])
-        QtTest.QTest.keyClick(slider, QtCore.Qt.Key.Key_Right, QtCore.Qt.KeyboardModifier.ShiftModifier)
-        np.testing.assert_allclose(panel.plot.viewRange()[0], [26.0, 52.0])
         self.assertFalse(panel.follow.isChecked())
-        left, right = map(slider._pixel, slider.selection)
-        middle = QtCore.QPoint(round((left + right) / 2), slider.height() // 2)
+        right = slider._pixel(slider.selection[1])
+        middle = QtCore.QPoint(round(right), slider.height() // 2)
         QtTest.QTest.mousePress(slider, QtCore.Qt.MouseButton.LeftButton, pos=middle)
         moved = middle + QtCore.QPoint(12, 0)
         event = QtGui.QMouseEvent(
@@ -178,51 +176,66 @@ class WindowTests(unittest.TestCase):
         QtTest.QTest.mouseRelease(slider, QtCore.Qt.MouseButton.LeftButton, pos=moved)
         start, end = panel.plot.viewRange()[0]
         self.assertGreater(start, 26)
-        self.assertAlmostEqual(end - start, 26)
+        self.assertAlmostEqual(end - start, 25)
 
-    def test_double_click_locks_x_and_holds_samples_after_ring_wrap(self):
+    def test_fixed_history_scale_and_independent_zoom(self):
         window = self.window
-        window.buffer.capacity = 8
-        window.buffer.reset(18)
         panel = window.panels[0]
-        panel.select_channels([0])
-        for timestamp in range(8):
-            window.buffer.append(np.array([timestamp], np.float32), float(timestamp))
+        window.history_spin.setValue(60)
+        window.buffer.append(np.array([1], np.float32), 0.0)
+        window.buffer.append(np.array([2], np.float32), 4.0)
         panel.set_time_view(1, 4)
         window._update_plots_from_buffer()
         slider = panel.time_slider
-        QtTest.QTest.mouseDClick(slider, QtCore.Qt.MouseButton.LeftButton, pos=slider.rect().center())
-        self.assertTrue(slider.locked)
-        slider_bounds = slider.bounds
-        self.assertFalse(panel.follow.isEnabled())
+        self.assertEqual(slider.bounds, (-56, 4))
+        first_spacing = slider._pixel(4) - slider._pixel(3)
+        window.buffer.append(np.array([3], np.float32), 8.0)
         window._update_plots_from_buffer()
-        panel.plot.setXRange(20, 21, padding=0)
-        panel.set_time_view(2, 3)
-        panel.plot.setYRange(-10, 20, padding=0)
-        np.testing.assert_allclose(panel.plot.viewRange()[0], [1, 4])
-        np.testing.assert_allclose(panel.plot.viewRange()[1], [-10, 20])
-        for timestamp in range(8, 20):
-            window.buffer.append(np.array([timestamp], np.float32), float(timestamp))
-        window._update_plots_from_buffer()
-        np.testing.assert_array_equal(panel.curves[0].getData()[0], [1, 2, 3, 4])
-        self.assertEqual(slider.bounds, slider_bounds)
-        QtTest.QTest.mouseDClick(slider, QtCore.Qt.MouseButton.LeftButton, pos=slider.rect().center())
-        self.assertFalse(slider.locked)
-        panel.set_time_view(14, 18)
-        np.testing.assert_allclose(panel.plot.viewRange()[0], [14, 18])
+        self.assertEqual(slider.bounds, (-52, 8))
+        self.assertAlmostEqual(slider._pixel(8) - slider._pixel(7), first_spacing)
 
-    def test_workbench_activities_toggle_panels(self):
+        action = next(action for action in panel.time_scale.menu().actions() if action.text() == "2 s")
+        action.trigger()
+        np.testing.assert_allclose(panel.plot.viewRange()[0], [1.5, 3.5])
+        window._update_plots_from_buffer()
+        QtTest.QTest.keyClick(slider, QtCore.Qt.Key.Key_End)
+        np.testing.assert_allclose(panel.plot.viewRange()[0], [6, 8])
+        panel.follow.setChecked(True)
+        window.buffer.append(np.array([4], np.float32), 9.0)
+        window._update_plots_from_buffer()
+        np.testing.assert_allclose(panel.plot.viewRange()[0], [7, 9])
+
+    def test_workbench_sidebar_and_connection_lamp(self):
         window = self.window
         window.connection_btn.click()
-        self.assertTrue(window.left_scroll.isHidden())
-        window.connection_btn.click()
         self.assertFalse(window.left_scroll.isHidden())
-        window.panel_activities[0].click()
-        self.assertTrue(window.bottom_tabs.isHidden())
-        window.panel_activities[4].click()
-        self.assertFalse(window.bottom_tabs.isHidden())
-        self.assertEqual(window.bottom_tabs.currentIndex(), 4)
-        self.assertTrue(window.panel_activities[4].isChecked())
+        window.commands_btn.click()
+        self.assertIs(window.sidebar.currentWidget(), window.command_presets)
+        self.assertNotIn("命令", [window.bottom_tabs.tabText(i) for i in range(window.bottom_tabs.count())])
+        window.connection_btn.click()
+        self.assertIs(window.sidebar.currentWidget(), window.left_scroll)
+        self.assertEqual(window.connection_lamp.state, "off")
+        source = SerialWorker(window.buffer, "test", 115200, "RawData")
+        window.worker = source
+        try:
+            window._refresh_connection_lamp(1.0)
+            self.assertEqual(window.connection_lamp.state, "opening")
+            source.ser = Mock(is_open=True)
+            window._refresh_connection_lamp(1.1)
+            self.assertEqual(window.connection_lamp.state, "opening")
+            self.assertTrue(window.connection_lamp.bright)
+            window._refresh_connection_lamp(1.9)
+            self.assertEqual(window.connection_lamp.state, "waiting")
+            source.rx_bytes += 1
+            window._refresh_connection_lamp(2.0)
+            self.assertEqual(window.connection_lamp.state, "receiving")
+            window._refresh_connection_lamp(2.8)
+            self.assertEqual(window.connection_lamp.state, "waiting")
+        finally:
+            window.worker = None
+        window._refresh_connection_lamp(3.0)
+        self.assertEqual(window.connection_lamp.state, "off")
+        self.assertFalse(window.left_scroll.isHidden())
 
     def test_english_and_theme_setting_load(self):
         path = Path(self.tmp.name) / f"{Path(self.tmp.name).name}-english.json"

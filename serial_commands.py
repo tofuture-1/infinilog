@@ -96,21 +96,36 @@ class CommandPresets(QtWidgets.QWidget):
             self.presets = []
         layout = QtWidgets.QVBoxLayout(self)
         actions = QtWidgets.QHBoxLayout()
-        for title, callback in (
+        title = QtWidgets.QLabel(tr("命令"))
+        title.setObjectName("sidebarHeading")
+        actions.addWidget(title)
+        actions.addStretch()
+        more = QtWidgets.QToolButton()
+        more.setText("⋯")
+        more.setToolTip(tr("管理命令", "Manage commands"))
+        more.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QtWidgets.QMenu(more)
+        for label, callback in (
             ("新增", lambda: self._edit(False)), ("编辑", lambda: self._edit(True)), ("删除", self._delete),
             ("导入", self._import), ("导出", self._export),
-            ("载入到发送框", self._load), ("发送", self._send),
         ):
-            button = QtWidgets.QPushButton(tr(title))
-            button.clicked.connect(callback)
-            actions.addWidget(button)
-        actions.addStretch()
+            menu.addAction(tr(label), callback)
+        more.setMenu(menu)
+        actions.addWidget(more)
         layout.addLayout(actions)
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setHeaderLabels([tr("命令"), tr("发送内容"), tr("注释")])
+        self.tree.setColumnHidden(1, True)
+        self.tree.setColumnHidden(2, True)
         self.tree.setMinimumHeight(70)
         self.tree.itemDoubleClicked.connect(lambda item, _: self._edit(True) if item.parent() else None)
         layout.addWidget(self.tree, 1)
+        buttons = QtWidgets.QHBoxLayout()
+        for label, callback in (("载入到发送框", self._load), ("发送", self._send)):
+            button = QtWidgets.QPushButton(tr(label))
+            button.clicked.connect(callback)
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
         self._refresh()
 
     def _refresh(self, selected=None):
@@ -124,6 +139,7 @@ class CommandPresets(QtWidgets.QWidget):
                 preset["name"], preset["text"].replace("\n", "\\n")[:200], preset["notes"],
             ])
             entry.setData(0, QtCore.Qt.ItemDataRole.UserRole, index)
+            entry.setToolTip(0, "\n".join(filter(None, (preset["text"][:200], preset["notes"]))))
             if index == selected:
                 self.tree.setCurrentItem(entry)
         self.tree.expandAll()

@@ -136,25 +136,25 @@ QMainWindow, QWidget {
                 border-radius: 3px;
             }
             QCheckBox:hover {
-                background: #12202c;
-                border-color: #303538;
+                background: #243146;
                 color: #e6edf3;
             }
             QCheckBox:checked {
-                color: #ffffff;
-                background: #152a3d;
-                border-color: #779FDF;
+                color: #dce7f7;
+            }
+            QCheckBox:focus {
+                border-color: #637fa9;
             }
             QCheckBox::indicator {
-                width: 12px;
-                height: 12px;
-                border: 1px solid #3a4b5e;
+                width: 10px;
+                height: 10px;
+                border: 1px solid #61728b;
                 border-radius: 3px;
-                background: #16191e;
+                background: transparent;
             }
             QCheckBox::indicator:checked {
                 background: #779FDF;
-                border-color: #4da3ff;
+                border-color: #779FDF;
             }
             QCheckBox::indicator:hover { border-color: #4da3ff; }
             QCheckBox#rowCheck {
@@ -266,7 +266,7 @@ QPushButton#primary, QPushButton:checked { color: #121821; }
 QWidget#leftPanel QGroupBox, QWidget#rightPanel QGroupBox {
     border: 0; border-top: 1px solid #303744; border-radius: 0;
 }
-QTabWidget#workspaceTabs QTabBar::tab { border-radius: 0; padding: 5px 12px; }
+QTabWidget#workspaceTabs QTabBar::tab { border-radius: 6px; padding: 5px 12px; }
 QTabWidget#workspaceTabs QTabBar::tab:selected { border-bottom: 2px solid #779FDF; }
 QTabWidget::pane { border-radius: 0; }
 
@@ -277,3 +277,57 @@ QToolButton#activityButton {
 }
 QToolButton#activityButton:hover { color: #e3ebf8; background: #292f3a; }
 QToolButton#activityButton:checked { color: #779FDF; background: #232c3a; border-left-color: #779FDF; }
+
+QWidget#panelCard {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #222b38, stop:1 #181f2a);
+    border: 1px solid #344154;
+    border-radius: 12px;
+}
+QWidget#workspaceSurface QSplitter { background: transparent; }
+QWidget#workspaceSurface QSplitter::handle { background: transparent; }
+QWidget#workspaceSurface QSplitter::handle:hover { background: #435675; }
+QPushButton, QToolButton, QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit {
+    border-radius: 8px;
+}
+QPushButton:checked {
+    background: #25364d; color: #dbe8fc; border: 1px solid #55729b;
+}
+QTabBar::tab { border-top-left-radius: 6px; border-top-right-radius: 6px; }
+QTabWidget::pane { border-radius: 8px; }
+QLabel#sidebarHeading { color: #cdd9ec; font-weight: 600; }
+
+QWidget#plotHeader, QWidget#plotHeader QWidget { background: transparent; }
+QWidget#plotHeader QToolButton#plotAction {
+    color: #aebed4;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    min-height: 18px;
+    padding: 2px 6px;
+}
+QWidget#plotHeader QToolButton#plotAction:hover,
+QWidget#plotHeader QToolButton#plotAction:focus {
+    color: #eef4ff;
+    background: #263448;
+    border-color: #496383;
+}
+QToolButton#timeScale {
+    color: #c7d9f4;
+    background: #1a2432;
+    border-color: #384963;
+    min-height: 18px;
+    padding: 2px 6px;
+}
+QTabWidget#utilityTabs QTabBar::tab {
+    color: #a6b7cd;
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 4px 12px;
+}
+QTabWidget#utilityTabs QTabBar::tab:selected {
+    color: #e2ebfb;
+    background: #202c3e;
+    border-bottom: 2px solid #779FDF;
+}
+QTabWidget#utilityTabs QTabBar::tab:hover:!selected { background: #1c2635; }
+QScrollBar:vertical { width: 8px; background: transparent; }
+QScrollBar::handle:vertical { background: #364459; border-radius: 4px; }
