@@ -16,7 +16,7 @@
 - 本机接口新增对已保存命令的发送。发送默认关闭，用户可对当前串口连接开启授权。HTTP 返回队列状态，写入结果随后显示在「AI 串口」并可按 ID 查询。取消授权会跳过尚未开始写入的命令。
 - 软件回环验证了令牌校验、读取波形和原始字节、调用已保存预设、收到回包以及断开后拒绝发送。物理设备仍需针对其具体指令验证。
 
-Lissio 的节点画布使用 React Flow 的点阵背景。其 CSS 为卡片、控件和嵌套小件分别设定圆角，应用内磨砂使用滤镜，桌面后的模糊由 Windows Acrylic 与 Tauri 的原生窗口层提供。本项目在 Qt 中绘制点阵，用渐变、细边线和统一圆角实现不透明的工作台表面。 [节点画布](https://codeberg.org/lissio-industries/Lissio-Client/src/branch/develop/src/components/layout/NodeEditor.tsx) · [主题](https://codeberg.org/lissio-industries/Lissio-Client/src/branch/develop/src/styles/theme.css) · [Windows 渲染](https://codeberg.org/lissio-industries/Lissio-Client/src/branch/develop/docs/architecture/windows-rendering.md)
+本项目在 Qt 中绘制点阵，用渐变、细边线和统一圆角实现不透明的工作台表面。 
 
 ## 工作台、命令和本机读取
 
@@ -31,7 +31,7 @@ Lissio 的节点画布使用 React Flow 的点阵背景。其 CSS 为卡片、�
 
 - 左侧设置、波形区和底部工具区在空间不足时可以滚动。波形工具栏按子窗口宽度换行，窗口变窄时仍能操作标题、通道、显示选项和窗口按钮。
 - 横向和纵向分隔条用 Qt 原生拖动。底部拉条调整最后一行高度，切换工作区时保留当前分隔位置。通道仍可拖进波形，子窗口可全屏和恢复分屏。
-- 启动脚本会在本机安装目录、PATH 和 Python Launcher 中查找 Windows x64 的 Python 3.13。可用 `INFINILOG_PYTHON` 指定解释器路径。本机默认 `python` 解析到 Miniconda 3.9.19，另一个安装位于 `D:\软件\python\python.exe`，版本是 3.13.7。更新后的启动脚本找到了后者。
+- 启动脚本会在本机安装目录、PATH 和 Python Launcher 中查找 Windows x64 的 Python 3.13。可用 `INFINILOG_PYTHON` 指定解释器路径。本机 `python` 安装位于 `~\python\python.exe`，版本是 3.13.7。更新后的启动脚本找到了后者。
 
 ## CSV 与采集
 
@@ -64,7 +64,7 @@ Lissio 的节点画布使用 React Flow 的点阵背景。其 CSS 为卡片、�
 ### 复验命令
 
 ```powershell
-$Python = 'D:\软件\python\python.exe'
+$Python = '~\python\python.exe'
 & $Python -m tests.test_parsers
 & $Python -m unittest -v tests.test_infinilog
 foreach ($Scale in '1', '1.25', '1.5', '1.75', '2', '2.5', '3') {
