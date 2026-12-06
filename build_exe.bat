@@ -4,8 +4,8 @@ chcp 65001 >nul
 set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0"
 
-set "PY=python"
-if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
+call "%~dp0find_python.bat"
+if errorlevel 1 goto :fail
 
 if not exist ".deps\PySide6" (
     echo [INFINILOG] .deps not found, running bootstrap_deps.py ...
@@ -30,6 +30,7 @@ echo [INFINILOG] building one-folder portable app ...
   --add-data "%CD%\INFINILOG.ico;." ^
   --add-data "%CD%\demo_config.json;." ^
   --add-data "%CD%\README.md;." ^
+  --add-data "%CD%\themes;themes" ^
   --distpath "%CD%\dist" --workpath "%CD%\build" --specpath "%CD%\build" ^
   "%CD%\infinilog.py"
 if errorlevel 1 goto :fail

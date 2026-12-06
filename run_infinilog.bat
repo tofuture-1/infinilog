@@ -4,11 +4,15 @@ chcp 65001 >nul
 set "PYTHONIOENCODING=utf-8"
 cd /d "%~dp0"
 
-set "PY=python"
-if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
+call "%~dp0find_python.bat"
+if errorlevel 1 (
+    pause
+    exit /b 1
+)
 
-if not exist ".deps\PySide6" (
-    echo [INFINILOG] .deps not found, running bootstrap_deps.py ...
+"%PY%" -c "import sys; sys.path.insert(0, '.deps'); import numpy, serial, pyqtgraph, PySide6" >nul 2>&1
+if errorlevel 1 (
+    echo [INFINILOG] Dependencies missing, running bootstrap_deps.py ...
     "%PY%" bootstrap_deps.py
     if errorlevel 1 (
         echo.

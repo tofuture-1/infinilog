@@ -1,5 +1,10 @@
 {
   "version": 1,
+  "theme": "studio",
+  "language": "zh",
+  "ui_zoom": 100,
+  "refresh_rate": 25,
+  "commands": [],
   "channel_count": 18,
   "channel_names": [
     "theta1",
@@ -71,28 +76,17 @@
   ],
   "panels": [
     {
-      "title": "关节角/力矩",
+      "title": "姿态/温度",
       "channels": [
-        0,
-        1,
-        5,
-        6
+        12,
+        13,
+        14,
+        15,
+        16,
+        17
       ],
       "auto_y": true,
-      "follow": true,
-      "readout": true,
-      "crosshair": true
-    },
-    {
-      "title": "腿长/摆腿",
-      "channels": [
-        3,
-        4,
-        7,
-        8
-      ],
-      "auto_y": true,
-      "follow": true,
+      "follow": false,
       "readout": true,
       "crosshair": true
     },
@@ -104,23 +98,8 @@
         10,
         11
       ],
-      "auto_y": true,
-      "follow": true,
-      "readout": true,
-      "crosshair": true
-    },
-    {
-      "title": "姿态/温度",
-      "channels": [
-        12,
-        13,
-        14,
-        15,
-        16,
-        17
-      ],
-      "auto_y": true,
-      "follow": true,
+      "auto_y": false,
+      "follow": false,
       "readout": true,
       "crosshair": true
     }
@@ -137,8 +116,8 @@
             5,
             6
           ],
-          "auto_y": true,
-          "follow": true,
+          "auto_y": false,
+          "follow": false,
           "readout": true,
           "crosshair": true
         },
@@ -150,7 +129,7 @@
             7,
             8
           ],
-          "auto_y": true,
+          "auto_y": false,
           "follow": true,
           "readout": true,
           "crosshair": true
@@ -163,8 +142,8 @@
             10,
             11
           ],
-          "auto_y": true,
-          "follow": true,
+          "auto_y": false,
+          "follow": false,
           "readout": true,
           "crosshair": true
         },
@@ -178,7 +157,7 @@
             16,
             17
           ],
-          "auto_y": true,
+          "auto_y": false,
           "follow": true,
           "readout": true,
           "crosshair": true
@@ -199,7 +178,7 @@
             17
           ],
           "auto_y": true,
-          "follow": true,
+          "follow": false,
           "readout": true,
           "crosshair": true
         },
@@ -211,19 +190,20 @@
             10,
             11
           ],
-          "auto_y": true,
-          "follow": true,
+          "auto_y": false,
+          "follow": false,
           "readout": true,
           "crosshair": true
         }
       ]
     }
   ],
-  "current_workspace": 0,
+  "current_workspace": 1,
   "window_s": 10.0,
   "history_s": 120.0,
   "protocol": "JustFloat",
   "baud": "115200",
+  "sample_rate": 0,
   "raw_mode": "HEX",
   "raw_ts": true,
   "markers": [
@@ -247,5 +227,5 @@
   "auto_unfollow_zoom": true,
   "auto_unfollow_drag": true,
   "save_history": true,
-  "port": ""
+  "port": "COM10"
 }
