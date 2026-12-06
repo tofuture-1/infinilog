@@ -18,7 +18,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]
 DEPS = HERE / ".deps"
 WHEELS = HERE / ".wheels"
 

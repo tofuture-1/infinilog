@@ -2,6 +2,12 @@
 
 适用于 `chaos` 分支。现有 JSON 配置和 NPZ 波形历史可继续使用，采样率缺省时沿用主机接收时间模式。
 
+## 目录整理与磨砂卡片
+
+- 构建、启动和依赖脚本集中到 `scripts/`，回归放在 `tests/`，图标和截图放在 `assets/`，演示配置放在 `examples/`。根目录保留正常启动、演示和打包捷径。
+- 工作台波形卡片新增 Qt 原生绘制的圆角磨砂纹理。背景点阵在生成纹理时模糊一次，之后复用纹理，采集和波形刷新无需反复执行模糊。
+- 构建中间产物保留在 `build/`，分发使用 `dist/INFINILOG-portable.zip`。
+
 ## 固定刻度时间导航与 AI 指令
 
 - 波形下方的滑条按所配置的历史时长使用固定比例，拖动只移动观察位置。独立的秒数菜单用于缩放，打开「跟随最新」会保留当前跨度。
@@ -59,11 +65,11 @@ Lissio 的节点画布使用 React Flow 的点阵背景。其 CSS 为卡片、�
 
 ```powershell
 $Python = 'D:\软件\python\python.exe'
-& $Python test_parsers.py
-& $Python -m unittest -v test_infinilog
+& $Python -m tests.test_parsers
+& $Python -m unittest -v tests.test_infinilog
 foreach ($Scale in '1', '1.25', '1.5', '1.75', '2', '2.5', '3') {
     $env:QT_SCALE_FACTOR = $Scale
-    & $Python -m unittest test_infinilog
+    & $Python -m unittest tests.test_infinilog
 }
 Remove-Item Env:QT_SCALE_FACTOR
 ```

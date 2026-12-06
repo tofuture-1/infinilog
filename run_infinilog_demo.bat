@@ -1,2 +1,3 @@
 @echo off
-call "%~dp0run_infinilog.bat" --config demo_config.json --demo %*
+call "%~dp0scripts\run_infinilog_demo.bat" %*
+exit /b %errorlevel%

@@ -1,4 +1,6 @@
 """Reusable controls for the acquisition workspace."""
+from random import Random
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 
@@ -216,3 +218,51 @@ class WorkbenchSurface(QtWidgets.QWidget):
                   for y in range(rect.top() // step * step + 6, rect.bottom() + step, step)
                   for x in range(rect.left() // step * step + 6, rect.right() + step, step)]
         p.drawPoints(QtGui.QPolygon(points))
+
+
+class FrostedCard(QtWidgets.QWidget):
+    """A rounded Qt surface with a cached, softened in-app texture."""
+
+    _texture = None
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.frosted = False
+
+    @classmethod
+    def _frost_texture(cls):
+        if FrostedCard._texture is None:
+            # Keep the blur entirely off the live plot's rendering path.
+            tile_size = 112
+            scene = QtWidgets.QGraphicsScene()
+            for y in range(-14, tile_size + 14, 14):
+                for x in range(-14, tile_size + 14, 14):
+                    scene.addEllipse(x + 5, y + 5, 3, 3, QtGui.QPen(QtCore.Qt.PenStyle.NoPen),
+                                     QtGui.QBrush(QtGui.QColor(124, 164, 228, 65)))
+            layer = scene.createItemGroup(scene.items())
+            blur = QtWidgets.QGraphicsBlurEffect()
+            blur.setBlurRadius(5)
+            layer.setGraphicsEffect(blur)
+            tile = QtGui.QPixmap(tile_size, tile_size)
+            tile.fill(QtCore.Qt.GlobalColor.transparent)
+            painter = QtGui.QPainter(tile)
+            rect = QtCore.QRectF(0, 0, tile_size, tile_size)
+            scene.render(painter, rect, rect)
+            grain = Random(779)
+            for _ in range(1800):
+                painter.setPen(QtGui.QColor(214, 229, 252, grain.randrange(3, 13)))
+                painter.drawPoint(grain.randrange(tile_size), grain.randrange(tile_size))
+            painter.end()
+            FrostedCard._texture = tile
+        return FrostedCard._texture
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.frosted:
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        outline = QtGui.QPainterPath()
+        outline.addRoundedRect(QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1), 11, 11)
+        painter.setClipPath(outline)
+        painter.drawTiledPixmap(self.rect(), self._frost_texture())

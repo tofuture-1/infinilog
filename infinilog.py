@@ -53,7 +53,7 @@ try:
     import pyqtgraph as pg
     from PySide6 import QtCore, QtGui, QtWidgets
     from workspace_widgets import (
-        ActivityButton, ChannelNameEdit, ConnectionLamp, FocusWheelGuard,
+        ActivityButton, ChannelNameEdit, ConnectionLamp, FocusWheelGuard, FrostedCard,
         TimeRangeSlider, WorkbenchSurface,
     )
     from localization import tr, set_language, is_english
@@ -63,7 +63,7 @@ except ImportError as exc:  # pragma: no cover
     sys.stderr.write(
         "\n缺少依赖：%s\n"
         "请在当前目录执行：\n"
-        "  python bootstrap_deps.py\n\n"
+        "  python scripts/bootstrap_deps.py\n\n"
         % exc
     )
     raise
@@ -86,7 +86,9 @@ RAW_BUFFER_LIMIT = 262144
 CONFIG_PATH = os.path.join(_HERE, "infinilog_config.json")
 HISTORY_PATH = os.path.join(_HERE, "infinilog_history.npz")
 CRASH_LOG = os.path.join(_HERE, "infinilog_crash.log")
-ICON_PATH = os.path.join(_HERE, "INFINILOG.ico")
+ICON_PATH = os.path.join(
+    getattr(sys, "_MEIPASS", os.path.join(_HERE, "assets")), "INFINILOG.ico"
+)
 CHANNEL_MIME = "application/x-infinilog-channel"
 COLORS = [
     "#ff4d4f", "#00d4ff", "#ffd166", "#52c41a", "#ff4dd2", "#ff9f43",
@@ -967,7 +969,7 @@ class ChinesePlotWidget(pg.PlotWidget):
         self.grab().save(path)
 
 
-class PlotPanel(QtWidgets.QWidget):
+class PlotPanel(FrostedCard):
     changed = QtCore.Signal()
     close_requested = QtCore.Signal()
     marker_requested = QtCore.Signal(float)
@@ -1253,6 +1255,8 @@ class PlotPanel(QtWidgets.QWidget):
             self.follow_width = end - start
 
     def apply_theme(self, studio):
+        self.frosted = studio
+        self.update()
         self.plot.setBackground("#101214" if studio else "#0b1016")
         self.time_slider.accent = QtGui.QColor("#779FDF")
         self.region.setBrush(pg.mkBrush(119, 159, 223, 38))

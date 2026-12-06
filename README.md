@@ -6,7 +6,7 @@
 
 > 程序名、目录名、配置和历史文件名已统一为 **INFINILOG / infinilog**。
 
-![界面截图](screenshot.png)
+![界面截图](assets/screenshot.png)
 
 ## 本版功能
 
@@ -262,36 +262,26 @@ JustFloat 会按波特率、数据位、校验位、停止位和通道数估算�
 build_exe.bat
 ```
 
-当前目录已实际生成最新便携版：
+构建输出位于以下位置：
 
 ```text
-dist\INFINILOG\INFINILOG.exe   （约 161 MB 目录）
-dist\INFINILOG-portable.zip     （约 61 MB）
+dist\INFINILOG\INFINILOG.exe
+dist\INFINILOG-portable.zip
 ```
 
-SHA256 以构建完成后的 `dist\INFINILOG-portable.zip` 为准。
+双击根目录的 `build_exe.bat` 即可在 Windows x64 上打包。脚本优先使用已安装的 Python 依赖和 PyInstaller，缺少时再安装。
 
-脚本会：
-
-1. 检查 `.deps`；
-2. 第一次运行时把 PyInstaller 安装到 `.buildtools`；
-3. 用 PyInstaller 生成 **one-folder** 便携版；
-4. 输出 `dist\INFINILOG\INFINILOG.exe` 和 `dist\INFINILOG-portable.zip`。
-
-说明：
-
-- 推荐 **one-folder**，启动快、兼容性好；解压 zip 后双击 `INFINILOG.exe` 即可，不需要装 Python；
-- 打包必须在 Windows x64 上执行，不能跨平台；
-- 体积主要来自 PySide6，通常约 200–300 MB；
-- 首次运行会下载 PyInstaller；如果网络不通，先在有网的机器上生成 `dist`，之后直接分发 zip；
-- 配置、历史、崩溃日志写在 `INFINILOG.exe` 同目录，便携版不会写到 C 盘。
+- `build/INFINILOG/` 是 PyInstaller 的中间工作目录，用于构建和排错，里面的 EXE 是中间产物。
+- `dist/INFINILOG/` 是可直接运行的便携目录，包含最终 EXE 和 `_internal/` 运行库。整个目录可以移到别处运行，无需另装 Python。
+- `dist/INFINILOG-portable.zip` 用于分发。解压后在目录内启动 `INFINILOG.exe`，并保留旁边的 `_internal/`。
+- 配置、波形历史和崩溃日志写在 EXE 所在目录。Windows 窗口设置使用 Qt 的系统设置位置。
 
 ## 配置
 
 - 默认：`infinilog_config.json`（脚本同目录，自动生成/更新）
 - 自定义：`python infinilog.py --config my_config.json`
 - 恢复默认：关闭程序，删除 `infinilog_config.json`（以及 `infinilog_history.npz` 如果不想保留历史）
-- 示例：`demo_config.json`（4 窗口 / 18 通道 / 末端读数）
+- 源码示例：`examples/demo_config.json`（4 窗口 / 18 通道 / 末端读数）
 
 ## 协议
 
@@ -326,26 +316,20 @@ theta1,theta2,phi,...\n
 - 18 路 × 1 kHz ≈ 76 kB/s，演示稳定 ~1000 帧/秒；
 - 缓冲区固定分配，运行期不增长。
 
-## 文件
+## 目录结构
 
-| 文件 | 说明 |
-|---|---|
-| `infinilog.py` | 主程序 |
-| `INFINILOG.ico` | 应用/EXE 图标 |
-| `build_exe.bat` | 打包 one-folder 便携 EXE |
-| `infinilog_config.json` | 默认配置 |
-| `run_infinilog.bat` | 正常启动（自动查找 Python 3.13 x64） |
-| `run_infinilog_demo.bat` | 4 窗口演示 |
-| `bootstrap_deps.py` | 依赖丢失时下载 wheel 到 `.deps` |
-| `test_parsers.py` | JustFloat / FireWater 解析自测 |
-| `test_infinilog.py` | 缓冲、串口回环、CSV、布局和拖放测试 |
-| `UPDATE.md` | 本次更新说明和验证结果 |
-| `demo_config.json` | 4 窗口 / 18 通道示例配置 |
-| `infinilog_history.npz` | 关闭时自动保存的波形历史，下次启动自动加载 |
-| `requirements.txt` | 依赖版本 |
-| `.deps/` | 已装好的依赖（约 273 MB，别删） |
-| `screenshot.png` | 界面截图 |
-| `infinilog_crash.log` | 出现未处理异常时生成 |
+| 路径 | 用途 |
+| --- | --- |
+| `infinilog.py` 和根目录 Python 模块 | 主程序、协议处理、控件、语言和 AI 接口 |
+| `scripts/` | 源码启动、依赖准备、Python 查找和 EXE 打包脚本。根目录保留三个可双击的入口 |
+| `tests/` | 单元和回归测试。从根目录运行 `python -m tests.test_parsers` 和 `python -m unittest tests.test_infinilog` |
+| `assets/` | 图标和项目截图 |
+| `examples/` | 演示配置 |
+| `themes/` | 工作台和经典皮肤。工作台波形卡片使用 Qt 缓存的磨砂纹理 |
+| `build/` | 可重新生成的构建中间文件 |
+| `dist/` | 可运行便携目录和 ZIP |
+| `.deps/`, `.buildtools/` | 可选的本地依赖和打包工具 |
+| `UPDATE.md` | 更新说明和验证结果 |
 
 ## 已知限制 / 下一步
 

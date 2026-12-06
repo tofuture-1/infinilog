@@ -3,14 +3,9 @@
 """低层解析自测：不启动 GUI，只验证 JustFloat / FireWater。"""
 from __future__ import annotations
 
-import os
 import random
-import sys
 
-import numpy as np
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from infinilog import FireWaterParser, JF_TAIL, JustFloatParser  # noqa: E402
+from infinilog import FireWaterParser, JF_TAIL, JustFloatParser, np
 
 
 def test_justfloat_random_chunks() -> None:

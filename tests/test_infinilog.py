@@ -355,7 +355,7 @@ class WindowTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         config = Path(self.tmp.name) / f"{Path(self.tmp.name).name}.json"
-        settings = json.loads(Path("demo_config.json").read_text(encoding="utf-8"))
+        settings = json.loads((Path(__file__).resolve().parents[1] / "examples" / "demo_config.json").read_text(encoding="utf-8"))
         settings["save_history"] = False
         settings["current_workspace"] = 0
         config.write_text(json.dumps(settings), encoding="utf-8")
