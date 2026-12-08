@@ -1,0 +1,118 @@
+import hashlib
+import base64
+import json
+import os
+from pathlib import Path
+import tempfile
+import subprocess
+import sys
+import unittest
+from io import BytesIO
+from unittest.mock import patch
+import zipfile
+
+from app_update import PACKAGE, SUM_NAME, REPO, latest_release, stage_update, version_tuple
+
+
+class AppUpdateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.installed = self.root / "existing"
+        self.installed.mkdir()
+        (self.installed / "infinilog_config.json").write_bytes(b'{"theme":"classic"}')
+        (self.installed / "custom_history.npz").write_bytes(b"history")
+
+    def archive(self, version="1.2.0", unsafe=None):
+        archive = self.root / PACKAGE
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("INFINILOG/INFINILOG.exe", b"test fixture")
+            package.writestr("INFINILOG/_internal/version.txt", version)
+            package.writestr("INFINILOG/_internal/themes/studio.qss", "studio")
+            package.writestr("INFINILOG/_internal/themes/classic.qss", "classic")
+            package.writestr("INFINILOG/infinilog_config.json", "must not replace")
+            if unsafe:
+                package.writestr(unsafe, "unsafe")
+        (self.root / SUM_NAME).write_text(
+            f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {PACKAGE}\n", encoding="ascii"
+        )
+        return archive
+
+    def test_local_staging_keeps_configuration_and_history_out_of_payload(self):
+        stage, version = stage_update(self.installed, archive=self.archive(), current="1.1.0")
+        self.assertEqual(version, "1.2.0")
+        self.assertEqual({file.name for file in (stage / "payload").iterdir()}, {"INFINILOG.exe", "_internal"})
+        self.assertEqual((self.installed / "infinilog_config.json").read_bytes(), b'{"theme":"classic"}')
+        self.assertEqual((self.installed / "custom_history.npz").read_bytes(), b"history")
+
+    def test_bad_hash_version_and_zip_paths_leave_no_stage(self):
+        archive = self.archive()
+        (self.root / SUM_NAME).write_text("0" * 64, encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            stage_update(self.installed, archive=archive, current="1.1.0")
+        with self.assertRaisesRegex(ValueError, "newer"):
+            stage_update(self.installed, archive=self.archive(), current="1.2.0")
+        with self.assertRaisesRegex(ValueError, "Unsafe"):
+            stage_update(self.installed, archive=self.archive(unsafe="INFINILOG/_internal/../bad"), current="1.1.0")
+        self.assertFalse(list(self.installed.glob(".infinilog-update-*")))
+
+    def test_uses_matching_assets_from_a_newer_stable_release(self):
+        self.assertGreater(version_tuple("V1.10.0"), version_tuple("1.2.0"))
+        asset_url = f"https://github.com/{REPO}/releases/download/v1.2.0/"
+        release = {"tag_name": "v1.2.0", "assets": [{
+            "name": PACKAGE, "state": "uploaded", "browser_download_url": asset_url + PACKAGE,
+            "digest": "sha256:" + "b" * 64,
+        }]}
+        with patch("app_update._request", return_value=BytesIO(json.dumps(release).encode())):
+            update = latest_release("1.1.0")
+            self.assertEqual(update.version, "v1.2.0")
+            self.assertEqual(update.digest, "b" * 64)
+        with patch("app_update._request", return_value=BytesIO(json.dumps(release).encode())):
+            self.assertIsNone(latest_release("1.2.0"))
+
+    def test_uses_separate_checksum_if_host_has_no_digest(self):
+        base = f"https://github.com/{REPO}/releases/download/v1.2.0/"
+        release = {"tag_name": "v1.2.0", "assets": [
+            {"name": name, "state": "uploaded", "browser_download_url": base + name}
+            for name in (PACKAGE, SUM_NAME)
+        ]}
+        with patch("app_update._request", side_effect=[
+            BytesIO(json.dumps(release).encode()), BytesIO(("a" * 64 + "  " + PACKAGE).encode()),
+        ]):
+            self.assertEqual(latest_release("1.1.0").digest, "a" * 64)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows installer")
+    def test_installer_preserves_user_files_and_rolls_back_failed_start(self):
+        implementation = (Path(__file__).resolve().parents[1] / "scripts" / "apply_update.ps1").read_text(encoding="utf-8")
+        # Exercise the real file transaction without opening an application or a message box.
+        implementation = "\n".join(line for line in implementation.splitlines() if
+                                   "Windows.Forms" not in line)
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                runtime = self.installed / "_internal"
+                runtime.mkdir(exist_ok=True)
+                (runtime / "version.txt").write_text("1.1.0", encoding="ascii")
+                exe = self.installed / "INFINILOG.exe"
+                exe.write_bytes(b"old program")
+                stage, _ = stage_update(self.installed, archive=self.archive(), current="1.1.0")
+                env = dict(
+                    os.environ,
+                    INFINILOG_UPDATE_ROOT=str(self.installed),
+                    INFINILOG_UPDATE_STAGE=str(stage),
+                    INFINILOG_UPDATE_PID="2147483647",
+                    INFINILOG_UPDATE_VERSION="1.1.0",
+                    INFINILOG_UPDATE_CONFIG=str(self.installed / "infinilog_config.json"),
+                )
+                mock_start = "throw 'Simulated launch failure'" if fail else "return"
+                script = f"function Start-Process {{ {mock_start} }}\n" + implementation
+                encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+                result = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                    env=env, capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                self.assertEqual(result.returncode, int(fail), result.stderr)
+                self.assertEqual(exe.read_bytes(), b"old program" if fail else b"test fixture")
+                self.assertEqual((runtime / "version.txt").read_text(), "1.1.0" if fail else "1.2.0")
+                self.assertEqual((self.installed / "infinilog_config.json").read_bytes(), b'{"theme":"classic"}')
+                self.assertEqual((self.installed / "custom_history.npz").read_bytes(), b"history")

@@ -20,6 +20,7 @@ INFINILOG — 高性能串口示波器 / 串口助手（PySide6 + pyqtgraph）
 from __future__ import annotations
 
 import argparse
+from heapq import merge
 import csv
 import json
 import math
@@ -33,6 +34,7 @@ import threading
 import time
 import traceback
 from collections import deque
+from pathlib import Path
 from typing import Optional
 
 # ----------------------------------------------------------------------------
@@ -57,8 +59,10 @@ try:
         TimeRangeSlider, WorkbenchSurface,
     )
     from localization import tr, set_language, is_english
-    from serial_commands import CommandPresets, LINE_ENDINGS, encode_payload
+    from serial_commands import CommandPresets, LINE_ENDINGS, encode_payload, validate_presets
     from serial_read_api import CommandGrant, SampleReadServer
+    from can_panel import CanPanel
+    from app_update import VERSION, latest_release, stage_update, launch_installer
 except ImportError as exc:  # pragma: no cover
     sys.stderr.write(
         "\n缺少依赖：%s\n"
@@ -94,6 +98,8 @@ COLORS = [
     "#ff4d4f", "#00d4ff", "#ffd166", "#52c41a", "#ff4dd2", "#ff9f43",
     "#4d8dff", "#e6edf3", "#b388ff", "#00e5a0", "#ff7a00", "#7cf5ff",
     "#f759ab", "#95de64", "#ffc53d", "#40a9ff", "#ff85c0", "#d3adf7",
+    "#8b5a2b", "#8faadc", "#ec7147", "#03a9a0", "#849900", "#a433bf",
+    "#ffb8a1", "#4e65dd", "#b5f3ca", "#c98f00", "#b64974", "#b0bec5", "#f7ff70", "#dc6969",
 ]
 
 
@@ -344,6 +350,27 @@ class ChannelBuffer:
             i = self.next_index - 1
             return float(self.ts[i]), self.data[:, i].copy()
 
+    def nearest_sample(self, x, start, end):
+        with self.lock:
+            if not self.count:
+                return None
+            first = (self.next_index - self.count) % self.capacity
+            stop = first + self.count
+            best = None
+            for lo, hi in ((first, min(stop, self.capacity)), (0, max(0, stop - self.capacity))):
+                times = self.ts[lo:hi]
+                left = int(times.searchsorted(start))
+                right = int(times.searchsorted(end, side="right"))
+                if left == right:
+                    continue
+                at = int(times.searchsorted(x))
+                for index in {max(left, min(right - 1, at - 1)), max(left, min(right - 1, at))}:
+                    timestamp = float(times[index])
+                    candidate = (abs(timestamp - x), timestamp, lo + index)
+                    if best is None or candidate < best:
+                        best = candidate
+            return None if best is None else (best[1], self.data[:, best[2]].copy())
+
     def snapshot_range(self, t0: float, t1: float, max_rows: Optional[int] = None):
         with self.lock:
             if self.count == 0:
@@ -546,6 +573,7 @@ class SerialWorker(BaseSource):
         self.ser: Optional[serial.Serial] = None
         self.tx_pending = queue.Queue(maxsize=32)
         self.tx_lock = threading.Lock()
+        self.tx_log = deque(maxlen=256)
         self.sample_rate = sample_rate
         self._last_frame_t = None
         self._clock_synced = False
@@ -610,7 +638,7 @@ class SerialWorker(BaseSource):
                 self.running = False
             while True:
                 try:
-                    _, completed, _ = self.tx_pending.get_nowait()
+                    _, completed, _, _ = self.tx_pending.get_nowait()
                 except queue.Empty:
                     break
                 if completed is not None:
@@ -646,19 +674,19 @@ class SerialWorker(BaseSource):
                 self.channels_changed.emit(self.buffer.channels)
             self._last_frame_t = t
 
-    def send(self, data: bytes, *, completed=None, permitted=None) -> bool:
+    def send(self, data: bytes, *, completed=None, permitted=None, origin="TX") -> bool:
         with self.tx_lock:
             if not self.running or not self.ser or not self.ser.is_open or (permitted and not permitted()):
                 return False
             try:
-                self.tx_pending.put_nowait((data, completed, permitted))
+                self.tx_pending.put_nowait((data, completed, permitted, origin))
                 return True
             except queue.Full:
                 return False
 
     def _write_pending(self) -> None:
         try:
-            data, completed, permitted = self.tx_pending.get_nowait()
+            data, completed, permitted, origin = self.tx_pending.get_nowait()
         except queue.Empty:
             return
         if not self.running or (permitted and not permitted()):
@@ -668,6 +696,9 @@ class SerialWorker(BaseSource):
         try:
             written = self.ser.write(data)
             self.tx_bytes += written
+            if written:
+                with self.raw_lock:
+                    self.tx_log.append((time.time(), origin, data[:min(written, RAW_DISPLAY_BYTES)]))
             if written != len(data):
                 self.send_error.emit(tr("仅发送了 {}/{} 字节。", "Only sent {}/{} bytes.").format(written, len(data)))
         except Exception as exc:
@@ -681,10 +712,11 @@ class SerialWorker(BaseSource):
 
 
 class DemoWorker(BaseSource):
-    def __init__(self, buffer: ChannelBuffer, channels: int = 18, rate: int = 1000):
+    def __init__(self, buffer: ChannelBuffer, channels: int = 18, rate: int = 1000, time_offset: float = 0):
         super().__init__(buffer)
         self.channels = channels
         self.rate = rate
+        self.time_offset = time_offset
 
     def run(self) -> None:
         t0 = time.perf_counter()
@@ -709,7 +741,7 @@ class DemoWorker(BaseSource):
                 self.dropped_frames += 1
                 self.dropped_bytes += vals.nbytes + len(JF_TAIL)
             else:
-                self._store_frame(vals, t)
+                self._store_frame(vals, self.time_offset + t)
                 with self.raw_lock:
                     self.raw_chunks.append((time.time(), vals.tobytes() + JF_TAIL))
                 self.rx_bytes += vals.nbytes + len(JF_TAIL)
@@ -721,9 +753,45 @@ class DemoWorker(BaseSource):
 # ----------------------------------------------------------------------------
 # 右侧通道行
 # ----------------------------------------------------------------------------
+class DecimalAxis(pg.AxisItem):
+    def tickStrings(self, values, scale, spacing):
+        if not spacing or not math.isfinite(spacing):
+            return [f"{value:g}" for value in values]
+        digits = max(0, min(12, math.ceil(-math.log10(abs(spacing))) + 1))
+        return [
+            f"{value:.{min(12, max(2, digits + math.floor(math.log10(abs(value)))))}e}"
+            if value and (abs(value) < 1e-4 or abs(value) >= 1e5)
+            else (f"{value:.{digits}f}".rstrip("0").rstrip(".") if digits and abs(value) >= 0.5 * 10**-digits
+                  else f"{value:.0f}")
+            for value in values
+        ]
+
+
+PANEL_MIME = "application/x-infinilog-panel"
+
+
+class PanelGrip(QtWidgets.QToolButton):
+    def mousePressEvent(self, event):
+        self.drag_origin = event.position()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (event.buttons() & QtCore.Qt.MouseButton.LeftButton and
+                (event.position() - self.drag_origin).manhattanLength() >= QtWidgets.QApplication.startDragDistance()):
+            drag = QtGui.QDrag(self.panel)
+            data = QtCore.QMimeData()
+            data.setData(PANEL_MIME, b"1")
+            drag.setMimeData(data)
+            drag.exec(QtCore.Qt.DropAction.MoveAction)
+            self.setDown(False)
+        else:
+            super().mouseMoveEvent(event)
+
+
 class ChannelRow(QtWidgets.QWidget):
     renamed = QtCore.Signal(int, str)
     visibility_changed = QtCore.Signal(int, bool)
+    color_requested = QtCore.Signal(int)
 
     def __init__(self, index: int, color: str, name: str, visible: bool = True, parent=None):
         super().__init__(parent)
@@ -736,9 +804,13 @@ class ChannelRow(QtWidgets.QWidget):
         lay.setContentsMargins(2, 1, 2, 1)
         lay.setSpacing(5)
 
-        self.swatch = QtWidgets.QFrame()
-        self.swatch.setFixedSize(9, 9)
-        self.swatch.setStyleSheet(f"background:{color}; border-radius:2px;")
+        self.swatch = QtWidgets.QToolButton()
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.swatch.setObjectName("channelSwatch")
+        self.swatch.setFixedSize(11, 11)
+        self.swatch.setToolTip(tr("选择通道颜色", "Choose channel color"))
+        self.swatch.clicked.connect(lambda: self.color_requested.emit(self.index))
+        self._set_swatch_color(color)
 
         self.edit = ChannelNameEdit(name)
         self.edit.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
@@ -767,10 +839,16 @@ class ChannelRow(QtWidgets.QWidget):
         self.check.setToolTip(tr("在所有波形窗口中显示 / 隐藏"))
         self.check.toggled.connect(self._on_checked)
 
-        lay.addWidget(self.swatch)
+        lay.addWidget(self.swatch, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.edit, 1)
         lay.addWidget(self.value)
         lay.addWidget(self.check)
+
+    def _set_swatch_color(self, color: str) -> None:
+        self.swatch.setStyleSheet(
+            f"QToolButton#channelSwatch {{ background: {color}; border: 0; border-radius: 0; "
+            "padding: 0; min-width: 11px; max-width: 11px; min-height: 11px; max-height: 11px; }"
+        )
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -800,7 +878,7 @@ class ChannelRow(QtWidgets.QWidget):
 
     def set_visible_style(self, visible: bool) -> None:
         color = self.color if visible else "#5d6b7a"
-        self.swatch.setStyleSheet(f"background:{color}; border-radius:2px;")
+        self._set_swatch_color(color)
         self.edit.setStyleSheet(
             f"QLineEdit {{ background:transparent; border:none; color:{color}; "
             f"font-weight:600; padding:0 2px; }}"
@@ -844,7 +922,10 @@ class ChinesePlotWidget(pg.PlotWidget):
     range_toggle_requested = QtCore.Signal()
 
     def __init__(self, parent=None):
-        super().__init__(parent=parent)
+        axes = {name: DecimalAxis(orientation=name) for name in ("bottom", "left")}
+        super().__init__(parent=parent, axisItems=axes)
+        for axis in axes.values():
+            axis.enableAutoSIPrefix(False)
         self._grid_on = True
 
     def _axis_at(self, scene_pos) -> str:
@@ -970,6 +1051,7 @@ class ChinesePlotWidget(pg.PlotWidget):
 
 
 class PlotPanel(FrostedCard):
+    swap_requested = QtCore.Signal(object, object)
     changed = QtCore.Signal()
     close_requested = QtCore.Signal()
     marker_requested = QtCore.Signal(float)
@@ -1033,6 +1115,11 @@ class PlotPanel(FrostedCard):
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(5)
 
+        grip = PanelGrip()
+        grip.panel = self
+        grip.setText("⠿")
+        grip.setToolTip(tr("拖到另一幅波形交换位置", "Drag onto another plot to swap"))
+        bar.addWidget(grip)
         self.title_edit = QtWidgets.QLineEdit(title)
         self.title_edit.setObjectName("panelTitle")
         self.title_edit.setMaxLength(32)
@@ -1054,6 +1141,11 @@ class PlotPanel(FrostedCard):
         bar.addWidget(self.count_label)
 
 
+        self.view_mode = QtWidgets.QComboBox()
+        self.view_mode.addItem(tr("曲线", "Line"), "line")
+        self.view_mode.addItem(tr("柱形", "Bars"), "bar")
+        self.view_mode.currentIndexChanged.connect(self._change_view_mode)
+        actions.addWidget(self.view_mode)
         self.fit_btn = QtWidgets.QToolButton()
         self.fit_btn.setObjectName("plotAction")
         self.fit_btn.setText(tr("自适应"))
@@ -1115,6 +1207,10 @@ class PlotPanel(FrostedCard):
         self.plot.range_fit_requested.connect(self._fit_region)
         self.plot.range_toggle_requested.connect(self._toggle_region)
         self.plot.setBackground("#0b1016")
+        self.bars = pg.BarGraphItem(x=[], height=[], width=0.65)
+        self.plot.addItem(self.bars, ignoreBounds=True)
+        self.bars.hide()
+        self.sample_lookup = None
         self.plot.setMenuEnabled(False)
         self.plot.showGrid(x=True, y=True, alpha=0.18)
         self.plot.setLabel("bottom", tr("时间"), units="s")
@@ -1421,7 +1517,7 @@ class PlotPanel(FrostedCard):
         return vals
 
     def _on_mouse_moved(self, scene_pos) -> None:
-        if not self.crosshair.isChecked():
+        if self.view_mode.currentData() == "bar" or not self.crosshair.isChecked():
             return
         if not self.plot.sceneBoundingRect().contains(scene_pos):
             self._hide_crosshair()
@@ -1434,7 +1530,14 @@ class PlotPanel(FrostedCard):
 
         if self.snap_enabled and self.snap_mode == "all":
             x = float(p.x())
-            pts = self._visible_values_at_x(x)
+            sample = self.sample_lookup(x) if self.sample_lookup else None
+            if sample is not None:
+                x, values = sample
+                pts = [(self.channel_names[i], x, float(values[i]))
+                       for i in sorted(self.curves) if i < len(values) and self.channel_visible[i]
+                       and math.isfinite(values[i])]
+            else:
+                pts = []
             self.cross_v.setPos(x)
             self.cross_v.setVisible(True)
             self.cross_h.setVisible(False)
@@ -1523,13 +1626,49 @@ class PlotPanel(FrostedCard):
     def title(self) -> str:
         return self.title_edit.text().strip() or tr("波形")
 
+    def _change_view_mode(self):
+        if not hasattr(self, "bars"):
+            return
+        mode = self.view_mode.currentData()
+        self.bars.setVisible(mode == "bar")
+        self.time_slider.setEnabled(mode == "line")
+        self.time_scale.setEnabled(mode == "line")
+        self.follow.setEnabled(mode == "line")
+        if mode == "bar":
+            self.plot.setLabel("bottom", tr("通道", "Channel"))
+            self.plot.getAxis("bottom").setTicks(None)
+        else:
+            self.plot.setLabel("bottom", tr("时间", "Time"), units="s")
+            self.plot.getAxis("bottom").setTicks(None)
+        self.clear_data()
+        self.changed.emit()
+
+    def update_bars(self, values, visible):
+        indices = [i for i in sorted(self.channel_indices) if i < len(values) and visible[i]
+                   and math.isfinite(values[i])]
+        for item in (*self.curves.values(), *self.readout_items.values(), self.latest_line):
+            item.hide()
+        self._hide_crosshair()
+        self.bars.setOpts(x=indices, height=[float(values[i]) for i in indices],
+                          brushes=[pg.mkBrush(self.channel_colors[i]) for i in indices])
+        self.plot.getAxis("bottom").setTicks([[(i, self.channel_names[i]) for i in indices]])
+        self.plot.setXRange(min(indices, default=0) - 0.6, max(indices, default=0) + 0.6, padding=0)
+        if indices and self.auto_y.isChecked():
+            lo = min(0.0, *(float(values[i]) for i in indices))
+            hi = max(0.0, *(float(values[i]) for i in indices))
+            self.plot.setYRange(lo, hi if hi != lo else lo + 1, padding=0.08, update=True)
+
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if event.mimeData().hasFormat(CHANNEL_MIME):
+        if event.mimeData().hasFormat(CHANNEL_MIME) or event.mimeData().hasFormat(PANEL_MIME):
             event.acceptProposedAction()
         else:
             super().dragEnterEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(PANEL_MIME) and isinstance(event.source(), PlotPanel):
+            self.swap_requested.emit(event.source(), self)
+            event.acceptProposedAction()
+            return
         if not event.mimeData().hasFormat(CHANNEL_MIME):
             super().dropEvent(event)
             return
@@ -1605,7 +1744,6 @@ class PlotPanel(FrostedCard):
         self.channel_names = list(names[:count])
         self.channel_colors = list(colors[:count])
         self.channel_visible = list(visible[:count])
-        self.channel_indices = {i for i in self.channel_indices if 0 <= i < count}
         self._rebuild_menu()
         self._rebuild_curves()
         self._update_count()
@@ -1654,7 +1792,7 @@ class PlotPanel(FrostedCard):
 
     def _update_count(self) -> None:
         n = len(self.channel_names)
-        self.count_label.setText(f"{len(self.channel_indices)}/{n}")
+        self.count_label.setText(f"{sum(0 <= i < n for i in self.channel_indices)}/{n}")
         self._layout_header(self.width() - 12)
 
     def _rebuild_curves(self) -> None:
@@ -1750,50 +1888,18 @@ class PlotPanel(FrostedCard):
     def _update_readouts(self, last_t: float, data: np.ndarray, visible: list[bool]) -> None:
         x0, x1 = self.plot.viewRange()[0]
         y0, y1 = self.plot.viewRange()[1]
-        x = last_t
-        if x1 > x0:
-            x = min(x, x1 - (x1 - x0) * 0.004)
-
-        h = max(80, int(self.plot.height()))
-        dy = (y1 - y0) * 28.0 / h if y1 > y0 else 0.0
-
-        rows: list[list[float]] = []
-        for idx, item in self.readout_items.items():
-            if (
-                idx not in self.curves
-                or idx >= data.shape[0]
-                or idx >= len(visible)
-                or not visible[idx]
-            ):
-                item.setVisible(False)
-                continue
-            y = float(data[idx, -1])
-            if not math.isfinite(y):
-                item.setVisible(False)
-                continue
-            rows.append([idx, y])
-
-        rows.sort(key=lambda r: r[1])
-        for i in range(1, len(rows)):
-            if rows[i][1] - rows[i - 1][1] < dy:
-                rows[i][1] = rows[i - 1][1] + dy
-
-        if rows and rows[-1][1] > y1 - dy * 0.5:
-            shift = rows[-1][1] - (y1 - dy * 0.5)
-            for r in rows:
-                r[1] -= shift
-        if rows and rows[0][1] < y0 + dy * 0.5:
-            shift = (y0 + dy * 0.5) - rows[0][1]
-            for r in rows:
-                r[1] += shift
-
-        for idx, y in rows:
+        x = x1 - (x1 - x0) * 0.004
+        indices = [i for i in sorted(self.curves) if i < min(len(visible), data.shape[0]) and visible[i]]
+        spacing = (y1 - y0) / max(len(indices), self.plot.height() / 22, 1)
+        for item in self.readout_items.values():
+            item.hide()
+        for slot, idx in enumerate(indices):
             item = self.readout_items[idx]
-            name = self.channel_names[idx] if idx < len(self.channel_names) else tr("通道{}", "Channel {}").format(idx + 1)
-            value = float(data[int(idx), -1])
-            item.setText(f"{name} {value:.4g}")
-            item.setPos(x, y)
-            item.setVisible(True)
+            value = float(data[idx, -1])
+            label = f"{value:.4g}" if math.isfinite(value) else "—"
+            item.setText(f"{self.channel_names[idx]} {label}")
+            item.setPos(x, y1 - spacing * (slot + 0.5))
+            item.show()
 
     def fit(self) -> None:
         """只按当前窗口内、当前窗口所选通道的数据缩放 Y，不改 X。"""
@@ -1833,8 +1939,11 @@ class PlotPanel(FrostedCard):
         vb.setYRange(ymin, ymax, padding=0.05)
         self.changed.emit()
 
-    def clear_data(self) -> None:
-        self.time_slider.sync((0.0, 0.0), (0.0, 0.0))
+    def clear_data(self, reset_slider=True) -> None:
+        if reset_slider:
+            self.time_slider.sync((0.0, 0.0), (0.0, 0.0))
+        self.sample_lookup = None
+        self.bars.setOpts(x=[], height=[], brushes=[])
         self._display_ts = None
         self.latest_line.setVisible(False)
         self._hide_crosshair()
@@ -1846,6 +1955,7 @@ class PlotPanel(FrostedCard):
     def to_dict(self) -> dict:
         return {
             "title": self.title(),
+            "view_mode": self.view_mode.currentData(),
             "channels": sorted(int(i) for i in self.channel_indices),
             "auto_y": bool(self.auto_y.isChecked()),
             "follow": bool(self.follow.isChecked()),
@@ -2010,7 +2120,7 @@ class HelpDialog(QtWidgets.QDialog):
 
             <h2>6. 标记 / 断点</h2>
             <ul>
-              <li>底部“标记”页 → “添加当前时间标记”，在最新时间点加一条竖线。</li>
+              <li>左侧“标记”页 → “添加当前时间标记”，在最新时间点加一条竖线。</li>
               <li>也可以在波形上右键 → “在此处添加标记…”，按点击位置加标记。</li>
               <li>表格里可以改名称、单独显示/隐藏、删除；选中多行后点“删除选中标记”或按 Delete。</li>
               <li>“显示标记”控制竖线，“显示名称”控制标签；“清除全部标记”不会删除波形历史。</li>
@@ -2057,7 +2167,7 @@ class HelpDialog(QtWidgets.QDialog):
 
 
 class SettingsDialog(QtWidgets.QDialog):
-    def __init__(self, main, parent=None):
+    def __init__(self, main, parent=None, section_name=""):
         super().__init__(parent or main)
         self.main = main
         self.setWindowTitle(tr("通用设置"))
@@ -2170,7 +2280,34 @@ class SettingsDialog(QtWidgets.QDialog):
         self.reset_sizes_btn.clicked.connect(main._reset_all_window_sizes)
         form.addRow(tr("窗口大小"), self.reset_sizes_btn)
 
-        nav.setCurrentRow(0)
+        form = section(tr("CAN 分析", "CAN analysis"))
+        self.can_library = QtWidgets.QLineEdit(main.can_panel.library)
+        self.can_library.setPlaceholderText(main.can_panel.library_path() or "dm_device.dll")
+        choose_library = QtWidgets.QPushButton(tr("选择原生 DLL", "Choose native DLL"))
+
+        def choose_can_library():
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, filter="DLL (*.dll)")
+            if path:
+                self.can_library.setText(path)
+
+        choose_library.clicked.connect(choose_can_library)
+        form.addRow(tr("达妙原生运行库", "DM native runtime"), self.can_library)
+        form.addRow(choose_library)
+        self.can_override = QtWidgets.QCheckBox(tr("覆盖适配器速率", "Override adapter bit rates"))
+        self.can_override.setChecked(main.can_panel.rate_override is not None)
+        form.addRow(self.can_override)
+        self.can_rates = []
+        for label, value in zip((tr("仲裁速率", "Nominal bitrate"), tr("数据速率", "Data bitrate")),
+                                main.can_panel.rate_override or (1000000, 5000000)):
+            rate = QtWidgets.QSpinBox()
+            rate.setRange(10000, 8000000)
+            rate.setValue(value)
+            rate.setSuffix(" bit/s")
+            rate.setEnabled(self.can_override.isChecked())
+            self.can_override.toggled.connect(rate.setEnabled)
+            self.can_rates.append(rate)
+            form.addRow(label, rate)
+        nav.setCurrentRow(nav.count() - 1 if section_name == "can" else 0)
 
         row = QtWidgets.QHBoxLayout()
         row.addStretch(1)
@@ -2185,6 +2322,14 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _apply(self) -> None:
         m = self.main
+        can_path = self.can_library.text().strip()
+        can_rates = tuple(rate.value() for rate in self.can_rates) if self.can_override.isChecked() else None
+        if (can_path, can_rates) != (m.can_panel.library, m.can_panel.rate_override):
+            m.can_panel.stop()
+            m.can_panel.library = can_path
+            m.can_panel.rate_override = can_rates
+            m.can_panel.discover()
+
         m.language = self.language_combo.currentData()
         m.theme = self.theme_combo.currentData()
         m.ui_zoom = self.zoom_spin.value()
@@ -2210,6 +2355,22 @@ class SettingsDialog(QtWidgets.QDialog):
         m._refresh_markers()
         m._schedule_save()
         self.accept()
+
+
+class UpdateTask(QtCore.QThread):
+    completed = QtCore.Signal(object, object)
+
+    def __init__(self, operation, parent):
+        super().__init__(parent)
+        self.operation = operation
+
+    def run(self):
+        try:
+            result = self.operation()
+        except Exception as exc:
+            self.completed.emit(None, str(exc))
+        else:
+            self.completed.emit(result, None)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -2265,6 +2426,12 @@ class MainWindow(QtWidgets.QMainWindow):
             if isinstance(name, str) and name.strip():
                 self.channel_names[i] = name.strip()[:24]
 
+        self.channel_palette = [channel_color(i) for i in range(MAX_CHANNELS)]
+        for i, color in enumerate(self.cfg.get("channel_colors", [])[:MAX_CHANNELS]):
+            if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                self.channel_palette[i] = color
+        self.sync_x = bool(self.cfg.get("sync_x", False))
+        self._syncing_x = False
         self.channel_visible = [True] * MAX_CHANNELS
         for i, v in enumerate(self.cfg.get("visible", [])[:MAX_CHANNELS]):
             self.channel_visible[i] = bool(v)
@@ -2309,7 +2476,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.workspaces: list[dict] = []
         self.current_workspace = 0
         self.rows: list[ChannelRow] = []
-        self._channel_stretch = None
+        self.terminal_tx = deque(maxlen=256)
         self.raw_segments: deque[tuple[float, bytes]] = deque()
         self.raw_total = 0
         self.raw_paused = False
@@ -2364,12 +2531,6 @@ class MainWindow(QtWidgets.QMainWindow):
         header = QtWidgets.QHBoxLayout()
         header.setContentsMargins(4, 0, 4, 0)
         header.setSpacing(6)
-        brand = QtWidgets.QLabel(APP_NAME)
-        brand.setStyleSheet(
-            "font-size:10.5pt; font-weight:700; color:#779FDF; letter-spacing:1px;"
-        )
-        header.addWidget(brand)
-        header.addSpacing(2)
         self.settings_btn = ActivityButton("settings", tr("设置"))
         self.settings_btn.clicked.connect(self._show_settings)
         self.help_btn = ActivityButton("help", tr("使用说明"))
@@ -2377,12 +2538,44 @@ class MainWindow(QtWidgets.QMainWindow):
         self.record_btn = QtWidgets.QPushButton(tr("开始录制 CSV"))
         self.record_btn.setToolTip(tr("录制收到的波形帧，结束后自动生成 CSV 文件"))
         self.record_btn.clicked.connect(self._toggle_recording)
-        header.addWidget(self.record_btn)
-        self.channels_btn = ActivityButton("channels", tr("通道"))
-        self.channels_btn.setCheckable(True)
-        self.channels_btn.setChecked(True)
-        self.channels_btn.toggled.connect(self._update_channel_sidebar)
+        self.workbench_tabs = QtWidgets.QTabBar()
+        self.workbench_tabs.addTab("INFINILOG")
+        self.workbench_tabs.addTab("INFINICAN")
+        header.addWidget(self.workbench_tabs)
+        tools_btn = QtWidgets.QToolButton()
+        tools_btn.setText(tr("工作区工具", "Workspace tools"))
+        tools_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        tools_menu = QtWidgets.QMenu(tools_btn)
+        self.sync_action = tools_menu.addAction(tr("同步时间轴", "Synchronize X axes"))
+        self.sync_action.setCheckable(True)
+        self.sync_action.setChecked(self.sync_x)
+        self.sync_action.toggled.connect(self._set_sync_x)
+        tools_menu.addAction(tr("全部跟随最新", "Follow live in all plots"), self._follow_all)
+        tools_menu.addAction(tr("导出缓冲数据 CSV", "Export buffered CSV"), self._export_history_csv)
+        tools_menu.addAction(tr("导出通道模板", "Export channel template"), lambda: self._template_file("channels", False))
+        tools_menu.addAction(tr("切换通道模板", "Load channel template"), lambda: self._template_file("channels", True))
+        tools_menu.addAction(tr("导出工作区模板", "Export workspace template"), lambda: self._template_file("workspaces", False))
+        tools_menu.addAction(tr("切换工作区模板", "Load workspace template"), lambda: self._template_file("workspaces", True))
+        tools_btn.setMenu(tools_menu)
+        header.addWidget(tools_btn)
+        self.update_task = None
+        self.update_btn = QtWidgets.QToolButton()
+        self.update_btn.setText(f"v{VERSION}")
+        self.update_btn.setToolTip(tr("检查更新", "Check for updates"))
+        if _FROZEN and sys.platform == "win32":
+            update_menu = QtWidgets.QMenu(self.update_btn)
+            update_menu.addAction(tr("检查更新", "Check for updates"), self._check_update)
+            update_menu.addAction(tr("从本地 ZIP 更新", "Install local ZIP"), self._local_update)
+            self.update_btn.setMenu(update_menu)
+            self.update_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        header.addWidget(self.update_btn)
         header.addStretch(1)
+        self.channel_panel_btn = QtWidgets.QToolButton()
+        self.channel_panel_btn.setText(tr("通道"))
+        self.channel_panel_btn.setCheckable(True)
+        self.channel_panel_btn.toggled.connect(self._toggle_channel_sidebar)
+        self.channel_panel_override = None
+        header.addWidget(self.channel_panel_btn)
         self.fps_label = QtWidgets.QLabel(tr("0 帧/秒"))
         self.fps_label.setMinimumWidth(72)
         self.fps_label.setStyleSheet("color:#7d8fa3;")
@@ -2401,41 +2594,57 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wheel_guard = FocusWheelGuard()
         self.wheel_guard.install(left.widget())
         self.left_scroll = left
-        center = self._build_plot_area()
-        right = self._build_channel_panel()
-        self.right_sidebar = right
-        self._sidebar_override = False
+        self.center_pages = QtWidgets.QStackedWidget()
+        self.center_pages.addWidget(self._build_plot_area())
+        self.can_panel = CanPanel(_HERE, self.cfg.get("can_library", ""))
+        rates = self.cfg.get("can_rates")
+        if isinstance(rates, list) and len(rates) == 2 and all(type(value) is int and 10000 <= value <= 8000000 for value in rates):
+            self.can_panel.rate_override = tuple(rates)
+        self.can_panel.settings.clicked.connect(lambda: SettingsDialog(self, section_name="can").exec())
+        self.center_pages.addWidget(self.can_panel)
+        self.right_sidebar = self._build_channel_panel()
         self.sidebar = QtWidgets.QStackedWidget()
         self.sidebar.addWidget(left)
         top_split.addWidget(self.sidebar)
-        top_split.addWidget(center)
-        top_split.addWidget(right)
+        top_split.addWidget(self.center_pages)
+        top_split.addWidget(self.right_sidebar)
         top_split.setStretchFactor(0, 0)
         top_split.setStretchFactor(1, 1)
         top_split.setStretchFactor(2, 0)
-        top_split.setSizes([270, 1000, 240])
+        top_split.setSizes([275, 950, 245])
 
         main_split.addWidget(top_split)
         self.bottom_tabs = self._build_bottom_tabs()
         self.sidebar.addWidget(self.command_presets)
+        self.sidebar.addWidget(self.marker_page)
+        self.sidebar.addWidget(self._scroll_bottom_page(self._build_ai_controls()))
         self.connection_btn = ActivityButton("connection", tr("连接设置", "Connection settings"))
         self.commands_btn = ActivityButton("commands", tr("命令"))
+        self.markers_btn = ActivityButton("markers", tr("标记配置", "Markers"))
+        self.ai_btn = ActivityButton("ai", tr("AI 设置", "AI settings"))
         self.sidebar_actions = QtWidgets.QButtonGroup(self)
-        for index, button in enumerate((self.connection_btn, self.commands_btn)):
+        for index, button in enumerate((self.connection_btn, self.commands_btn, self.markers_btn, self.ai_btn)):
             button.setCheckable(True)
             self.sidebar_actions.addButton(button, index)
             rail.addWidget(button)
         self.connection_btn.setChecked(True)
         self.sidebar_actions.idClicked.connect(self.sidebar.setCurrentIndex)
+        self.workbench_tabs.currentChanged.connect(self.center_pages.setCurrentIndex)
+        self.workbench_tabs.currentChanged.connect(lambda _: self._update_channel_sidebar())
+        self.workbench_tabs.currentChanged.connect(lambda index: self.can_panel.discover()
+                                                    if index == 1 and not self.can_panel.devices.count() else None)
+        self.workbench_tabs.currentChanged.connect(lambda index: tools_btn.setVisible(index == 0))
+        self.bottom_tabs.currentChanged.connect(lambda index: self._update_ai_preview() if index == 1 else self._update_raw_view())
         rail.addStretch()
-        for button in (self.channels_btn, self.settings_btn, self.help_btn):
+        for button in (self.settings_btn, self.help_btn):
             rail.addWidget(button)
         main_split.addWidget(self.bottom_tabs)
         main_split.setStretchFactor(0, 3)
         main_split.setStretchFactor(1, 1)
-        main_split.setSizes([650, 220])
+        main_split.setSizes([650, 245])
         root.addWidget(main_split)
         self.setCentralWidget(central)
+        self._update_channel_sidebar()
 
         sb = self.statusBar()
         sb.setSizeGripEnabled(True)
@@ -2452,18 +2661,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "right_sidebar"):
-            self._apply_channel_sidebar()
+        self._update_channel_sidebar()
+
+    def _toggle_channel_sidebar(self, visible):
+        self.channel_panel_override = visible
+        self._update_channel_sidebar()
 
     def _update_channel_sidebar(self):
-        self._sidebar_override = True
-        self._apply_channel_sidebar()
-
-    def _apply_channel_sidebar(self):
-        if not self._sidebar_override:
-            with QtCore.QSignalBlocker(self.channels_btn):
-                self.channels_btn.setChecked(self.width() >= 720)
-        self.right_sidebar.setVisible(self.channels_btn.isChecked())
+        if not hasattr(self, "right_sidebar"):
+            return
+        waveform = self.workbench_tabs.currentIndex() == 0
+        visible = self.channel_panel_override if self.channel_panel_override is not None else self.width() >= 720
+        self.channel_panel_btn.setVisible(waveform)
+        with QtCore.QSignalBlocker(self.channel_panel_btn):
+            self.channel_panel_btn.setChecked(visible)
+        self.right_sidebar.setVisible(waveform and visible)
 
     def _build_left_panel(self) -> QtWidgets.QWidget:
         panel = QtWidgets.QWidget()
@@ -2489,6 +2701,11 @@ class MainWindow(QtWidgets.QMainWindow):
         port_row.addWidget(self.port_combo, 1)
         port_row.addWidget(self.refresh_btn)
         f1.addRow(tr("端口"), port_row)
+        self.all_ports = QtWidgets.QCheckBox(tr("显示所有串口", "Show all serial ports"))
+        self.all_ports.setChecked(bool(self.cfg.get("show_all_ports", False)))
+        self.all_ports.toggled.connect(lambda _: self._refresh_ports())
+        self.all_ports.toggled.connect(lambda _: self._schedule_save())
+        f1.addRow(self.all_ports)
 
         self.baud_combo = QtWidgets.QComboBox()
         self.baud_combo.setEditable(True)
@@ -2530,7 +2747,8 @@ class MainWindow(QtWidgets.QMainWindow):
         f2.setContentsMargins(8, 8, 8, 8)
 
         self.databits_combo = QtWidgets.QComboBox()
-        self.databits_combo.addItems(["5", "6", "7", "8"])
+        for bits in (5, 6, 7, 8):
+            self.databits_combo.addItem(str(bits), bits)
         self.databits_combo.setCurrentText("8")
         f2.addRow(tr("数据位"), self.databits_combo)
 
@@ -2792,6 +3010,10 @@ class MainWindow(QtWidgets.QMainWindow):
             crosshair=bool(cfg.get("crosshair", True)),
         )
         panel.apply_theme(self.theme == "studio")
+        panel.view_mode.setCurrentIndex(1 if cfg.get("view_mode") == "bar" else 0)
+        panel.swap_requested.connect(self._swap_panels)
+        panel.plot.getViewBox().sigXRangeChanged.connect(lambda _view, span: self._sync_time_axis(panel, span))
+        panel.follow.toggled.connect(lambda _: self._sync_time_axis(panel, panel.plot.viewRange()[0]))
         panel.set_channels(self.channel_count, self.channel_names, self._channel_colors(), self.channel_visible)
         panel.set_markers(
             [m for m in self.markers if m.get("visible", True)],
@@ -2809,6 +3031,119 @@ class MainWindow(QtWidgets.QMainWindow):
         panel.new_requested.connect(lambda p=panel: self._add_panel_after(p))
         ws["panels"].append(panel)
         return panel
+
+    def _swap_panels(self, source, target):
+        for workspace in self.workspaces:
+            panels = workspace["panels"]
+            if source in panels and target in panels and source is not target:
+                left, right = panels.index(source), panels.index(target)
+                panels[left], panels[right] = panels[right], panels[left]
+                self._reflow_workspace(workspace)
+                self._schedule_save()
+                return
+
+    def _set_sync_x(self, enabled):
+        self.sync_x = enabled
+        self._schedule_save()
+        if enabled and self.panels:
+            panel = next((p for p in self.panels if p.view_mode.currentData() == "line"), None)
+            if panel is not None:
+                self._sync_time_axis(panel, panel.plot.viewRange()[0])
+
+    def _sync_time_axis(self, source, interval):
+        if (not self.sync_x or self._syncing_x or source not in self.panels
+                or source.view_mode.currentData() != "line"):
+            return
+        self._syncing_x = True
+        try:
+            following = source.follow.isChecked()
+            for panel in self.panels:
+                if panel.view_mode.currentData() != "line":
+                    continue
+                if panel is not source:
+                    panel.follow.setChecked(following)
+                    panel.plot.setXRange(*interval, padding=0)
+                if following:
+                    panel.follow_width = interval[1] - interval[0]
+        finally:
+            self._syncing_x = False
+
+    def _follow_all(self):
+        for workspace in self.workspaces:
+            panels = [panel for panel in workspace["panels"] if panel.view_mode.currentData() == "line"]
+            if not panels:
+                continue
+            x0, x1 = panels[0].plot.viewRange()[0]
+            for panel in panels:
+                panel.follow.setChecked(True)
+                if self.sync_x:
+                    panel.follow_width = x1 - x0
+        self._update_plots_from_buffer()
+
+    def _template_payload(self, kind):
+        if kind == "channels":
+            return {"type": kind, "version": 1, "names": self.channel_names,
+                    "colors": self.channel_palette, "visible": self.channel_visible}
+        return {"type": kind, "version": 1, "workspaces": [
+            {"name": ws["name"], "panels": [panel.to_dict() for panel in ws["panels"]]}
+            for ws in self.workspaces
+        ]}
+
+    def _apply_template(self, kind, data):
+        if not isinstance(data, dict) or data.get("type") != kind or data.get("version") != 1:
+            raise ValueError("Invalid template type or version")
+        if kind == "channels":
+            names, colors, visible = (data.get(key) for key in ("names", "colors", "visible"))
+            if not all(isinstance(v, list) and len(v) == MAX_CHANNELS for v in (names, colors, visible)):
+                raise ValueError("Expected 32 channels")
+            if not all(isinstance(n, str) and 1 <= len(n.strip()) <= 24 for n in names):
+                raise ValueError("Invalid channel name")
+            if not all(isinstance(c, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", c) for c in colors):
+                raise ValueError("Invalid channel color")
+            if not all(isinstance(v, bool) for v in visible):
+                raise ValueError("Invalid channel visibility")
+            self.channel_names, self.channel_palette, self.channel_visible = names[:], colors[:], visible[:]
+            self._rebuild_channels(self.channel_count)
+        else:
+            workspaces = data.get("workspaces")
+            if not isinstance(workspaces, list) or not 1 <= len(workspaces) <= 20:
+                raise ValueError("Expected 1–20 workspaces")
+            for ws in workspaces:
+                if not isinstance(ws, dict) or not isinstance(ws.get("name"), str):
+                    raise ValueError("Invalid workspace")
+                if not isinstance(ws.get("panels"), list) or not 1 <= len(ws["panels"]) <= 32:
+                    raise ValueError("Expected 1–32 panels in each workspace")
+                for panel in ws["panels"]:
+                    if not isinstance(panel, dict) or not isinstance(panel.get("channels"), list):
+                        raise ValueError("Invalid panel")
+                    if not all(type(i) is int and 0 <= i < MAX_CHANNELS for i in panel["channels"]):
+                        raise ValueError("Invalid panel channel")
+            with QtCore.QSignalBlocker(self.workspace_tabs):
+                for existing in self.workspaces:
+                    existing["page"].deleteLater()
+                self.workspace_tabs.clear()
+                self.workspaces.clear()
+                self.current_workspace = 0
+                for ws in workspaces:
+                    self._create_workspace(ws)
+                self.workspace_tabs.setCurrentIndex(0)
+            self._refresh_tab_buttons()
+            self._update_plots_from_buffer()
+        self._schedule_save()
+
+    def _template_file(self, kind, importing):
+        dialog = QtWidgets.QFileDialog.getOpenFileName if importing else QtWidgets.QFileDialog.getSaveFileName
+        path, _ = dialog(self, tr("配置模板", "Configuration template"), f"{kind}.json", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            if importing:
+                with Path(path).open(encoding="utf-8-sig") as stream:
+                    self._apply_template(kind, json.loads(stream.read(1024 * 1024)))
+            else:
+                write_config(path, self._template_payload(kind))
+        except (OSError, ValueError) as exc:
+            QtWidgets.QMessageBox.warning(self, tr("配置模板", "Configuration template"), str(exc))
 
     def _reflow_workspace(self, ws: dict) -> None:
         panels = ws["panels"]
@@ -3191,6 +3526,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.channel_layout = QtWidgets.QVBoxLayout(self.channel_host)
         self.channel_layout.setContentsMargins(0, 0, 0, 0)
         self.channel_layout.setSpacing(1)
+        self.channel_layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self.channel_scroll.setWidget(self.channel_host)
         lay.addWidget(self.channel_scroll, 1)
         v.addWidget(g, 1)
@@ -3199,7 +3535,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return w
 
     def _channel_colors(self) -> list[str]:
-        return [channel_color(i) for i in range(MAX_CHANNELS)]
+        return self.channel_palette
 
     def _rebuild_channel_rows(self, count: int) -> None:
         count = max(1, min(int(count), MAX_CHANNELS))
@@ -3207,17 +3543,14 @@ class MainWindow(QtWidgets.QMainWindow):
             row.setParent(None)
             row.deleteLater()
         self.rows.clear()
-        if self._channel_stretch is not None:
-            self.channel_layout.removeItem(self._channel_stretch)
-            self._channel_stretch = None
         for i in range(count):
-            row = ChannelRow(i, channel_color(i), self.channel_names[i], self.channel_visible[i])
+            row = ChannelRow(i, self.channel_palette[i], self.channel_names[i], self.channel_visible[i])
             row.set_visible_style(self.channel_visible[i])
             row.renamed.connect(self._on_rename)
+            row.color_requested.connect(self._choose_channel_color)
             row.visibility_changed.connect(self._on_visibility)
             self.channel_layout.addWidget(row)
             self.rows.append(row)
-        self._channel_stretch = self.channel_layout.addStretch(1)
         self.channel_count_label.setText(tr("通道数 {}", "{} channels").format(count))
 
     def _build_bottom_tabs(self) -> QtWidgets.QTabWidget:
@@ -3257,6 +3590,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.raw_copy_btn.clicked.connect(self._copy_raw)
         rbar.addWidget(self.raw_copy_btn)
 
+        rbar.addWidget(self.record_btn)
         rbar.addStretch(1)
         self.raw_info = QtWidgets.QLabel("0 B")
         self.raw_info.setStyleSheet("color:#7d8fa3;")
@@ -3265,13 +3599,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.raw_edit = QtWidgets.QPlainTextEdit()
         self.raw_edit.setReadOnly(True)
+        self.raw_edit.setMinimumHeight(40)
         self.raw_edit.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
         self.raw_edit.setMaximumBlockCount(6000)
         self.raw_edit.setStyleSheet(
             "font-family: Consolas, 'Cascadia Mono', monospace; font-size: 9pt;"
         )
         rv.addWidget(self.raw_edit, 1)
-        tabs.addTab(self._scroll_bottom_page(raw), tr("原始数据"))
 
         send = QtWidgets.QWidget()
         sv = QtWidgets.QVBoxLayout(send)
@@ -3280,10 +3614,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.send_edit = QtWidgets.QPlainTextEdit()
         self.send_edit.setPlaceholderText(tr("输入要发送的内容…  Ctrl+回车 发送"))
-        self.send_edit.setMaximumHeight(90)
-        sv.addWidget(self.send_edit, 1)
+        self.send_edit.setFixedHeight(38)
 
         sbar = QtWidgets.QHBoxLayout()
+        sbar.addWidget(self.send_edit, 1)
         self.send_hex = QtWidgets.QCheckBox(tr("十六进制"))
         sbar.addWidget(self.send_hex)
         self.send_escapes = QtWidgets.QCheckBox(tr("转义", "Escapes"))
@@ -3294,7 +3628,6 @@ class MainWindow(QtWidgets.QMainWindow):
         for ending in LINE_ENDINGS:
             self.send_eol.addItem(ending or tr("无"), ending)
         sbar.addWidget(self.send_eol)
-        sbar.addStretch(1)
         self.send_btn = QtWidgets.QPushButton(tr("发送"))
         self.send_btn.setObjectName("primary")
         self.send_btn.clicked.connect(self._send_data)
@@ -3303,7 +3636,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Return"), self.send_edit)
         shortcut.activated.connect(self._send_data)
-        self.send_tab = tabs.addTab(self._scroll_bottom_page(send), tr("发送"))
+        rv.addWidget(send)
+        self.send_tab = tabs.addTab(self._scroll_bottom_page(raw), tr("串口终端", "Serial terminal"))
+        tabs.addTab(self._scroll_bottom_page(self._build_ai_page()), tr("AI 活动", "AI activity"))
 
         self.command_presets = CommandPresets(self.cfg.get("commands", []))
         self.command_presets.changed.connect(self._schedule_save)
@@ -3317,7 +3652,7 @@ class MainWindow(QtWidgets.QMainWindow):
         mv.setContentsMargins(4, 4, 4, 4)
         mv.setSpacing(4)
 
-        mbar = QtWidgets.QHBoxLayout()
+        mbar = QtWidgets.QVBoxLayout()
         self.add_marker_btn = QtWidgets.QPushButton(tr("添加当前时间标记"))
         self.add_marker_btn.setObjectName("primary")
         self.add_marker_btn.clicked.connect(self._add_marker_latest)
@@ -3364,9 +3699,7 @@ class MainWindow(QtWidgets.QMainWindow):
         mv.addWidget(self.marker_table, 1)
         del_shortcut = QtGui.QShortcut(QtGui.QKeySequence.Delete, self.marker_table)
         del_shortcut.activated.connect(self._delete_selected_markers)
-        tabs.addTab(self._scroll_bottom_page(marker), tr("标记"))
-        ai_tab = tabs.addTab(self._scroll_bottom_page(self._build_ai_page()), tr("AI 串口", "AI serial"))
-        tabs.currentChanged.connect(lambda index: self._update_ai_preview() if index == ai_tab else None)
+        self.marker_page = self._scroll_bottom_page(marker)
         self._refresh_marker_table()
         return tabs
 
@@ -3377,10 +3710,10 @@ class MainWindow(QtWidgets.QMainWindow):
         scroll.setWidget(page)
         return scroll
 
-    def _build_ai_page(self):
+    def _build_ai_controls(self):
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
-        tools = QtWidgets.QHBoxLayout()
+        tools = QtWidgets.QVBoxLayout()
         self.ai_toggle = QtWidgets.QPushButton(tr("启动本地接口"))
         self.ai_toggle.clicked.connect(self._toggle_ai)
         self.ai_copy_request = QtWidgets.QPushButton(tr("复制请求命令"))
@@ -3390,12 +3723,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ai_copy_raw.setEnabled(False)
         self.ai_copy_raw.clicked.connect(lambda: self._copy_ai_request(raw=True))
         self.ai_status = QtWidgets.QLabel(tr("本地接口已停止"))
+        self.ai_status.setWordWrap(True)
         for control in (self.ai_toggle, self.ai_copy_request, self.ai_copy_raw, self.ai_status):
             tools.addWidget(control)
         tools.addStretch()
         layout.addLayout(tools)
 
-        send_tools = QtWidgets.QHBoxLayout()
+        send_tools = QtWidgets.QVBoxLayout()
         self.ai_allow_send = QtWidgets.QCheckBox(tr("允许 AI 发送已保存的命令", "Allow AI to send saved presets"))
         self.ai_allow_send.setToolTip(tr("授权仅适用于当前串口连接，修改预设或断开连接后失效。",
                                          "Applies to this connection only. Editing presets or disconnecting revokes it."))
@@ -3408,6 +3742,27 @@ class MainWindow(QtWidgets.QMainWindow):
         send_tools.addWidget(self.ai_copy_send)
         send_tools.addStretch()
         layout.addLayout(send_tools)
+        control_row = QtWidgets.QVBoxLayout()
+        self.ai_control = QtWidgets.QCheckBox(tr("允许 AI 接管配置", "Allow AI configuration control"))
+        self.ai_control.setEnabled(False)
+        self.ai_control.toggled.connect(self._set_ai_control)
+        control_row.addWidget(self.ai_control)
+        copy_tools = QtWidgets.QPushButton(tr("复制工具接口请求", "Copy tools request"))
+        copy_tools.clicked.connect(self._copy_ai_tools)
+        control_row.addWidget(copy_tools)
+        control_row.addStretch()
+        layout.addLayout(control_row)
+        layout.addStretch(1)
+        return page
+
+    def _build_ai_page(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        self.ai_analysis = QtWidgets.QPlainTextEdit()
+        self.ai_analysis.setReadOnly(True)
+        self.ai_analysis.setMaximumHeight(160)
+        self.ai_analysis.setPlaceholderText(tr("AI 分析摘要与指标", "AI analysis summary and metrics"))
+        layout.addWidget(self.ai_analysis)
 
         self.ai_events = []
         self.ai_list = QtWidgets.QComboBox()
@@ -3436,6 +3791,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _toggle_ai(self):
         if self.read_api is not None:
             self._revoke_ai_commands()
+            self.read_api.set_control_enabled(False)
             self._poll_ai()
             self.read_api.close()
             self.read_api = None
@@ -3444,6 +3800,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.ai_copy_request.setEnabled(False)
             self.ai_copy_raw.setEnabled(False)
             self.ai_allow_send.setEnabled(False)
+            self.ai_control.setChecked(False)
+            self.ai_control.setEnabled(False)
             return
         try:
             self.read_api = SampleReadServer(self.buffer.snapshot_range, self.channel_names[:self.channel_count])
@@ -3455,6 +3813,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ai_toggle.setText(tr("停止本地接口"))
         self.ai_copy_request.setEnabled(True)
         self.ai_copy_raw.setEnabled(True)
+        self.ai_control.setEnabled(True)
         self.ai_allow_send.setEnabled(isinstance(self.worker, SerialWorker))
 
     def _revoke_ai_commands(self):
@@ -3489,7 +3848,7 @@ class MainWindow(QtWidgets.QMainWindow):
                    "Save a nonempty preset with a unique name within its group first."), 6000
             )
             return
-        api.command_grant = CommandGrant(worker.send, worker.port, presets)
+        api.command_grant = CommandGrant(lambda data, **options: worker.send(data, origin="AI TX", **options), worker.port, presets)
         self.ai_copy_send.setEnabled(True)
 
     def _copy_ai_send(self):
@@ -3511,10 +3870,130 @@ class MainWindow(QtWidgets.QMainWindow):
             command = f'curl.exe --noproxy 127.0.0.1 -H "Authorization: Bearer {api.token}" -H "X-Reader: AI" "{url}"'
             QtWidgets.QApplication.clipboard().setText(command)
 
+    def _copy_ai_tools(self):
+        if self.read_api is not None:
+            url = self.read_api.url.replace("/samples", "/tools")
+            QtWidgets.QApplication.clipboard().setText(
+                f'curl.exe --noproxy 127.0.0.1 -H "Authorization: Bearer {self.read_api.token}" "{url}"')
+
+    def _set_ai_control(self, enabled):
+        if self.read_api is not None:
+            self.read_api.set_control_enabled(enabled)
+
+    def _serial_format_controls(self):
+        return {"data_bits": self.databits_combo, "parity": self.parity_combo,
+                "stop_bits": self.stopbits_combo, "flow": self.flow_combo}
+
+    def _serial_format(self):
+        values = {key: combo.currentData() for key, combo in self._serial_format_controls().items()}
+        values["flow"] = ("none", "rtscts", "xonxoff", "dsrdtr")[self.flow_combo.currentIndex()]
+        return values
+
+    def _serial_format_indices(self, values):
+        result = {}
+        for key, combo in self._serial_format_controls().items():
+            if key not in values:
+                continue
+            value = values[key]
+            if key == "flow":
+                names = ("none", "rtscts", "xonxoff", "dsrdtr")
+                index = names.index(value) if value in names else -1
+            else:
+                index = combo.findData(value) if not isinstance(value, bool) else -1
+            if index < 0:
+                raise ValueError(f"Invalid {key}")
+            result[combo] = index
+        return result
+
+    def _apply_ai_control(self, tool, args):
+        def integer(value, lower, upper):
+            if type(value) is not int or not lower <= value <= upper:
+                raise ValueError(f"Expected integer in {lower}..{upper}")
+            return value
+
+        state = lambda: {
+            "serial": {**self._serial_format(), "port": self.port_combo.currentData(), "baud": self.baud_combo.currentText(),
+                       "protocol": self.protocol_combo.currentData(), "sample_rate": self.sample_rate_spin.value(),
+                       "connected": self.worker is not None, "ports": [
+                           self.port_combo.itemData(i) for i in range(self.port_combo.count())
+                           if self.port_combo.itemData(i)]},
+            "display": {"theme": self.theme, "window_s": self.window_spin.value(), "sync_x": self.sync_x},
+        }
+        if tool == "get_state":
+            return {**state(), "channels": self._template_payload("channels"),
+                    "workspaces": self._template_payload("workspaces"), "commands": self.command_presets.presets}
+        if tool == "refresh_ports":
+            self._refresh_ports()
+            return state()
+        if tool == "disconnect":
+            self._stop_source()
+            return state()
+        if tool == "set_serial":
+            format_indices = self._serial_format_indices(args)
+            baud = integer(args.get("baud", int(self.baud_combo.currentText())), 1, 10000000)
+            sample = integer(args.get("sample_rate", self.sample_rate_spin.value()), 0, 200000)
+            protocol = args.get("protocol", self.protocol_combo.currentData())
+            port = args.get("port", self.port_combo.currentData())
+            reconnect = args.get("reconnect", False)
+            index = self.port_combo.findData(port)
+            if protocol not in PROTOCOLS or (port is not None and index < 0) or not isinstance(reconnect, bool):
+                raise ValueError("Unknown port or protocol, or invalid reconnect value")
+            if reconnect and (not port or any(tag in self.port_combo.itemText(index).lower() for tag in ("bluetooth", "蓝牙"))):
+                raise ValueError("Select a non-Bluetooth serial port for automatic reconnect")
+            if self.worker is not None and not reconnect:
+                raise ValueError("Disconnect or request reconnect before changing serial settings")
+            if self.worker is not None:
+                self._stop_source()
+            if index >= 0:
+                self.port_combo.setCurrentIndex(index)
+            self.baud_combo.setCurrentText(str(baud))
+            self.protocol_combo.setCurrentIndex(self.protocol_combo.findData(protocol))
+            self.sample_rate_spin.setValue(sample)
+            for combo, setting in format_indices.items():
+                combo.setCurrentIndex(setting)
+            self._schedule_save()
+            if reconnect:
+                self._start_serial()
+            return state()
+        if tool == "set_display":
+            theme = args.get("theme", self.theme)
+            window = args.get("window_s", self.window_spin.value())
+            sync = args.get("sync_x", self.sync_x)
+            if theme not in ("studio", "classic") or type(window) not in (int, float) or not 1 <= window <= 60 or not isinstance(sync, bool):
+                raise ValueError("Invalid display options")
+            self.theme = theme
+            self.window_spin.setValue(window)
+            self.sync_action.setChecked(sync)
+            self._apply_style()
+            self._schedule_save()
+            return state()
+        if tool in ("set_channels", "set_workspaces"):
+            self._apply_template(tool.removeprefix("set_"), args["template"])
+            return {"applied": tool}
+        if tool == "set_presets":
+            self.command_presets.presets = validate_presets(args["commands"])
+            self.command_presets._refresh()
+            self.command_presets.changed.emit()
+            return {"count": len(self.command_presets.presets)}
+        if tool == "publish_analysis":
+            title, summary, metrics = args["title"], args["summary"], args.get("metrics", {})
+            if (not isinstance(title, str) or not isinstance(summary, str)
+                    or len(title) > 120 or len(summary) > 5000 or not isinstance(metrics, dict)
+                    or len(metrics) > 30 or any(
+                        type(value) not in (str, int, float, bool, type(None))
+                        or (isinstance(value, float) and not math.isfinite(value))
+                        for value in metrics.values())):
+                raise ValueError("Invalid analysis summary or metrics")
+            self.ai_analysis.setPlainText("\n".join([title, "", summary, "",
+                                                     *(f"{name}   {value}" for name, value in metrics.items())]))
+            return {"displayed": True}
+        raise ValueError("Unknown tool")
+
     def _poll_ai(self):
         api = self.read_api
         if api is None:
             return
+        api.process_control(self._apply_ai_control)
         enabled = isinstance(self.worker, SerialWorker) and bool(
             self.worker.running and self.worker.ser and self.worker.ser.is_open
         )
@@ -3537,7 +4016,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 rows = event.payload.get("rows", [])
                 at = time.strftime("%H:%M:%S", time.localtime(event.received_at))
                 span = f" · {rows[0][0]:.3f}–{rows[-1][0]:.3f} s" if rows else ""
-                if "command" in event.payload:
+                if "control" in event.payload:
+                    action = event.payload["control"]
+                    amount = f'{action["tool"]} · {action["status"]}'
+                elif "command" in event.payload:
                     command = event.payload["command"]
                     amount = f'{command["name"]} · {self._ai_command_status(command["status"])}'
                 elif "chunks" in event.payload:
@@ -3569,6 +4051,18 @@ class MainWindow(QtWidgets.QMainWindow):
         channels, rows = payload.get("channels", []), payload.get("rows", [])
         self.ai_show_range.setEnabled(bool(rows))
         self.ai_copy_rows.setEnabled(bool(payload))
+        if "control" in payload:
+            action = payload["control"]
+            self.ai_preview.clearContents()
+            self.ai_preview.setHorizontalHeaderLabels([tr("命令"), tr("结果", "Result"), "Args", "Output"])
+            self.ai_preview.setRowCount(1)
+            for index, value in enumerate((action["tool"], action["status"],
+                                           json.dumps(action["args"], ensure_ascii=False),
+                                           json.dumps(action.get("result", action.get("error", "")), ensure_ascii=False))):
+                item = QtWidgets.QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.ai_preview.setItem(0, index, item)
+            return
         if "command" in payload:
             command = payload["command"]
             self.ai_preview.setHorizontalHeaderLabels([tr("命令"), tr("端口"), tr("结果", "Result"), "HEX"])
@@ -3609,6 +4103,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QApplication.clipboard().setText(json.dumps(payload, ensure_ascii=False))
 
     def _show_ai_range(self):
+        self.workbench_tabs.setCurrentIndex(0)
         rows = self._selected_ai_payload().get("rows", [])
         if rows:
             start, end = rows[0][0], rows[-1][0]
@@ -3633,12 +4128,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.port_combo.blockSignals(True)
         self.port_combo.clear()
         try:
-            ports = sorted(list_ports.comports(), key=lambda p: p.device)
+            ports = sorted(list_ports.comports(),
+                           key=lambda port: tuple(int(part) if part.isdigit() else part.casefold()
+                                                  for part in re.split(r"(\d+)", port.device)))
         except Exception:
             ports = []
+        if not self.all_ports.isChecked():
+            ports = [port for port in ports if port.vid is not None and port.pid is not None]
         for p in ports:
             desc = p.description or ""
-            self.port_combo.addItem(f"{p.device} — {desc}", p.device)
+            if (p.vid, p.pid) == (0x34B7, 0x6877):
+                desc = "DM USB2FDCAN"
+            desc = re.sub(r"\s*\(" + re.escape(p.device) + r"\)$", "", desc, flags=re.IGNORECASE)
+            self.port_combo.addItem(f"{p.device} — {desc}" if desc else p.device, p.device)
         if current:
             idx = self.port_combo.findData(current)
             if idx >= 0:
@@ -3733,6 +4235,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.budget_hint.show()
 
     def _apply_config(self) -> None:
+        for key in self._serial_format_controls():
+            try:
+                for combo, index in self._serial_format_indices({key: self.cfg[key]}).items():
+                    combo.setCurrentIndex(index)
+            except (KeyError, ValueError):
+                continue
         baud = str(self.cfg.get("baud", "115200"))
         if baud:
             self.baud_combo.setCurrentText(baud)
@@ -3863,16 +4371,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _start_demo(self) -> None:
         self._stop_source()
-        self.channel_count = 18
-        self.buffer.reset(18)
-        self._rebuild_channels(18)
-        self._reset_data()
-        if self.save_history_enabled and not self._skip_history_on_close:
-            self._remove_history_file()
+        self._rebuild_channels(max(18, self.buffer.channels))
+        last_ts = self.buffer.latest_ts()
+        time_offset = last_ts + 0.05 if last_ts is not None else 0.0
         idx = self.raw_mode.findData("HEX")
         if idx >= 0:
             self.raw_mode.setCurrentIndex(idx)
-        self.worker = DemoWorker(self.buffer, channels=18, rate=1000)
+        self.worker = DemoWorker(self.buffer, channels=18, rate=1000, time_offset=time_offset)
         self.is_demo = True
         self._wire_source(self.worker)
         self.worker.start()
@@ -3922,6 +4427,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 w.deleteLater()
             except Exception:
                 pass
+        self._collect_terminal_tx(w)
         self._finish_recording()
         self._update_port_state()
         if self.buffer.count > 0 or self.raw_total > 0:
@@ -3934,6 +4440,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_source_finished(self) -> None:
         w = self.sender()
         if w is self.worker:
+            self._collect_terminal_tx(w)
             self._revoke_ai_commands()
             self.worker = None
             self.is_demo = False
@@ -3987,6 +4494,52 @@ class MainWindow(QtWidgets.QMainWindow):
             self.channel_names[index] = name
             for panel in self._all_panels():
                 panel.update_channel_name(index, name)
+            self._schedule_save()
+
+    def _choose_channel_color(self, index):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(tr("选择通道颜色", "Choose channel color"))
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(QtWidgets.QLabel(tr("预设颜色", "Color presets")))
+        grid = QtWidgets.QGridLayout()
+        field = QtWidgets.QLineEdit(self.channel_palette[index])
+        preview = QtWidgets.QLabel()
+        preview.setFixedSize(30, 22)
+        for n, preset in enumerate(COLORS):
+            button = QtWidgets.QToolButton()
+            button.setFixedSize(28, 24)
+            button.setStyleSheet(f"background-color: {preset}")
+            button.setToolTip(preset)
+            button.setAccessibleName(preset)
+            button.clicked.connect(lambda _, value=preset: field.setText(value))
+            grid.addWidget(button, n // 8, n % 8)
+        layout.addLayout(grid)
+        form = QtWidgets.QHBoxLayout()
+        form.addWidget(QtWidgets.QLabel(tr("自定义颜色", "Custom color")))
+        form.addWidget(field)
+        form.addWidget(preview)
+        layout.addLayout(form)
+        buttons = QtWidgets.QDialogButtonBox()
+        apply_color = buttons.addButton(tr("确定", "OK"), QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(tr("取消", "Cancel"), QtWidgets.QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def update_preview(value):
+            valid = re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
+            apply_color.setEnabled(valid)
+            preview.setStyleSheet(f"background-color: {value}" if valid else "")
+
+        field.textChanged.connect(update_preview)
+        update_preview(field.text())
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        color = QtGui.QColor(field.text())
+        if color.isValid():
+            self.channel_palette[index] = color.name()
+            self._rebuild_channels(self.channel_count)
+            self._update_plots_from_buffer()
             self._schedule_save()
 
     def _on_visibility(self, index: int, visible: bool) -> None:
@@ -4051,9 +4604,7 @@ class MainWindow(QtWidgets.QMainWindow):
             tr("清空"),
         ):
             return
-        self.buffer.reset(1)
-        self.channel_count = 1
-        self._rebuild_channels(1)
+        self.buffer.reset(self.channel_count)
         self._reset_data()
         self._remove_history_file()
 
@@ -4070,6 +4621,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _clear_raw_memory(self) -> None:
         self.raw_segments.clear()
+        self.terminal_tx.clear()
         if self.read_api is not None:
             self.read_api.raw_segments = ()
         self.raw_total = 0
@@ -4077,56 +4629,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.raw_info.setText("0 B")
 
     def _update_raw_view(self) -> None:
-        if not self.raw_segments:
+        if not self.raw_segments and not self.terminal_tx:
             return
-
-        # 只显示最后 8 KB；时间戳按“接收批次”显示，HEX/文本模式都可用
-        selected: list[tuple[float, bytes]] = []
-        total = 0
-        for ts, chunk in reversed(self.raw_segments):
-            selected.append((ts, chunk))
-            total += len(chunk)
-            if total >= RAW_DISPLAY_BYTES:
+        received = ((ts, "RX", data) for ts, data in reversed(self.raw_segments))
+        batches = merge(received, reversed(self.terminal_tx), key=lambda batch: batch[0], reverse=True)
+        selected = []
+        remaining = RAW_DISPLAY_BYTES
+        for ts, direction, chunk in batches:
+            selected.append((ts, direction, chunk[-remaining:]))
+            remaining -= min(len(chunk), remaining)
+            if not remaining:
                 break
-        selected.reverse()
-        if not selected:
-            return
-
-        parts: list[str] = []
-        hex_mode = self.raw_mode.currentData() == "HEX"
-        if self.raw_ts.isChecked():
-            for ts, chunk in selected:
-                stamp = time.strftime("%H:%M:%S", time.localtime(ts))
-                stamp += f".{int((ts % 1) * 1000):03d}"
-                prefix = f"[{stamp}] "
-                if hex_mode:
-                    rows = [
-                        chunk[i:i + 16].hex(" ").upper()
-                        for i in range(0, len(chunk), 16)
-                    ]
-                    if rows:
-                        parts.append(prefix + rows[0])
-                        pad = " " * len(prefix)
-                        parts.extend(pad + r for r in rows[1:])
-                    else:
-                        parts.append(prefix)
-                else:
-                    s = chunk.decode("utf-8", "replace")
-                    text = "".join(ch if ch in "\n\r\t" or ord(ch) >= 32 else "·" for ch in s)
-                    parts.append(prefix + text)
-        else:
-            data = b"".join(chunk for _, chunk in selected)[-RAW_DISPLAY_BYTES:]
-            if hex_mode:
-                parts = [
-                    data[i:i + 16].hex(" ").upper()
-                    for i in range(0, len(data), 16)
-                ]
+        parts = []
+        for ts, direction, chunk in reversed(selected):
+            prefix = f"[{direction}] "
+            if self.raw_ts.isChecked():
+                prefix = time.strftime("[%H:%M:%S]", time.localtime(ts)) + " " + prefix
+            if self.raw_mode.currentData() == "HEX":
+                lines = [chunk[i:i + 16].hex(" ").upper() for i in range(0, len(chunk), 16)]
+                parts.append(prefix + ("\n" + " " * len(prefix)).join(lines))
             else:
-                s = data.decode("utf-8", "replace")
-                parts = [
-                    "".join(ch if ch in "\n\r\t" or ord(ch) >= 32 else "·" for ch in s)
-                ]
-
+                value = chunk.decode("utf-8", "replace")
+                parts.append(prefix + "".join(c if c in "\n\r\t" or ord(c) >= 32 else "·" for c in value))
         text = "\n".join(parts)
         sb = self.raw_edit.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 4
@@ -4229,7 +4753,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(tr("请先显示时间段选区并拖动两端"), 4000)
             return
         t0, t1 = panel.region.getRegion()
-        path = self._csv_path(tr("导出时间段选区"))
+        self._export_snapshot(t0, t1, tr("导出时间段选区"))
+
+    def _export_history_csv(self):
+        self._export_snapshot(-math.inf, math.inf, tr("导出缓冲数据 CSV", "Export buffered CSV"))
+
+    def _export_snapshot(self, t0, t1, title):
+        if self.csv_job is not None:
+            self.statusBar().showMessage(tr("请先完成当前 CSV 任务"), 4000)
+            return
+        path = self._csv_path(title)
         if not path or self.csv_job is not None:
             return
         ts, data = self.buffer.snapshot_range(t0, t1)
@@ -4275,6 +4808,14 @@ class MainWindow(QtWidgets.QMainWindow):
             panel.follow_width = None
 
     def _update_plots_from_buffer(self) -> None:
+        previous = self._syncing_x
+        self._syncing_x = True
+        try:
+            self._render_buffer()
+        finally:
+            self._syncing_x = previous
+
+    def _render_buffer(self) -> None:
         if self.plot_paused:
             return
         last_ts, last_values = self.buffer.latest()
@@ -4291,6 +4832,9 @@ class MainWindow(QtWidgets.QMainWindow):
         for panel in self.panels:
             if not panel.isVisible():
                 continue
+            if panel.view_mode.currentData() == "bar":
+                panel.update_bars(last_values, self.channel_visible)
+                continue
             bounds = (last_ts - history, last_ts)
             if panel.follow.isChecked():
                 t1 = last_ts
@@ -4303,6 +4847,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 t1 = min(max(float(x1), 0.0), last_ts)
                 t0 = float(x0)
                 if t1 <= t0:
+                    panel.clear_data(reset_slider=False)
                     continue
             viewport = panel.plot.viewport()
             max_points = max(600, min(12000, round(viewport.width() * viewport.devicePixelRatioF() * 3)))
@@ -4315,8 +4860,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     ts, data = self.buffer.snapshot_range(t0, t1)
                     snapshots[key] = peak_samples(ts, data, max_points) if ts is not None else None
             snapshot = snapshots[key]
+            panel.sample_lookup = (
+                lambda x, start=t0, end=t1: self.buffer.nearest_sample(x, start, end)
+            ) if panel.snap_enabled and panel.snap_mode == "all" else None
             if snapshot is not None:
                 panel.update_data(*snapshot, self.channel_visible, latest_ts=last_ts)
+            else:
+                panel.clear_data(reset_slider=False)
             panel.time_slider.sync(bounds, tuple(panel.plot.viewRange()[0]), oldest_ts)
         self.plot_snapshots = snapshots
         if last_values is not None:
@@ -4348,12 +4898,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 state, bright, label = "waiting", int(now * 2) % 2 == 0, tr("尚未收到新数据", "Waiting for data")
         self.connection_lamp.show_state(state, bright, label)
 
+    def _collect_terminal_tx(self, worker):
+        if isinstance(worker, SerialWorker):
+            with worker.raw_lock:
+                self.terminal_tx.extend(worker.tx_log)
+                worker.tx_log.clear()
+
     def _tick_impl(self) -> None:
         now = time.perf_counter()
         self._refresh_connection_lamp(now)
         self._poll_ai()
         w = self.worker
         if w is not None:
+            self._collect_terminal_tx(w)
             chunks = w.drain_raw()
             if chunks and not self.raw_paused:
                 for ts, chunk in chunks:
@@ -4406,14 +4963,13 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             self._history_loaded = False
 
-    def _save_history(self) -> None:
+    def _save_history(self) -> bool:
         if not self.save_history_enabled or self._skip_history_on_close:
-            return
+            return True
         ts, data = self.buffer.export()
         try:
             if ts is None or data is None or data.size == 0:
-                self._remove_history_file()
-                return
+                return True
             if os.path.isfile(self.history_path):
                 try:
                     shutil.copy2(self.history_path, self.history_path + ".bak.npz")
@@ -4424,6 +4980,8 @@ class MainWindow(QtWidgets.QMainWindow):
             os.replace(tmp, self.history_path)
         except Exception as exc:
             self.statusBar().showMessage(tr("保存历史失败。{}", "Could not save history. {}").format(exc), 5000)
+            return False
+        return True
 
     def _remove_history_file(self) -> None:
         for path in (self.history_path, self.history_path + ".bak.npz"):
@@ -4436,7 +4994,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _schedule_save(self) -> None:
         self._save_timer.start(400)
 
-    def _save_now(self) -> None:
+    def _save_now(self) -> bool:
         data = {
             "version": 1,
             "theme": self.theme,
@@ -4446,6 +5004,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "commands": self.command_presets.presets,
             "channel_count": int(self.channel_count),
             "channel_names": [str(x)[:24] for x in self.channel_names],
+            "channel_colors": self.channel_palette,
+            "sync_x": self.sync_x,
             "visible": [bool(x) for x in self.channel_visible],
             "panels": [p.to_dict() for p in self.panels],
             "workspaces": [
@@ -4457,6 +5017,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "history_s": float(self.history_spin.value()),
             "protocol": self.protocol_combo.currentData(),
             "baud": self.baud_combo.currentText(),
+            **self._serial_format(),
             "sample_rate": self.sample_rate_spin.value(),
             "raw_mode": self.raw_mode.currentData(),
             "raw_ts": bool(self.raw_ts.isChecked()),
@@ -4471,16 +5032,22 @@ class MainWindow(QtWidgets.QMainWindow):
             "auto_unfollow_drag": bool(self.auto_unfollow_drag),
             "save_history": bool(self.save_history_enabled),
             "port": self.port_combo.currentData() or "",
+            "show_all_ports": self.all_ports.isChecked(),
+            "can_library": self.can_panel.library,
+            "can_rates": self.can_panel.rate_override,
         }
         try:
             write_config(self.config_path, data)
         except Exception as exc:
             self.statusBar().showMessage(tr("保存配置失败。{}", "Could not save settings. {}").format(exc), 3000)
+            return False
+        return True
 
-    def _begin_close(self) -> None:
+    def _begin_close(self, updating=False) -> bool:
         if self._closing:
-            return
+            return True
         self._closing = True
+        self.can_panel.stop()
         if hasattr(self, "timer"):
             self.timer.stop()
         if self._save_timer.isActive():
@@ -4493,14 +5060,90 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.csv_job is not None:
             self.csv_job.join()
             self._poll_csv()
-        self._save_history()
-        self._save_now()
+        history_saved = self._save_history()
+        config_saved = self._save_now()
         try:
             self.qsettings.setValue("geometry", self.saveGeometry())
         except Exception:
             pass
+        return history_saved and config_saved
+
+    def _run_update_task(self, operation, callback, status):
+        self.update_btn.setEnabled(False)
+        self.statusBar().showMessage(status)
+        task = UpdateTask(operation, self)
+        self.update_task = task
+
+        def completed(result, error):
+            task.wait()
+            self.update_task = None
+            task.deleteLater()
+            self.update_btn.setEnabled(True)
+            self.statusBar().clearMessage()
+            if error is not None:
+                QtWidgets.QMessageBox.warning(self, tr("更新失败", "Update failed"), error)
+            else:
+                callback(result)
+
+        task.completed.connect(completed)
+        task.start()
+
+    def _check_update(self):
+        self._run_update_task(latest_release, self._offer_download, tr("正在检查更新…", "Checking for updates…"))
+
+    def _offer_download(self, release):
+        title = tr("检查更新", "Check for updates")
+        if release is None:
+            QtWidgets.QMessageBox.information(self, title, tr("暂无更新版本。", "No newer release found."))
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self, title,
+            tr("发现版本 {}。现在下载并校验？", "Version {} is available. Download and verify it now?").format(release.version)
+        )
+        if answer == QtWidgets.QMessageBox.StandardButton.Yes:
+            self._prepare_update(release=release)
+
+    def _local_update(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, tr("选择更新包", "Select update archive"), "", "INFINILOG (*.zip)"
+        )
+        if path:
+            self._prepare_update(archive=path)
+
+    def _prepare_update(self, **source):
+        self._run_update_task(
+            lambda: stage_update(Path(_HERE), **source), self._install_update,
+            tr("正在准备并校验更新包…", "Preparing and verifying the update…"),
+        )
+
+    def _install_update(self, update):
+        stage, version = update
+        title = tr("安装更新", "Install update")
+        answer = QtWidgets.QMessageBox.question(
+            self, title,
+            tr("安装 {} 并重启？当前配置和波形历史会先保存。",
+               "Install {} and restart? Settings and waveform history will be saved first.").format(version),
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            shutil.rmtree(stage, ignore_errors=True)
+            return
+        try:
+            if not self._begin_close(updating=True):
+                raise OSError(tr("保存配置或历史失败，已停止安装。", "Settings or history could not be saved. Update cancelled."))
+            launch_installer(Path(_HERE), stage, self.config_path)
+        except OSError as exc:
+            self._closing = False
+            self.timer.start()
+            shutil.rmtree(stage, ignore_errors=True)
+            QtWidgets.QMessageBox.warning(self, title, str(exc))
+            return
+        self.close()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self.update_task is not None:
+            self.statusBar().showMessage(tr("更新检查或校验正在进行。", "Update check or verification is in progress."))
+            event.ignore()
+            return
         self._begin_close()
         event.accept()
         super().closeEvent(event)
@@ -4510,7 +5153,11 @@ class MainWindow(QtWidgets.QMainWindow):
 # 入口
 # ----------------------------------------------------------------------------
 def main() -> int:
+    if sys.argv[1:2] == ["--can-native-helper"]:
+        from dm_can_native import run_helper
+        return run_helper(sys.argv[2:])
     parser = argparse.ArgumentParser(description=f"{APP_NAME} — 串口示波器")
+    parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--demo", action="store_true", help="启动 18 路 1 kHz 演示数据")
     parser.add_argument("--screenshot", default="", help="N 秒后保存界面截图并退出")
     parser.add_argument("--port", default="", help="自动选择串口，如 COM32")

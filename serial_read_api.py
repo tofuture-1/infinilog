@@ -1,6 +1,7 @@
 """Authenticated loopback access to capture data and explicitly enabled presets."""
 from dataclasses import dataclass
 from collections import deque
+from queue import Empty, Full, Queue
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -50,6 +51,20 @@ class _LoopbackServer(ThreadingHTTPServer):
 
 
 class SampleReadServer:
+    TOOLS = {
+        "get_state": {},
+        "refresh_ports": {},
+        "disconnect": {},
+        "set_serial": {"port": "listed port", "baud": "positive integer", "protocol": "JustFloat|FireWater|RawData",
+                       "sample_rate": "integer Hz, zero for receive clock", "reconnect": "boolean",
+                       "data_bits": "5|6|7|8", "parity": "N|E|O|M|S", "stop_bits": "1|1.5|2",
+                       "flow": "none|rtscts|xonxoff|dsrdtr"},
+        "set_display": {"theme": "studio|classic", "window_s": "seconds", "sync_x": "boolean"},
+        "set_channels": {"template": "channels template v1"},
+        "set_workspaces": {"template": "workspaces template v1"},
+        "set_presets": {"commands": "same JSON list as Commands → Export"},
+        "publish_analysis": {"title": "string", "summary": "string", "metrics": "object of scalar values"},
+    }
     def __init__(self, snapshot, names):
         self.snapshot = snapshot
         self.names = tuple(names)
@@ -58,6 +73,8 @@ class SampleReadServer:
         self.event_lock = threading.Lock()
         self.token = secrets.token_urlsafe(32)
         self.command_grant = None
+        self.control_grant = None
+        self.control_queue = Queue(maxsize=16)
         bridge = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -89,6 +106,9 @@ class SampleReadServer:
                     return
                 try:
                     url = urlsplit(self.path)
+                    if url.path == "/tools":
+                        self.respond_json(200, {"control_enabled": bridge.control_enabled, "tools": bridge.TOOLS})
+                        return
                     if url.path == "/commands":
                         grant = bridge.command_grant
                         if grant is None or not grant.active():
@@ -120,7 +140,7 @@ class SampleReadServer:
             def do_POST(self):
                 if not self.authorized():
                     return
-                if self.path != "/send":
+                if self.path not in ("/send", "/control"):
                     self.send_error(404)
                     return
                 if len(self.headers.get_all("Content-Length", [])) != 1 or self.headers.get("Transfer-Encoding"):
@@ -131,10 +151,15 @@ class SampleReadServer:
                     return
                 try:
                     length = int(self.headers["Content-Length"])
-                    if not 0 < length <= 4096:
+                    if not 0 < length <= (65536 if self.path == "/control" else 4096):
                         self.send_error(413)
                         return
                     command = json.loads(self.rfile.read(length))
+                    reader = self.headers.get("X-Reader", "Local client")[:80]
+                    if self.path == "/control":
+                        status, payload = bridge.enqueue_control(command, reader)
+                        self.respond_json(status, payload)
+                        return
                     if (not isinstance(command, dict) or not command.keys() <= {"group", "name"}
                             or not isinstance(command.get("name"), str)
                             or not isinstance(command.get("group", ""), str)):
@@ -151,6 +176,54 @@ class SampleReadServer:
         self.raw_segments = ()
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         self.thread.start()
+
+    @property
+    def control_enabled(self):
+        return self.control_grant is not None
+
+    def set_control_enabled(self, enabled):
+        self.control_grant = object() if enabled else None
+
+    def enqueue_control(self, body, reader):
+        grant = self.control_grant
+        if grant is None:
+            return 403, {"error": "AI control is disabled"}
+        if (not isinstance(body, dict) or not isinstance(body.get("tool"), str)
+                or body["tool"] not in self.TOOLS or not isinstance(body.get("args", {}), dict)):
+            return 400, {"error": "Expected a known tool and an args object"}
+        tool, args = body["tool"], body.get("args", {})
+        if args.keys() - self.TOOLS[tool].keys():
+            return 400, {"error": "Unexpected arguments"}
+        ticket = secrets.token_hex(8)
+        with self.event_lock:
+            self.command_results[ticket] = {"status": "queued"}
+        try:
+            self.control_queue.put_nowait((grant, ticket, reader, tool, args))
+        except Full:
+            with self.event_lock:
+                self.command_results.pop(ticket, None)
+            return 429, {"error": "Control queue is full"}
+        return 202, {"id": ticket, "status": "queued", "result": f"/command-result?id={ticket}"}
+
+    def process_control(self, apply):
+        for _ in range(4):
+            try:
+                grant, ticket, reader, tool, args = self.control_queue.get_nowait()
+            except Empty:
+                return
+            report = {"id": ticket, "tool": tool, "args": args, "status": "cancelled"}
+            if grant is self.control_grant:
+                try:
+                    result = apply(tool, args)
+                except (ValueError, TypeError, KeyError, OSError) as exc:
+                    report.update(status="failed", error=str(exc))
+                else:
+                    report.update(status="done", result=result)
+            with self.event_lock:
+                self.command_results[ticket] = report
+                if len(self.command_results) > 64:
+                    del self.command_results[next(iter(self.command_results))]
+                self.events.append(SampleRead(reader, {"control": report}, time.time()))
 
     def read(self, query):
         limit = int(query.get("limit", ["200"])[0])

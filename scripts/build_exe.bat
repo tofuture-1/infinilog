@@ -23,6 +23,9 @@ if errorlevel 1 (
 )
 
 echo [INFINILOG] building one-folder portable app ...
+set "VERSION="
+for /f "delims=" %%V in ('call "%PY%" "%~dp0release_package.py" --version') do set "VERSION=%%V"
+if not defined VERSION goto :fail
 "%PY%" -m PyInstaller --noconfirm --clean --windowed --name INFINILOG ^
   --paths "%CD%\.deps" ^
   --exclude-module torch ^
@@ -31,23 +34,29 @@ echo [INFINILOG] building one-folder portable app ...
   --icon "%CD%\assets\INFINILOG.ico" ^
   --add-data "%CD%\assets\INFINILOG.ico;." ^
   --add-data "%CD%\themes;themes" ^
-  --distpath "%CD%\dist" --workpath "%CD%\build" --specpath "%CD%\build" ^
+  --add-data "%CD%\version.txt;." ^
+  --add-data "%~dp0apply_update.ps1;." ^
+  --distpath "%CD%\build\portable" --workpath "%CD%\build" --specpath "%CD%\build" ^
   "%CD%\infinilog.py"
 if errorlevel 1 goto :fail
 
-copy /Y "examples\demo_config.json" "dist\INFINILOG\" >nul
+copy /Y "examples\demo_config.json" "build\portable\INFINILOG\" >nul
 if errorlevel 1 goto :fail
-copy /Y "README.md" "dist\INFINILOG\" >nul
+copy /Y "README.md" "build\portable\INFINILOG\" >nul
+if errorlevel 1 goto :fail
+mkdir "build\portable\INFINILOG\docs"
+copy /Y "docs\RELEASING.md" "build\portable\INFINILOG\docs\" >nul
 if errorlevel 1 goto :fail
 
 echo [INFINILOG] creating portable zip ...
-"%PY%" -m zipfile -c "dist\INFINILOG-portable.zip" "dist\INFINILOG"
+"%PY%" "%~dp0release_package.py" "build\portable\INFINILOG" "dist"
 if errorlevel 1 goto :fail
 
 echo.
 echo Done:
-echo   dist\INFINILOG\INFINILOG.exe
-echo   dist\INFINILOG-portable.zip
+echo   GitHub Release tag: v%VERSION%
+echo   Upload: "%CD%\dist\INFINILOG-portable.zip"
+echo   Local ZIP updates: keep INFINILOG-portable.zip.sha256 next to the ZIP.
 pause
 exit /b 0
 

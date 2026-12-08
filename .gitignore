@@ -6,10 +6,15 @@ __pycache__/
 *.pyc
 
 # user configuration
+.local/
+/*.json
 infinilog_config.json
 test_config.json
 
 # generated screenshots
+/*.png
+/*.jpg
+/*.jpeg
 screenshot_win.png
 no_data.png
 
@@ -20,6 +25,10 @@ history_test.json
 crash_test*.json
 
 # saved waveform history
+*.npz
+*.csv
+*.csv.part
+*.log
 infinilog_history.npz
 *_history.npz
 
@@ -29,3 +38,8 @@ build/
 dist/
 *.spec
 *_history.bak.npz
+*.exe
+*.zip
+*.sha256
+.infinilog-update-*/
+.infinilog-update.lock
