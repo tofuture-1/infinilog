@@ -126,7 +126,7 @@ class CaptureTests(unittest.TestCase):
             job.start()
             job.join(5)
             self.assertFalse(job.is_alive())
-            self.assertIn("写盘速度不足", job.error)
+            self.assertIn("写盘积压超过缓冲上限", job.error)
             self.assertTrue(Path(job.partial_path).is_file())
             self.assertEqual(job.rows, job.pending.maxsize)
             self.assertEqual(path.read_text(encoding="utf-8"), "existing")
@@ -194,8 +194,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(slider.bounds, (-52, 8))
         self.assertAlmostEqual(slider._pixel(8) - slider._pixel(7), first_spacing)
 
-        action = next(action for action in panel.time_scale.menu().actions() if action.text() == "2 s")
-        action.trigger()
+        panel.time_scale.setValue(2.0)
         np.testing.assert_allclose(panel.plot.viewRange()[0], [1.5, 3.5])
         window._update_plots_from_buffer()
         QtTest.QTest.keyClick(slider, QtCore.Qt.Key.Key_End)
@@ -359,6 +358,7 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         config = Path(self.tmp.name) / f"{Path(self.tmp.name).name}.json"
         settings = json.loads((Path(__file__).resolve().parents[1] / "examples" / "demo_config.json").read_text(encoding="utf-8"))
+        settings["version"] = 2
         settings["save_history"] = False
         settings["current_workspace"] = 0
         config.write_text(json.dumps(settings), encoding="utf-8")
@@ -369,6 +369,61 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(self.window.close)
         self.window.show()
         self.app.processEvents()
+
+    def test_left_fields_accept_typed_values_and_channel_rename_reopens(self):
+        window = self.window
+        for field, value in ((window.window_spin, 24), (window.history_spin, 150),
+                             (window.snap_spin, 12), (window.sample_rate_spin, 12345)):
+            editor = field.lineEdit()
+            window.left_scroll.ensureWidgetVisible(field)
+            QtTest.QTest.mouseClick(editor, QtCore.Qt.MouseButton.LeftButton)
+            QtTest.QTest.keyClick(editor, QtCore.Qt.Key.Key_A, QtCore.Qt.KeyboardModifier.ControlModifier)
+            QtTest.QTest.keyClicks(editor, str(value))
+            QtTest.QTest.keyClick(editor, QtCore.Qt.Key.Key_Return)
+            self.assertEqual(field.value(), value)
+        row = window.rows[0]
+        for name in ("First", "Second"):
+            QtTest.QTest.mouseDClick(row, QtCore.Qt.MouseButton.LeftButton, pos=row.edit.geometry().center())
+            self.assertTrue(row.edit.hasFocus())
+            window._rebuild_channels(2)
+            self.assertIs(row, window.rows[0])
+            QtTest.QTest.keyClicks(row.edit, name)
+            QtTest.QTest.keyClick(row.edit, QtCore.Qt.Key.Key_Return)
+            self.assertTrue(row.edit.isReadOnly())
+            self.assertEqual(window.channel_names[0], name)
+
+    def test_auto_y_holds_small_jitter_and_expands_for_outlier(self):
+        window = self.window
+        panel = window.panels[0]
+        panel.auto_y.setChecked(True)
+        panel.select_channels([0])
+        curve = panel.curves[0]
+        curve.setData([0., 1.], [1.0, 1.01])
+        panel.update_auto_y(now=1.)
+        original = tuple(panel.plot.viewRange()[1])
+        for n in range(2, 24):
+            delta = 0.0004 if n % 2 else -0.0004
+            curve.setData([0., 1.], [1.0 + delta, 1.01 + delta])
+            panel.update_auto_y(now=n * 0.2 + 1)
+            self.assertEqual(tuple(panel.plot.viewRange()[1]), original)
+        curve.setData([0., 1.], [1., 1.5])
+        panel.update_auto_y(now=7.)
+        self.assertGreater(panel.plot.viewRange()[1][1], 1.5)
+
+    def test_plot_time_controls_do_not_overlap_when_compact(self):
+        window = self.window
+        window.resize(1050, 650)
+        panel = window.panels[0]
+        panel.select_channels([0, 1])
+        self.app.processEvents()
+        self.assertTrue(panel.bar_center.isVisible())
+        self.assertLess(panel.time_scale.geometry().right(), panel.bar_center.geometry().left())
+        self.assertLess(panel.bar_center.geometry().right(), panel.time_slider.geometry().left())
+        self.assertEqual(panel.max_btn.toolTip(), "全屏")
+        for button in (panel.fit_btn, panel.new_btn, panel.max_btn, panel.close_btn):
+            self.assertEqual(button.size(), panel.fit_btn.size())
+            self.assertEqual(button.iconSize(), QtCore.QSize(16, 16))
+            self.assertFalse(button.icon().isNull())
 
     def test_compact_display_controls_and_dragging(self):
         window = self.window

@@ -20,6 +20,8 @@ INFINILOG — 高性能串口示波器 / 串口助手（PySide6 + pyqtgraph）
 from __future__ import annotations
 
 import argparse
+import faulthandler
+import zipfile
 from heapq import merge
 import csv
 import json
@@ -62,6 +64,7 @@ try:
     from serial_commands import CommandPresets, LINE_ENDINGS, encode_payload, validate_presets
     from serial_read_api import CommandGrant, SampleReadServer
     from can_panel import CanPanel
+    from config_migration import SCHEMA_VERSION, read_settings, write_settings
     from app_update import VERSION, latest_release, stage_update, launch_installer
 except ImportError as exc:  # pragma: no cover
     sys.stderr.write(
@@ -123,20 +126,8 @@ def ignore_auto_range(item) -> None:
         pass
 
 
-def load_config(path: str) -> dict:
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def write_config(path: str, data: dict) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    write_settings(path, data)
 
 
 # ----------------------------------------------------------------------------
@@ -163,6 +154,7 @@ class JustFloatParser(ParserBase):
         super().__init__(max_channels=max_channels)
         self._candidate_n = 0
         self._stable = 0
+        self._candidate = None
 
     def feed(self, data: bytes) -> list[np.ndarray]:
         self.buf.extend(data)
@@ -193,10 +185,13 @@ class JustFloatParser(ParserBase):
             if n != self._candidate_n:
                 self._candidate_n = n
                 self._stable = 1
-            else:
-                self._stable += 1
-            if self._stable < 2:
+                self._candidate = arr
                 continue
+            self._stable += 1
+            if self._candidate is not None:
+                out.append(self._candidate)
+                self.frames += 1
+                self._candidate = None
             self.channels = n
             self.frames += 1
             out.append(arr)
@@ -305,6 +300,28 @@ class ChannelBuffer:
             self.next_index = (i + 1) % self.capacity
             self.count = min(self.count + 1, self.capacity)
 
+    def append_batch(self, frames, times):
+        channels = frames.shape[1]
+        count = len(times)
+        if not count or not channels:
+            return
+        frames, times = frames[-self.capacity:, :MAX_CHANNELS], times[-self.capacity:]
+        channels = frames.shape[1]
+        with self.lock:
+            if channels > self.channels:
+                expanded = np.full((channels, self.capacity), np.nan, dtype=np.float32)
+                expanded[:self.channels] = self.data
+                self.data, self.channels = expanded, channels
+            first = min(len(times), self.capacity - self.next_index)
+            for start, stop, offset in ((self.next_index, self.next_index + first, 0),
+                                        (0, len(times) - first, first)):
+                end = offset + stop - start
+                self.data[:channels, start:stop] = frames[offset:end].T
+                self.data[channels:, start:stop] = np.nan
+                self.ts[start:stop] = times[offset:end]
+            self.next_index = (self.next_index + len(times)) % self.capacity
+            self.count = min(self.count + count, self.capacity)
+
     def latest_ts(self) -> Optional[float]:
         with self.lock:
             if self.count < 1 or self.ts is None:
@@ -371,7 +388,7 @@ class ChannelBuffer:
                         best = candidate
             return None if best is None else (best[1], self.data[:, best[2]].copy())
 
-    def snapshot_range(self, t0: float, t1: float, max_rows: Optional[int] = None):
+    def snapshot_range(self, t0: float, t1: float, max_rows: Optional[int] = None, channels=None):
         with self.lock:
             if self.count == 0:
                 return None, None
@@ -391,13 +408,14 @@ class ChannelBuffer:
                         k0 = max(k0, k1 - remaining)
                         remaining -= k1 - k0
                     times.append(self.ts[k0:k1])
-                    values.append(self.data[:, k0:k1])
+                    block = self.data[:, k0:k1]
+                    values.append(block if channels is None else block[list(channels)])
                     if remaining == 0:
                         break
             if not times:
                 return None, None
             if len(times) == 1:
-                return times[0].copy(), values[0].copy()
+                return times[0].copy(), values[0].copy() if channels is None else values[0]
             return np.concatenate(times[::-1]), np.concatenate(values[::-1], axis=1)
 
 
@@ -440,6 +458,7 @@ class CsvExport(threading.Thread):
         self.names = names
         self.snapshot = snapshot
         self.pending = queue.Queue(maxsize=8192)
+        self._pending_rows = 0
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.error = ""
@@ -447,13 +466,20 @@ class CsvExport(threading.Thread):
         self.rows = 0
 
     def append(self, t, frame):
+        self.append_batch(((t, frame),))
+
+    def append_batch(self, records):
         with self.lock:
             if self.stopping.is_set():
                 return
+            count = len(records)
             try:
-                self.pending.put_nowait((t, frame))
+                if self._pending_rows + count > 65536:
+                    raise queue.Full
+                self.pending.put_nowait(records)
+                self._pending_rows += count
             except queue.Full:
-                self.error = tr("写盘速度不足，录制提前结束", "Recording stopped because the disk could not keep up")
+                self.error = tr("写盘积压超过缓冲上限，录制提前结束", "Recording stopped because the disk backlog exceeded its buffer")
                 self.stopping.set()
 
     def finish(self):
@@ -470,17 +496,33 @@ class CsvExport(threading.Thread):
                 self.partial_path = file.name
                 writer = csv.writer(file)
                 writer.writerow(["time_s", *self.names])
+                synced_at = time.monotonic()
+
+                def sync_partial(force=False):
+                    nonlocal synced_at
+                    now = time.monotonic()
+                    if force or now - synced_at >= 2:
+                        file.flush()
+                        os.fsync(file.fileno())
+                        synced_at = now
                 if self.snapshot is not None:
                     ts, data = self.snapshot
                     for t, frame in zip(ts, data.T):
                         self._write_row(writer, t, frame)
+                        sync_partial()
                 else:
                     while not self.stopping.is_set() or not self.pending.empty():
                         try:
-                            t, frame = self.pending.get(timeout=0.1)
+                            records = self.pending.get(timeout=0.1)
                         except queue.Empty:
+                            sync_partial()
                             continue
-                        self._write_row(writer, t, frame)
+                        with self.lock:
+                            self._pending_rows -= len(records)
+                        for t, frame in records:
+                            self._write_row(writer, t, frame)
+                        sync_partial()
+                sync_partial(force=True)
             if not self.error:
                 os.replace(self.partial_path, self.path)
                 self.partial_path = ""
@@ -665,14 +707,22 @@ class SerialWorker(BaseSource):
                 step = min(step, 0.02 / len(frames))
             first = arrival - (len(frames) - 1) * step
         self._clock_synced = True
-        for i, frame in enumerate(frames):
-            old_channels = self.buffer.channels
-            t = first + i * step
-            self._store_frame(frame, t)
-            self.frame_channels = int(frame.size)
-            if self.buffer.channels > old_channels:
-                self.channels_changed.emit(self.buffer.channels)
-            self._last_frame_t = t
+        first = max(first, start)
+        times = first + np.arange(len(frames), dtype=np.float64) * step
+        old_channels = self.buffer.channels
+        self.frame_channels = int(frames[-1].size)
+        if len(frames) > 1 and all(frame.size == self.frame_channels for frame in frames):
+            self.buffer.append_batch(np.stack(frames), times)
+            recorder = self.recorder
+            if recorder is not None:
+                recorder.append_batch(tuple(zip(times, frames)))
+            self.frames += len(frames)
+        else:
+            for t, frame in zip(times, frames):
+                self._store_frame(frame, t)
+        self._last_frame_t = float(times[-1])
+        if self.buffer.channels > old_channels:
+            self.channels_changed.emit(self.buffer.channels)
 
     def send(self, data: bytes, *, completed=None, permitted=None, origin="TX") -> bool:
         with self.tx_lock:
@@ -767,6 +817,17 @@ class DecimalAxis(pg.AxisItem):
         ]
 
 
+class PlotNumberEdit(QtWidgets.QDoubleSpinBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.setAccelerated(False)
+
+    def textFromValue(self, value):
+        text = self.locale().toString(value, "f", self.decimals())
+        return text.rstrip("0").removesuffix(self.locale().decimalPoint()) if self.decimals() else text
+
+
 PANEL_MIME = "application/x-infinilog-panel"
 
 
@@ -813,6 +874,9 @@ class ChannelRow(QtWidgets.QWidget):
         self._set_swatch_color(color)
 
         self.edit = ChannelNameEdit(name)
+        self.edit.setReadOnly(True)
+        self.edit.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.edit.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.edit.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
         self.edit.setMinimumWidth(36)
         self.edit.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
@@ -826,7 +890,7 @@ class ChannelRow(QtWidgets.QWidget):
             "QLineEdit:focus { background:#0b1117; border:1px solid #2f81f7; "
             "border-radius:3px; }"
         )
-        self.edit.editingFinished.connect(self._emit_rename)
+        self.edit.editingFinished.connect(self._commit_name_edit)
 
         self.value = QtWidgets.QLabel("—")
         self.value.setFixedWidth(68)
@@ -854,6 +918,35 @@ class ChannelRow(QtWidgets.QWidget):
         super().resizeEvent(event)
         self.value.setVisible(event.size().width() >= 155)
 
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == QtCore.Qt.MouseButton.LeftButton and self.edit.geometry().contains(event.position().toPoint()):
+            self._drag_start = None
+            self._begin_name_edit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def _begin_name_edit(self):
+        self.edit.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        self.edit.setReadOnly(False)
+        self.edit.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        self.edit.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
+        self.edit.selectAll()
+
+    def _commit_name_edit(self):
+        if self.edit.isReadOnly():
+            return
+        self._emit_rename()
+        self._end_name_edit()
+
+    def _end_name_edit(self):
+        if self.edit.isReadOnly():
+            return
+        self.edit.setReadOnly(True)
+        self.edit.clearFocus()
+        self.edit.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.edit.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
             self._drag_start = event.position().toPoint()
@@ -863,7 +956,7 @@ class ChannelRow(QtWidgets.QWidget):
         if self._drag_start is None or not (event.buttons() & QtCore.Qt.MouseButton.LeftButton):
             super().mouseMoveEvent(event)
             return
-        if (event.position().toPoint() - self._drag_start).manhattanLength() < 8:
+        if (event.position().toPoint() - self._drag_start).manhattanLength() < QtWidgets.QApplication.startDragDistance():
             return
         drag = QtGui.QDrag(self)
         mime = QtCore.QMimeData()
@@ -902,10 +995,9 @@ class ChannelRow(QtWidgets.QWidget):
         self.edit.blockSignals(False)
 
     def set_value(self, v: float) -> None:
-        if v is None or not math.isfinite(v):
-            self.value.setText("—")
-        else:
-            self.value.setText(f"{v:.4f}")
+        text = "—" if v is None or not math.isfinite(v) else f"{v:.4f}"
+        if self.value.text() != text:
+            self.value.setText(text)
 
 
 # ----------------------------------------------------------------------------
@@ -915,6 +1007,7 @@ class ChinesePlotWidget(pg.PlotWidget):
     """带中文右键菜单的 PlotWidget（屏蔽 pyqtgraph 默认英文菜单）。"""
 
     marker_requested = QtCore.Signal(float)
+    auto_y_requested = QtCore.Signal(bool)
     mouse_left = QtCore.Signal()
     zoomed = QtCore.Signal(bool, bool)
     range_fit_requested = QtCore.Signal()
@@ -922,7 +1015,7 @@ class ChinesePlotWidget(pg.PlotWidget):
     range_toggle_requested = QtCore.Signal()
 
     def __init__(self, parent=None):
-        axes = {name: DecimalAxis(orientation=name) for name in ("bottom", "left")}
+        axes = {name: DecimalAxis(orientation=name) for name in ("bottom", "left", "top")}
         super().__init__(parent=parent, axisItems=axes)
         for axis in axes.values():
             axis.enableAutoSIPrefix(False)
@@ -1008,8 +1101,8 @@ class ChinesePlotWidget(pg.PlotWidget):
         x_menu.addAction(tr("关闭自动缩放"), lambda: self.disableAutoRange(axis="x"))
 
         y_menu = menu.addMenu(tr("Y 轴"))
-        y_menu.addAction(tr("自动缩放"), lambda: self.enableAutoRange(axis="y"))
-        y_menu.addAction(tr("关闭自动缩放"), lambda: self.disableAutoRange(axis="y"))
+        y_menu.addAction(tr("自动缩放"), lambda: self.auto_y_requested.emit(True))
+        y_menu.addAction(tr("关闭自动缩放"), lambda: self.auto_y_requested.emit(False))
 
         mouse_menu = menu.addMenu(tr("鼠标模式"))
         mouse_menu.addAction(
@@ -1070,7 +1163,9 @@ class PlotPanel(FrostedCard):
         parent=None,
     ):
         super().__init__(parent)
-        self.channel_indices: set[int] = set(int(x) for x in channels)
+        self.line_channels = {int(x) for x in channels}
+        self.bar_channels = set(self.line_channels)
+        self._bar_render_key = None
         self.channel_names: list[str] = []
         self.channel_colors: list[str] = []
         self.channel_visible: list[bool] = []
@@ -1141,39 +1236,40 @@ class PlotPanel(FrostedCard):
         bar.addWidget(self.count_label)
 
 
-        self.view_mode = QtWidgets.QComboBox()
-        self.view_mode.addItem(tr("曲线", "Line"), "line")
-        self.view_mode.addItem(tr("柱形", "Bars"), "bar")
-        self.view_mode.currentIndexChanged.connect(self._change_view_mode)
-        actions.addWidget(self.view_mode)
         self.fit_btn = QtWidgets.QToolButton()
         self.fit_btn.setObjectName("plotAction")
-        self.fit_btn.setText(tr("自适应"))
+        self.fit_btn.setIcon(self.plot_action_icon("fit"))
+        self.fit_btn.setAccessibleName(tr("自适应"))
         self.fit_btn.setToolTip(tr("只按当前窗口内的数据缩放 Y（不改 X）"))
         self.fit_btn.clicked.connect(self.fit)
         actions.addWidget(self.fit_btn)
 
         self.new_btn = QtWidgets.QToolButton()
         self.new_btn.setObjectName("plotAction")
-        self.new_btn.setText("+")
+        self.new_btn.setIcon(self.plot_action_icon("add"))
+        self.new_btn.setAccessibleName(tr("新建波形窗口", "Add plot"))
         self.new_btn.setToolTip(tr("在它后面新建子窗口"))
-        self.new_btn.setFixedWidth(24)
         self.new_btn.clicked.connect(self.new_requested.emit)
         actions.addWidget(self.new_btn)
 
         self.max_btn = QtWidgets.QToolButton()
         self.max_btn.setObjectName("plotAction")
-        self.max_btn.setText(tr("全屏"))
-        self.max_btn.setToolTip(tr("覆盖/还原当前波形窗口"))
+        self.max_btn.setIcon(self.plot_action_icon("expand"))
+        self.max_btn.setAccessibleName(tr("全屏"))
+        self.max_btn.setToolTip(tr("全屏", "Full screen"))
         self.max_btn.clicked.connect(self.maximize_requested.emit)
         actions.addWidget(self.max_btn)
 
         self.close_btn = QtWidgets.QToolButton()
         self.close_btn.setObjectName("plotAction")
-        self.close_btn.setText("×")
+        self.close_btn.setIcon(self.plot_action_icon("close"))
+        self.close_btn.setAccessibleName(tr("关闭波形窗口", "Close plot"))
         self.close_btn.setToolTip(tr("关闭这个波形窗口"))
         self.close_btn.clicked.connect(self.close_requested.emit)
         actions.addWidget(self.close_btn)
+        for button in (self.fit_btn, self.new_btn, self.max_btn, self.close_btn):
+            button.setIconSize(QtCore.QSize(16, 16))
+            button.setFixedSize(30, 28)
         self.auto_y = QtWidgets.QCheckBox(tr("自动 Y"))
         self.auto_y.setChecked(bool(auto_y))
         self.auto_y.toggled.connect(self._on_auto_y)
@@ -1203,12 +1299,30 @@ class PlotPanel(FrostedCard):
 
         self.plot = ChinesePlotWidget()
         self.plot.marker_requested.connect(self.marker_requested)
+        self.plot.auto_y_requested.connect(self.auto_y.setChecked)
         self.plot.zoomed.connect(self._on_zoomed)
         self.plot.range_fit_requested.connect(self._fit_region)
         self.plot.range_toggle_requested.connect(self._toggle_region)
         self.plot.setBackground("#0b1016")
         self.bars = pg.BarGraphItem(x=[], height=[], width=0.65)
         self.plot.addItem(self.bars, ignoreBounds=True)
+        self.bars.setZValue(-10)
+        self.bar_bounds = pg.PlotCurveItem(pen=pg.mkPen((0, 0, 0, 0)))
+        self.plot.addItem(self.bar_bounds)
+        self.bar_labels = []
+        self._line_interval = None
+        self.bar_midline = pg.InfiniteLine(angle=0, movable=False)
+        self.plot.addItem(self.bar_midline, ignoreBounds=True)
+        self.bar_midline.hide()
+        self.bar_center = PlotNumberEdit()
+        self.bar_center.setDecimals(6)
+        self.bar_center.setFixedWidth(93)
+        self.bar_center.setRange(-1e12, 1e12)
+        self.bar_center.setPrefix(tr("中线 ", "Baseline "))
+        self.bar_center.setSingleStep(0.1)
+        self.bar_center.setKeyboardTracking(False)
+        self.bar_center.hide()
+        self.bar_center.valueChanged.connect(lambda _: self.changed.emit())
         self.bars.hide()
         self.sample_lookup = None
         self.plot.setMenuEnabled(False)
@@ -1222,16 +1336,17 @@ class PlotPanel(FrostedCard):
         self.time_slider.setToolTip(tr("滑条全长对应历史缓冲设置。点击或拖动定位，End 跳到最新。",
                                        "The track spans the configured history. Click or drag to seek. End jumps to live."))
         self.time_slider.range_edited.connect(self.set_time_view)
-        self.time_scale = QtWidgets.QToolButton()
+        self.time_scale = PlotNumberEdit()
         self.time_scale.setObjectName("timeScale")
-        self.time_scale.setMinimumWidth(68)
-        self.time_scale.setText("10 s")
-        self.time_scale.setToolTip(tr("选择 X 轴时间窗宽度", "Choose the X-axis time span"))
-        self.time_scale.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        scale_menu = QtWidgets.QMenu(self.time_scale)
-        for seconds in (0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120):
-            scale_menu.addAction(f"{seconds:g} s", lambda _checked=False, span=seconds: self.set_time_span(span))
-        self.time_scale.setMenu(scale_menu)
+        self.time_scale.setFixedWidth(76)
+        self.time_scale.setDecimals(6)
+        self.time_scale.setRange(0.000001, 3600.0)
+        self.time_scale.setSuffix(" s")
+        self.time_scale.setSingleStep(0.1)
+        self.time_scale.setValue(10)
+        self.time_scale.setKeyboardTracking(False)
+        self.time_scale.valueChanged.connect(self.set_time_span)
+        self.time_scale.setToolTip(tr("输入 X 轴时间窗宽度", "Enter the X-axis time span"))
         self.plot.getViewBox().sigXRangeChanged.connect(self._show_time_span)
         self.plot.getPlotItem().getViewBox().setMouseMode(pg.ViewBox.PanMode)
         # 右键拖动在 pyqtgraph 默认是缩放；这里改成不响应，右键只保留菜单
@@ -1316,14 +1431,15 @@ class PlotPanel(FrostedCard):
         self.plot.addItem(self.region)
         self.plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
         self.plot.mouse_left.connect(self._hide_crosshair)
-        if auto_y:
-            self.plot.enableAutoRange(axis="y")
-        else:
-            self.plot.disableAutoRange(axis="y")
+        self.plot.disableAutoRange(axis="y")
+        self._last_y_fit = None
+        self._next_y_update = 0.0
+        self._y_shrink_since = None
         v.addWidget(self.plot, 1)
         navigator = QtWidgets.QHBoxLayout()
-        navigator.setSpacing(7)
+        navigator.setSpacing(10)
         navigator.addWidget(self.time_scale)
+        navigator.addWidget(self.bar_center)
         navigator.addWidget(self.time_slider, 1)
         v.addLayout(navigator)
 
@@ -1341,9 +1457,10 @@ class PlotPanel(FrostedCard):
         self.plot.setXRange(anchor - span, anchor, padding=0)
 
     def _show_time_span(self, _view, interval):
-        text = f"{interval[1] - interval[0]:.3g} s"
-        if self.time_scale.text() != text:
-            self.time_scale.setText(text)
+        span = interval[1] - interval[0]
+        if math.isfinite(span) and not self.time_scale.lineEdit().isModified():
+            with QtCore.QSignalBlocker(self.time_scale):
+                self.time_scale.setValue(span)
 
     def _remember_follow_width(self, enabled):
         if enabled:
@@ -1414,11 +1531,48 @@ class PlotPanel(FrostedCard):
         self.fit()
 
     def _on_auto_y(self, enabled: bool) -> None:
-        if enabled:
-            self.plot.enableAutoRange(axis="y")
-        else:
-            self.plot.disableAutoRange(axis="y")
+        self.plot.disableAutoRange(axis="y")
+        self._last_y_fit = None
+        self._next_y_update = 0.0
+        self._y_shrink_since = None
         self.changed.emit()
+
+    def update_auto_y(self, now=None):
+        if not self.auto_y.isChecked():
+            return
+        now = time.perf_counter() if now is None else now
+        if now < self._next_y_update:
+            return
+        self._next_y_update = now + 0.12
+        bounds = []
+        for curve in self.curves.values():
+            if curve.isVisible():
+                low, high = curve.dataBounds(1)
+                if low is not None and high is not None and math.isfinite(low) and math.isfinite(high):
+                    bounds.append((low, high))
+        heights = self.bars.opts.get("height", [])
+        if self.bars.isVisible() and len(heights):
+            center = self.bar_center.value()
+            bounds.append((center + min(0, *heights), center + max(0, *heights)))
+        if not bounds:
+            return
+        lo, hi = min(pair[0] for pair in bounds), max(pair[1] for pair in bounds)
+        width = hi - lo
+        pad = max(width * 0.20, max(abs(lo), abs(hi), 1e-5) * 0.003)
+        target = (lo - pad, hi + pad)
+        previous = self._last_y_fit
+        if previous is not None and previous[0] <= lo <= hi <= previous[1]:
+            if target[1] - target[0] >= (previous[1] - previous[0]) * 0.6:
+                self._y_shrink_since = None
+                return
+            if self._y_shrink_since is None:
+                self._y_shrink_since = now
+                return
+            if now - self._y_shrink_since < 1.0:
+                return
+        self._y_shrink_since = None
+        self.plot.setYRange(*target, padding=0)
+        self._last_y_fit = target
 
     def _on_zoomed(self, x_changed: bool, y_changed: bool) -> None:
         # 手动缩放 Y 时关闭自动 Y，否则下一帧会被自动范围覆盖
@@ -1517,7 +1671,7 @@ class PlotPanel(FrostedCard):
         return vals
 
     def _on_mouse_moved(self, scene_pos) -> None:
-        if self.view_mode.currentData() == "bar" or not self.crosshair.isChecked():
+        if not self.crosshair.isChecked():
             return
         if not self.plot.sceneBoundingRect().contains(scene_pos):
             self._hide_crosshair()
@@ -1626,37 +1780,91 @@ class PlotPanel(FrostedCard):
     def title(self) -> str:
         return self.title_edit.text().strip() or tr("波形")
 
-    def _change_view_mode(self):
-        if not hasattr(self, "bars"):
-            return
-        mode = self.view_mode.currentData()
-        self.bars.setVisible(mode == "bar")
-        self.time_slider.setEnabled(mode == "line")
-        self.time_scale.setEnabled(mode == "line")
-        self.follow.setEnabled(mode == "line")
-        if mode == "bar":
-            self.plot.setLabel("bottom", tr("通道", "Channel"))
-            self.plot.getAxis("bottom").setTicks(None)
-        else:
-            self.plot.setLabel("bottom", tr("时间", "Time"), units="s")
-            self.plot.getAxis("bottom").setTicks(None)
-        self.clear_data()
-        self.changed.emit()
+    @staticmethod
+    def plot_action_icon(action):
+        pixmap = QtGui.QPixmap(32, 32)
+        pixmap.setDevicePixelRatio(2)
+        pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(pixmap)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        pen = QtGui.QPen(QtGui.QColor("#b7c9e2"), 1.55)
+        pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        if action in ("add", "close"):
+            segments = ((2, 8, 14, 8), (8, 2, 8, 14)) if action == "add" else ((3.5, 3.5, 12.5, 12.5), (3.5, 12.5, 12.5, 3.5))
+            for x0, y0, x1, y1 in segments:
+                painter.drawLine(QtCore.QPointF(x0, y0), QtCore.QPointF(x1, y1))
+            painter.end()
+            return QtGui.QIcon(pixmap)
+        for x, y, dx, dy in ((2, 2, 1, 1), (14, 2, -1, 1), (2, 14, 1, -1), (14, 14, -1, -1)):
+            if action == "restore":
+                x, y, dx, dy = x + dx * 4, y + dy * 4, -dx, -dy
+            painter.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x + dx * 4, y))
+            painter.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x, y + dy * 4))
+        if action == "fit":
+            painter.drawLine(QtCore.QPointF(8, 4), QtCore.QPointF(8, 12))
+            for y, dy in ((4, 1), (12, -1)):
+                painter.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(6, y + 2 * dy))
+                painter.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(10, y + 2 * dy))
+        painter.end()
+        return QtGui.QIcon(pixmap)
 
-    def update_bars(self, values, visible):
-        indices = [i for i in sorted(self.channel_indices) if i < len(values) and visible[i]
-                   and math.isfinite(values[i])]
-        for item in (*self.curves.values(), *self.readout_items.values(), self.latest_line):
-            item.hide()
-        self._hide_crosshair()
-        self.bars.setOpts(x=indices, height=[float(values[i]) for i in indices],
-                          brushes=[pg.mkBrush(self.channel_colors[i]) for i in indices])
-        self.plot.getAxis("bottom").setTicks([[(i, self.channel_names[i]) for i in indices]])
-        self.plot.setXRange(min(indices, default=0) - 0.6, max(indices, default=0) + 0.6, padding=0)
-        if indices and self.auto_y.isChecked():
-            lo = min(0.0, *(float(values[i]) for i in indices))
-            hi = max(0.0, *(float(values[i]) for i in indices))
-            self.plot.setYRange(lo, hi if hi != lo else lo + 1, padding=0.08, update=True)
+    @property
+    def channel_indices(self):
+        return self.line_channels | self.bar_channels
+
+    def _update_bar_controls(self, visible=None):
+        visible = self.channel_visible if visible is None else visible
+        enabled = any(i < len(visible) and visible[i] for i in self.bar_channels)
+        if self.bars.isVisible() != enabled:
+            self.bars.setVisible(enabled)
+            self.bar_center.setVisible(enabled)
+            self.bar_midline.setVisible(enabled)
+            self.plot.showAxis("top", enabled)
+            if not enabled:
+                self._bar_render_key = None
+                for label in self.bar_labels:
+                    label.hide()
+                self.bar_bounds.setData([], [])
+
+    def update_bars(self, values, visible, interval):
+        indices = [i for i in sorted(self.bar_channels) if i < len(values) and visible[i]]
+        left, right = interval
+        width = (right - left) / max(len(indices), 1)
+        slots = [left + (n + 0.5) * width for n in range(len(indices))]
+        center = self.bar_center.value()
+        key = (interval, center, tuple((i, float(values[i]), self.channel_names[i], self.channel_colors[i]) for i in indices))
+        if key == self._bar_render_key:
+            return
+        self._bar_render_key = key
+        xs, heights, colors = [], [], []
+        while len(self.bar_labels) < len(indices):
+            label = pg.TextItem(anchor=(0.5, 1))
+            self.plot.addItem(label, ignoreBounds=True)
+            self.bar_labels.append(label)
+        for n, (x, channel) in enumerate(zip(slots, indices)):
+            label = self.bar_labels[n]
+            value = float(values[channel])
+            label.setColor(self.channel_colors[channel])
+            label.setText(f"{value:.6g}" if math.isfinite(value) else "—")
+            label.setPos(x, max(center, value) if math.isfinite(value) else center)
+            label.show()
+            if math.isfinite(value):
+                xs.append(x)
+                heights.append(value - center)
+                color = QtGui.QColor(self.channel_colors[channel])
+                color.setAlpha(85)
+                colors.append(pg.mkBrush(color))
+        for label in self.bar_labels[len(indices):]:
+            label.hide()
+        self.bars.setOpts(x=xs, y0=center, height=heights, width=0.78 * width, brushes=colors)
+        self.bar_midline.setValue(center)
+        if xs:
+            self.bar_bounds.setData([xs[0], xs[-1]], [center, center])
+        else:
+            self.bar_bounds.setData([], [])
+        self.plot.getAxis("top").setTicks([[(x, self.channel_names[channel]) for x, channel in zip(slots, indices)],
+                                           [(left + n * width, "") for n in range(len(indices) + 1)]])
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if event.mimeData().hasFormat(CHANNEL_MIME) or event.mimeData().hasFormat(PANEL_MIME):
@@ -1681,8 +1889,9 @@ class PlotPanel(FrostedCard):
             event.acceptProposedAction()
 
     def set_maximized(self, active: bool) -> None:
-        self.max_btn.setText(tr("分屏") if active else tr("全屏"))
-        self.max_btn.setToolTip(tr("还原分屏") if active else tr("覆盖当前标签页"))
+        self.max_btn.setIcon(self.plot_action_icon("restore" if active else "expand"))
+        self.max_btn.setAccessibleName(tr("分屏") if active else tr("全屏"))
+        self.max_btn.setToolTip(tr("还原", "Restore") if active else tr("全屏", "Full screen"))
 
     def set_closable(self, closable: bool) -> None:
         self.close_btn.setVisible(bool(closable))
@@ -1725,6 +1934,7 @@ class PlotPanel(FrostedCard):
                 lambda _line, ev, marker_t=t: self._on_marker_line_clicked(marker_t, ev)
             )
             self.plot.addItem(line)
+            line.show()
             self.marker_lines.append(line)
 
     def _on_marker_line_clicked(self, t: float, event) -> None:
@@ -1746,6 +1956,7 @@ class PlotPanel(FrostedCard):
         self.channel_visible = list(visible[:count])
         self._rebuild_menu()
         self._rebuild_curves()
+        self._update_bar_controls()
         self._update_count()
 
     def _rebuild_menu(self) -> None:
@@ -1754,15 +1965,23 @@ class PlotPanel(FrostedCard):
         self.menu_checks = []
         n = len(self.channel_names)
         for i in range(n):
-            cb = QtWidgets.QCheckBox(self.channel_names[i])
-            cb.setObjectName("chanMenuCheck")
-            cb.setChecked(i in self.channel_indices)
-            cb.toggled.connect(lambda checked, idx=i: self._toggle_channel(idx, checked))
+            row = QtWidgets.QWidget(self.channel_menu)
+            layout = QtWidgets.QHBoxLayout(row)
+            layout.setContentsMargins(3, 0, 3, 0)
+            name = QtWidgets.QLabel(self.channel_names[i])
+            layout.addWidget(name, 1)
+            for title, target in ((tr("曲线", "Line"), self.line_channels), (tr("柱形", "Bar"), self.bar_channels)):
+                cb = QtWidgets.QCheckBox(title)
+                cb.setObjectName("chanMenuCheck")
+                cb.setChecked(i in target)
+                cb.toggled.connect(lambda checked, idx=i, lines=target is self.line_channels:
+                                   self._toggle_channel(idx, checked, lines))
+                layout.addWidget(cb)
             act = QtWidgets.QWidgetAction(self.channel_menu)
-            act.setDefaultWidget(cb)
+            act.setDefaultWidget(row)
             self.channel_menu.addAction(act)
             self.menu_actions.append(act)
-            self.menu_checks.append(cb)
+            self.menu_checks.append(name)
         self.channel_menu.addSeparator()
         all_act = self.channel_menu.addAction(tr("全选"))
         all_act.triggered.connect(lambda: self.select_channels(range(n)))
@@ -1772,21 +1991,29 @@ class PlotPanel(FrostedCard):
         first_act.triggered.connect(lambda: self.select_channels(range(min(4, n))))
         self.channel_btn.setText(tr("通道 {}", "Channels {}").format(len(self.channel_indices)))
 
-    def _toggle_channel(self, index: int, checked: bool) -> None:
+    def _toggle_channel(self, index: int, checked: bool, line: bool) -> None:
+        target = self.line_channels if line else self.bar_channels
         if checked:
-            self.channel_indices.add(index)
+            target.add(index)
         else:
-            self.channel_indices.discard(index)
+            target.discard(index)
         self.channel_btn.setText(tr("通道 {}", "Channels {}").format(len(self.channel_indices)))
-        self._rebuild_curves()
+        if line:
+            self._rebuild_curves()
+        else:
+            self._rebuild_legend()
+        self._update_bar_controls()
         self._update_count()
         self.changed.emit()
 
     def select_channels(self, indices) -> None:
-        n = len(self.channel_names)
-        self.channel_indices = {int(i) for i in indices if 0 <= int(i) < n}
+        selected = {int(i) for i in indices if 0 <= int(i) < MAX_CHANNELS}
+        added = selected - self.channel_indices
+        self.line_channels = (self.line_channels & selected) | added
+        self.bar_channels = (self.bar_channels & selected) | added
         self._rebuild_menu()
         self._rebuild_curves()
+        self._update_bar_controls()
         self._update_count()
         self.changed.emit()
 
@@ -1803,7 +2030,7 @@ class PlotPanel(FrostedCard):
             self.plot.removeItem(item)
         self.curves.clear()
         self.readout_items.clear()
-        for idx in sorted(self.channel_indices):
+        for idx in sorted(self.line_channels):
             if idx >= len(self.channel_names):
                 continue
             color = self.channel_colors[idx] if idx < len(self.channel_colors) else channel_color(idx)
@@ -1837,7 +2064,8 @@ class PlotPanel(FrostedCard):
             for idx, curve in self.curves.items():
                 name = self.channel_names[idx] if idx < len(self.channel_names) else tr("通道{}", "Channel {}").format(idx + 1)
                 self.legend.addItem(curve, name)
-            self.legend.setVisible(0 < len(self.curves) <= 8 and not self.readout.isChecked())
+            self.legend.setVisible(not self.bar_channels
+                                   and 0 < len(self.curves) <= 8 and not self.readout.isChecked())
         except Exception:
             pass
 
@@ -1855,47 +2083,57 @@ class PlotPanel(FrostedCard):
         data: np.ndarray,
         visible: list[bool],
         latest_ts: Optional[float] = None,
+        channel_rows=None,
     ) -> None:
         if ts is None or not ts.size or data is None:
             return
         last_t = float(ts[0, -1] if ts.ndim == 2 else ts[-1])
         antialias = ts.shape[-1] * len(self.curves) <= 4500
         for idx, curve in self.curves.items():
-            if idx >= data.shape[0] or idx >= len(visible) or not visible[idx]:
+            row = idx if channel_rows is None else channel_rows.get(idx, data.shape[0])
+            if row >= data.shape[0] or idx >= len(visible) or not visible[idx]:
                 curve.setVisible(False)
                 continue
             if self._display_ts is not ts or not curve.isVisible():
                 curve.setVisible(True)
-                curve.setData(ts[idx] if ts.ndim == 2 else ts, data[idx], connect="finite", antialias=antialias)
+                curve.setData(ts[row] if ts.ndim == 2 else ts, data[row], connect="finite", antialias=antialias)
+        data_changed = self._display_ts is not ts
         self._display_ts = ts
 
         marker_ts = last_t if latest_ts is None else float(latest_ts)
-        self.latest_line.setPos(marker_ts)
-        x0, x1 = self.plot.viewRange()[0]
-        self.latest_line.setVisible(x0 <= marker_ts <= x1)
-        if self.cursor_text.isVisible() and self._last_mouse_scene is not None:
-            self._on_mouse_moved(self._last_mouse_scene)
+        view = tuple(tuple(axis) for axis in self.plot.viewRange())
+        x0, x1 = view[0]
+        marker_visible = x0 <= marker_ts <= x1
+        if marker_visible and self.latest_line.value() != marker_ts:
+            self.latest_line.setPos(marker_ts)
+        if self.latest_line.isVisible() != marker_visible:
+            self.latest_line.setVisible(marker_visible)
+        if (data_changed or view != getattr(self, "_cursor_view", None)) and self.cursor_text.isVisible():
+            if self._last_mouse_scene is not None:
+                self._on_mouse_moved(self._last_mouse_scene)
+        self._cursor_view = view
 
         now = time.perf_counter()
         if self.readout.isChecked():
             if now - self._last_readout >= 0.2:
                 self._last_readout = now
-                self._update_readouts(last_t, data, visible)
+                self._update_readouts(last_t, data, visible, channel_rows)
         else:
             for item in self.readout_items.values():
                 item.setVisible(False)
 
-    def _update_readouts(self, last_t: float, data: np.ndarray, visible: list[bool]) -> None:
+    def _update_readouts(self, last_t: float, data: np.ndarray, visible: list[bool], channel_rows=None) -> None:
         x0, x1 = self.plot.viewRange()[0]
         y0, y1 = self.plot.viewRange()[1]
         x = x1 - (x1 - x0) * 0.004
-        indices = [i for i in sorted(self.curves) if i < min(len(visible), data.shape[0]) and visible[i]]
+        rows = channel_rows if channel_rows is not None else {i: i for i in range(data.shape[0])}
+        indices = [i for i in sorted(self.curves) if i in rows and i < len(visible) and visible[i]]
         spacing = (y1 - y0) / max(len(indices), self.plot.height() / 22, 1)
         for item in self.readout_items.values():
             item.hide()
         for slot, idx in enumerate(indices):
             item = self.readout_items[idx]
-            value = float(data[idx, -1])
+            value = float(data[rows[idx], -1])
             label = f"{value:.4g}" if math.isfinite(value) else "—"
             item.setText(f"{self.channel_names[idx]} {label}")
             item.setPos(x, y1 - spacing * (slot + 0.5))
@@ -1943,7 +2181,12 @@ class PlotPanel(FrostedCard):
         if reset_slider:
             self.time_slider.sync((0.0, 0.0), (0.0, 0.0))
         self.sample_lookup = None
+        self._bar_render_key = None
         self.bars.setOpts(x=[], height=[], brushes=[])
+        self.bar_bounds.setData([], [])
+        self.plot.getAxis("top").setTicks([])
+        for label in self.bar_labels:
+            label.hide()
         self._display_ts = None
         self.latest_line.setVisible(False)
         self._hide_crosshair()
@@ -1955,7 +2198,9 @@ class PlotPanel(FrostedCard):
     def to_dict(self) -> dict:
         return {
             "title": self.title(),
-            "view_mode": self.view_mode.currentData(),
+            "line_channels": sorted(self.line_channels),
+            "bar_channels": sorted(self.bar_channels),
+            "bar_center": self.bar_center.value(),
             "channels": sorted(int(i) for i in self.channel_indices),
             "auto_y": bool(self.auto_y.isChecked()),
             "follow": bool(self.follow.isChecked()),
@@ -2024,146 +2269,231 @@ class BottomResizeHandle(QtWidgets.QWidget):
                 painter.drawPoint(x, cy)
         painter.end()
 
+GUIDE = (
+    ("connection", "连接与采集", "Connection and capture",
+     "先选端口、波特率和协议，再点连接。列表默认只显示 USB，蓝牙和虚拟端口可通过「显示所有串口」查看。JustFloat 用于浮点帧，FireWater 用于 CSV 文本，RawData 用于查看字节。无设备时点「演示数据」。停止接收会丢弃这段时间的数据，冻结画面则继续接收和录制。",
+     "Select a port, bitrate and protocol, then Connect. Show all ports includes Bluetooth and virtual serial ports. Use JustFloat for floating-point frames, FireWater for CSV text, and RawData for bytes. Demo works without hardware. Stop receiving discards new input; Freeze keeps acquisition and recording running."),
+    ("navigation", "工作台与模板", "Workbenches and templates",
+     "顶部在波形工作台 INFINILOG 和 CAN 工作台 INFINICAN 间切换。「工作区工具」可同步当前页的时间轴、全部跟随、导出缓冲 CSV，以及保存或载入通道和工作区模板。模板可用于快速恢复常用布局。",
+     "Switch between INFINILOG and INFINICAN at the top. Workspace tools synchronizes the current tab, follows live in all plots, exports buffered CSV, and saves or loads channel and workspace templates."),
+    ("plots", "波形、柱形与时间导航", "Plots, bars and time navigation",
+     "点 + 新建工作区或图卡，双击工作区页签重命名。拖动图卡标题栏的拖柄可交换位置。下方输入时间窗长度，拖动滑条回看历史。重新开启跟随会保留时间窗宽度。在「通道」菜单分别勾选曲线和柱形，可同时显示曲线和视窗右端读数；上方为通道名，下方仍是时间。中线可设置柱形基准。右键波形可选择时间段并导出。",
+     "Use + for new workspaces and plots, double-click a tab to rename it, and drag plot grips to swap positions. Type a time span and drag the navigator to inspect history. Follow preserves span. The Channel menu selects lines and bars independently; bars show the right-edge sample; Baseline sets the bar origin. Right-click a plot to select and export a time range."),
+    ("channels", "通道数据", "Channel data",
+     "从右侧拖动通道名或数值到某张图，双击名称可编辑。点击小色块换色，勾选框控制全局显示。窄窗口用顶部「通道」打开右栏。清空采样会保留各图卡的通道选择。",
+     "Drag a channel name or value into a plot, double-click to rename, click a swatch to recolor, and use the checkbox for global visibility. On small windows, Channels opens the right panel. Clearing samples keeps selections."),
+    ("markers", "标记与定位", "Markers and navigation",
+     "默认 Ctrl+左键在波形中添加标记。左侧书签按钮可查看和删除标记，也可切换标记线或名称的显示。",
+     "Ctrl+click marks a plot time. The left bookmark panel lists markers and controls marker lines and labels."),
+    ("commands", "命令预设", "Command presets",
+     "左侧命令页保存常用发送命令，可将预设载入终端或直接发送。命令可分组，支持文本、十六进制和行尾设置。",
+     "Save and group frequent commands here, then load them into the terminal or send them directly. Presets support text, hex and line endings."),
+    ("terminal", "串口终端与 CSV", "Serial terminal and CSV",
+     "底部终端显示 RX、TX 和 AI TX，可切换文本或十六进制。发送前可选择行尾和转义。录制 CSV 会逐帧写盘，结束录制后完成文件。历史恢复和缓冲导出适用于已经采到的数据。",
+     "The terminal labels RX, TX and AI TX and supports text and hex. Set line endings or escapes before sending. CSV recording streams frames to disk and finalizes when stopped. Restore and export captured samples from history."),
+    ("ai_settings", "AI 接口与授权", "AI interface and permissions",
+     "在左侧 AI 设置开启本机接口，再复制请求示例。读取、配置接管和发送预设分别受控。",
+     "Start the local API from AI settings and copy a request example. Reading, control and preset sending have separate permissions."),
+    ("ai", "AI 活动与结果", "AI activity and results",
+     "底部 AI 活动可查看读取区间、命令参数、结果和分析摘要，也能复制 JSON。",
+     "AI activity shows read ranges, command parameters, results and analysis, and can copy JSON."),
+    ("can", "CAN 分析", "CAN analysis",
+     "在 INFINICAN 刷新设备、选择适配器并开始分析。可查看 CAN 或 CAN FD 的 ID、DLC、载荷和估算负载。默认沿用设备速率。设备被其他程序占用时，先释放再刷新。",
+     "Refresh devices in INFINICAN, select the adapter and start capture. Inspect IDs, DLC, payload and estimated load. The default is the adapter's current bitrate. Release the adapter from other tools before refreshing."),
+    ("settings", "使用说明与重看引导", "Help and replaying this guide",
+     "左下角设置可调整语言、主题、刷新率、吸附和快捷键。点左下角「?」打开使用说明，再点窗口底部「重新体验新手引导」。端口不可用时检查占用，崩溃后可在程序目录找 infinilog_crash.log。",
+     "Use the lower-left settings for language, themes, refresh, snap and shortcuts. Help reopens this guide. Check port ownership if unavailable. Look for infinilog_crash.log beside the executable after a crash."),
+)
+
+SHORTCUTS = (
+    ("marker", "标记最新采样", "Mark latest sample", "Ctrl+M"),
+    ("auto_y", "自动 Y 轴", "Auto Y", "Alt+Y"),
+    ("follow", "跟随最新", "Follow latest", "Alt+F"),
+    ("snap", "吸附波形", "Snap to waveform", "Alt+S"),
+    ("crosshair", "十字光标", "Crosshair", ""),
+    ("readout", "末端读数", "End readout", ""),
+    ("fit_btn", "自适应 Y 轴", "Fit Y axis", ""),
+    ("pause_btn", "冻结或恢复画面", "Freeze or resume plots", ""),
+    ("follow_all", "全部跟随最新", "Follow latest in all plots", ""),
+)
+MARKER_MODIFIERS = (
+    ("Ctrl", QtCore.Qt.KeyboardModifier.ControlModifier),
+    ("Shift", QtCore.Qt.KeyboardModifier.ShiftModifier),
+    ("Alt", QtCore.Qt.KeyboardModifier.AltModifier),
+    ("Disabled", None),
+)
+
+
 class HelpDialog(QtWidgets.QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle(tr("INFINILOG 使用说明"))
-        self.resize(840, 700)
-
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(6)
-
+        self.resize(880, 620)
+        layout = QtWidgets.QVBoxLayout(self)
+        body = QtWidgets.QHBoxLayout()
+        topics = QtWidgets.QListWidget()
+        topics.setMaximumWidth(235)
         browser = QtWidgets.QTextBrowser()
-        browser.setOpenExternalLinks(False)
-        browser.setStyleSheet(
-            "QTextBrowser { background:#0b1117; color:#d7e0e8; "
-            "border:1px solid #2a3a4b; padding:10px; }"
-        )
-        if is_english():
-            browser.setHtml("""
-                <h2>INFINILOG</h2>
-                <p>Select a port, baud rate and protocol, then click Connect. Demo data runs without hardware.</p>
-                <h3>Waveforms</h3><p>Drag a channel onto a plot to add it. Use the seconds menu to zoom
-                and the history slider to seek. Follow live moves to incoming samples at the current span.</p>
-                <h3>Capture</h3><p>Record CSV saves incoming frames until stopped. Export a historical range
-                from the plot context menu. Freeze display keeps capture running.</p>
-                <h3>Commands and AI reads</h3><p>Save and organize serial command presets in Commands.
-                Start the local API under AI reads and copy the request command to your local client.</p>
-            """)
+        body.addWidget(topics)
+        body.addWidget(browser, 1)
+        layout.addLayout(body, 1)
+        for _, zh, en, _, _ in GUIDE:
+            topics.addItem(tr(zh, en))
+
+        def show_topic(index):
+            if index < 0:
+                return
+            _, zh, en, body_zh, body_en = GUIDE[index]
+            import html
+            lines = [html.escape(line.strip()) for line in re.split(r"(?<=[。！？])|(?<=[.?!])\s+", tr(body_zh, body_en)) if line.strip()]
+            lines[0] = f"<strong>{lines[0]}</strong>"
+            browser.setHtml(f"<h1 style='color:#779fdf'>{html.escape(tr(zh, en))}</h1><ul>" +
+                            "".join(f"<li style='margin-bottom:12px'>{line}</li>" for line in lines) + "</ul>")
+
+        topics.currentRowChanged.connect(show_topic)
+        topics.setCurrentRow(0)
+        buttons = QtWidgets.QHBoxLayout()
+        replay = QtWidgets.QPushButton(tr("重新体验新手引导", "Replay getting started"))
+        replay.clicked.connect(self._replay)
+        buttons.addWidget(replay)
+        buttons.addStretch()
+        close = QtWidgets.QPushButton(tr("关闭", "Close"))
+        close.clicked.connect(self.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+    def _replay(self):
+        self.accept()
+        QtCore.QTimer.singleShot(0, self.parent()._show_tutorial)
+
+
+class WorkbenchGuide(QtWidgets.QWidget):
+    completed = QtCore.Signal(bool)
+
+    def __init__(self, main):
+        super().__init__(main.centralWidget())
+        self.main = main
+        self.step = 0
+        self.target = None
+        self.old_state = (main.workbench_tabs.currentIndex(), main.sidebar.currentIndex(),
+                          main.bottom_tabs.currentIndex(), main.channel_panel_override)
+        self.card = QtWidgets.QFrame(self)
+        self.card.setStyleSheet("QFrame { background:#202b3b; border:1px solid #779fdf; border-radius:8px; }"
+                                "QLabel { border:0; background:transparent; }")
+        layout = QtWidgets.QVBoxLayout(self.card)
+        self.heading = QtWidgets.QLabel()
+        self.heading.setStyleSheet("color:#a9caff;font-size:15pt;font-weight:600")
+        self.body = QtWidgets.QLabel()
+        self.body.setWordWrap(True)
+        layout.addWidget(self.heading)
+        layout.addWidget(self.body)
+        buttons = QtWidgets.QGridLayout()
+        self.no_repeat = QtWidgets.QCheckBox(tr("不再自动显示", "Do not show automatically"))
+        buttons.addWidget(self.no_repeat, 0, 0, 1, 3)
+        self.back = QtWidgets.QPushButton(tr("上一步", "Back"))
+        self.back.clicked.connect(lambda: self._move(-1))
+        buttons.addWidget(self.back, 1, 0)
+        skip = QtWidgets.QPushButton(tr("跳过", "Skip"))
+        skip.clicked.connect(lambda: self._finish(self.no_repeat.isChecked()))
+        buttons.addWidget(skip, 1, 1)
+        self.next_button = QtWidgets.QPushButton()
+        self.next_button.clicked.connect(lambda: self._move(1))
+        buttons.addWidget(self.next_button, 1, 2)
+        layout.addLayout(buttons)
+        self.parent().installEventFilter(self)
+        self._render()
+        self.show()
+        self.raise_()
+        self.next_button.setFocus()
+
+    def _finish(self, remember):
+        m = self.main
+        self.parent().removeEventFilter(self)
+        workbench, sidebar, bottom, override = self.old_state
+        m.workbench_tabs.setCurrentIndex(workbench)
+        m.sidebar.setCurrentIndex(sidebar)
+        m.bottom_tabs.setCurrentIndex(bottom)
+        m.channel_panel_override = override
+        m._update_channel_sidebar()
+        self.hide()
+        self.completed.emit(remember)
+        self.deleteLater()
+
+    def _move(self, delta):
+        if self.step + delta == len(GUIDE):
+            self._finish(True)
+        elif self.step + delta >= 0:
+            self.step += delta
+            self._render()
+
+    def _render(self):
+        region, title, en_title, zh, en = GUIDE[self.step]
+        m = self.main
+        # Preview the CAN page without activating a device scan.
+        with QtCore.QSignalBlocker(m.workbench_tabs):
+            m.workbench_tabs.setCurrentIndex(int(region == "can"))
+        m.center_pages.setCurrentIndex(int(region == "can"))
+        m.channel_panel_override = True if region == "channels" else self.old_state[3]
+        m._update_channel_sidebar()
+        sidebar_steps = {"connection": 0, "commands": 1, "markers": 2, "ai_settings": 3, "ai": 3}
+        if region in sidebar_steps:
+            m.sidebar.setCurrentIndex(sidebar_steps[region])
+        m.bottom_tabs.setCurrentIndex(int(region == "ai"))
+        self.target = {
+            "connection": m.left_scroll, "navigation": m.workbench_tabs, "plots": m.workspace_tabs,
+            "channels": m.right_sidebar, "markers": m.sidebar, "commands": m.sidebar,
+            "ai_settings": m.sidebar, "terminal": m.bottom_tabs,
+            "ai": m.bottom_tabs, "can": m.can_panel, "settings": m.help_btn,
+        }[region]
+        self.target.setAccessibleName(tr(title, en_title))
+        self.heading.setText(f"{self.step + 1}/{len(GUIDE)}  {tr(title, en_title)}")
+        self.body.setText(tr(zh, en))
+        self.back.setEnabled(self.step > 0)
+        self.next_button.setText(tr("完成", "Finish") if self.step + 1 == len(GUIDE) else tr("下一步", "Next"))
+        QtCore.QTimer.singleShot(0, self._reposition)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QtCore.QEvent.Type.Resize:
+            self._reposition()
+        return False
+
+    def _highlight(self):
+        if self.target is None:
+            return QtCore.QRect()
+        return QtCore.QRect(self.mapFromGlobal(self.target.mapToGlobal(QtCore.QPoint())),
+                            self.target.size()).adjusted(-3, -3, 3, 3).intersected(self.rect())
+
+    def _reposition(self):
+        self.setGeometry(self.parent().rect())
+        self.card.setFixedWidth(max(280, min(440, self.width() - 24)))
+        self.card.adjustSize()
+        target = self._highlight()
+        width, height = self.card.width(), self.card.height()
+        candidates = ((target.right() + 12, target.top()), (target.left() - width - 12, target.top()),
+                      (target.left(), target.bottom() + 12), (target.left(), target.top() - height - 12))
+        area = self.rect().adjusted(8, 8, -8, -8)
+        for x, y in candidates:
+            x = max(area.left(), min(x, area.right() - width))
+            y = max(area.top(), min(y, area.bottom() - height))
+            card = QtCore.QRect(x, y, width, height)
+            if not card.intersects(target):
+                break
         else:
-            browser.setHtml(
-            """
-            <style>
-              h2 { color:#7fd1ff; margin-top:18px; margin-bottom:6px; }
-              h3 { color:#ffd166; margin-top:12px; margin-bottom:4px; }
-              code { color:#9fe6a0; }
-              li { margin:4px 0; }
-              p { margin:6px 0; }
-            </style>
-            <h1 style="color:#e6edf3;">INFINILOG 使用说明</h1>
+            x = max(8, self.width() - width - 12)
+            y = max(8, self.height() - height - 12)
+        self.card.move(x, y)
+        self.update()
 
-            <h2>1. 连接</h2>
-            <ul>
-              <li>先关闭 Vofa+ 或其它占用串口的程序，再插无线 DAPLink 接收端。</li>
-              <li>端口选 <code>COMxx — USB 串行设备</code>，波特率按固件设置（CDC 往往忽略波特率），协议选 <code>JustFloat（浮点）</code>。</li>
-              <li>点“连接”。如果选到蓝牙串口，会先二次确认；错误端口只弹提示，不会闪退。</li>
-              <li>协议：JustFloat = <code>N×float32 + 00 00 80 7F</code>；FireWater = CSV 文本 + 换行；RawData = 只看原始字节。</li>
-            </ul>
-
-            <h2>2. 停止接收与冻结画面</h2>
-            <ul>
-              <li><b>停止接收</b>：串口保持连接，但不再写入波形/原始数据，停止期间的新数据丢弃；恢复后继续接收，时间轴会出现空档。</li>
-              <li>底部“原始数据”里的“停止接收”与左侧“停止接收”联动。</li>
-              <li><b>冻结画面</b>：只冻结画面刷新，后台仍继续接收。</li>
-              <li><b>清空</b>：删除当前波形和原始数据，会先确认；断开/重连不会自动清空历史。</li>
-            </ul>
-
-            <h2>3. 工作区与子窗口</h2>
-            <ul>
-              <li>点击波形区顶部的“+ 新建工作区”，可像浏览器标签页一样建立多个工作区。</li>
-              <li>每个工作区里有自己的若干子窗口；子窗口标题栏里的“+”会直接在它后面新建一个子窗口。</li>
-              <li>工作区标签可双击重命名，点 × 关闭；至少保留一个。</li>
-              <li>每个子窗口的“通道”菜单是可保持打开的多选复选框，连续勾选不会关掉；“全选/清空/前 4 路”是快捷操作。</li>
-              <li>子窗口标题可直接改；“×”关闭子窗口；“+”在它后面新建；“全屏”让该子窗口覆盖当前工作区，再点“分屏”还原。</li>
-              <li>子窗口之间的分隔条可以自由拖动，横向/纵向调整大小；最下方子窗口的底部边界也可拖动；</li>
-              <li>“设置 → 重置所有窗口大小”可一键恢复等分分屏；右键工作区标签也有同样选项。</li>
-              <li>从右侧通道行拖到任意子窗口，可以直接把该通道加入该子窗口。</li>
-              <li>每个窗口的标题、通道、自动 Y、跟随、末端读数、十字光标都会保存。</li>
-            </ul>
-
-            <h2>4. 缩放与平移</h2>
-            <ul>
-              <li>普通滚轮：X/Y 同时缩放；鼠标在 X 轴上只缩 X，在 Y 轴上只缩 Y。</li>
-              <li><b>Ctrl + 滚轮</b>：只缩放 X 轴。</li>
-              <li><b>Alt + 滚轮</b>：只缩放 Y 轴；手动缩放 Y 会自动关闭“自动 Y”，否则会被下一帧覆盖。</li>
-              <li>左键拖动绘图区：平移；默认自动取消“跟随最新”，可在设置里关闭。</li>
-              <li>坐标轴不响应拖动；右键拖动不缩放，右键只弹菜单。</li>
-              <li>拖动/改变 X 轴缩放是否取消“跟随最新”，可在设置中开关；Alt+滚轮只缩 Y，不影响跟随。</li>
-              <li>“自适应”只按当前窗口、当前 X 范围内的数据缩放 Y，不改 X，也不影响其它窗口。</li>
-              <li>右键菜单还有“查看全部 / X 轴 / Y 轴 / 鼠标模式 / 网格 / 导出图片”。</li>
-            </ul>
-
-            <h2>5. 十字光标与吸附</h2>
-            <ul>
-              <li>每个窗口勾选“十字光标”后，鼠标移动显示 X/Y 虚线，左下角显示当前时间和值。</li>
-              <li>左侧“吸附波形”开启后，可选“最近一点”或“X 轴全曲线”：
-                <br>最近一点：吸附到鼠标附近的数据点，显示“通道名 + 时间 + 值”；
-                <br>X 轴全曲线：显示光标垂直 X 线穿过的所有曲线读数。</li>
-              <li>“吸附范围”可在 4–60 px 之间调整；吸附关闭时不吸附。</li>
-              <li>每个子窗口有一条亮绿色竖线标出最新数据位置；只有最新数据在视野内才显示。</li>
-              <li>右键“显示/隐藏时间段选区”可打开横轴区间，拖动两端选择后，右键“缩放到时间段选区”放大该段。</li>
-              <li>底部秒数菜单调整 X 轴跨度。历史滑条按固定刻度定位，跟随最新会保留跨度。</li>
-              <li>顶部“设置”里可选“标签显示在吸附点旁边”或固定在左下角；吸附标签已加粗、加深色背景。</li>
-              <li>十字光标、标记线、末端读数不参与自动缩放，鼠标移动不会改变量程。</li>
-            </ul>
-
-            <h2>6. 标记 / 断点</h2>
-            <ul>
-              <li>左侧“标记”页 → “添加当前时间标记”，在最新时间点加一条竖线。</li>
-              <li>也可以在波形上右键 → “在此处添加标记…”，按点击位置加标记。</li>
-              <li>表格里可以改名称、单独显示/隐藏、删除；选中多行后点“删除选中标记”或按 Delete。</li>
-              <li>“显示标记”控制竖线，“显示名称”控制标签；“清除全部标记”不会删除波形历史。</li>
-              <li>标记会显示在所有波形窗口，并随配置保存。</li>
-            </ul>
-
-            <h2>7. 历史与时间戳</h2>
-            <ul>
-              <li>左侧“历史缓冲”可设 10–600 秒；取消“跟随最新”后，用滚轮/拖动回看更早数据。</li>
-              <li>“自适应”只缩 Y，不改变当前 X 范围。</li>
-              <li>断开/重连保留历史；JustFloat 连续两帧通道数一致才认可。新帧通道较少时，缺失列留空，已有历史保留。</li>
-              <li>固定采样设备可在左侧填写采样率。默认按主机接收批次估算波形时间；JustFloat 显示当前串口参数的理论吞吐。</li>
-              <li>用顶部“开始录制 CSV”选择路径，结束录制后自动保存；也可通过波形右键菜单导出时间段选区。</li>
-              <li>“清空”会把通道数重置为 1，之后按新数据重新识别。</li>
-              <li>底部“原始数据”勾选“时间戳”后，按接收批次显示 <code>[时:分:秒.毫秒]</code>，文本/十六进制都生效；时间戳与第一行数据同行，后续行对齐。</li>
-              <li>关闭程序时当前波形自动保存到 <code>infinilog_history.npz</code>，下次启动自动加载；点“清空”或“启动演示”会删除它。</li>
-              <li>“设置 → 历史持久化”可以关闭保存/加载；关闭后不会自动读写历史文件。</li>
-            </ul>
-
-            <h2>8. 配置</h2>
-            <ul>
-              <li>窗口布局、通道名、显示开关、历史缓冲、标记、吸附设置、协议、波特率、端口等自动保存到 <code>infinilog_config.json</code>。</li>
-              <li>顶部“设置”汇总时间窗、历史缓冲、吸附、标记、时间戳、历史持久化等通用选项。</li>
-              <li>下次启动自动恢复；删除该文件可恢复默认。</li>
-              <li>“启动演示”会清空当前历史并启动 18 路 1 kHz 演示，执行前会确认。</li>
-            </ul>
-
-            <h2>9. 常见问题</h2>
-            <ul>
-              <li>COM 口打不开：关闭 Vofa+/串口助手；换 USB 口；点 ↻ 刷新。</li>
-              <li>有数据但没波形：协议选错；看底部十六进制是否有字节。</li>
-              <li>程序异常：查看同目录 <code>infinilog_crash.log</code>。</li>
-            </ul>
-            """
-        )
-        lay.addWidget(browser, 1)
-
-        btn = QtWidgets.QPushButton(tr("关闭"))
-        btn.clicked.connect(self.accept)
-        row = QtWidgets.QHBoxLayout()
-        row.addStretch(1)
-        row.addWidget(btn)
-        lay.addLayout(row)
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        highlight = QtCore.QRectF(self._highlight())
+        mask = QtGui.QPainterPath()
+        mask.addRect(QtCore.QRectF(self.rect()))
+        mask.addRoundedRect(highlight, 6, 6)
+        painter.fillPath(mask, QtGui.QColor(12, 24, 42, 155))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#93b9fa"), 2))
+        painter.drawRoundedRect(highlight, 6, 6)
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -2281,18 +2611,8 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow(tr("窗口大小"), self.reset_sizes_btn)
 
         form = section(tr("CAN 分析", "CAN analysis"))
-        self.can_library = QtWidgets.QLineEdit(main.can_panel.library)
-        self.can_library.setPlaceholderText(main.can_panel.library_path() or "dm_device.dll")
-        choose_library = QtWidgets.QPushButton(tr("选择原生 DLL", "Choose native DLL"))
-
-        def choose_can_library():
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, filter="DLL (*.dll)")
-            if path:
-                self.can_library.setText(path)
-
-        choose_library.clicked.connect(choose_can_library)
-        form.addRow(tr("达妙原生运行库", "DM native runtime"), self.can_library)
-        form.addRow(choose_library)
+        form.addRow(QtWidgets.QLabel(tr("运行库由 INFINICAN 自动检测，可在该页一键安装。",
+                                       "INFINICAN detects its runtime and can install it from that page.")))
         self.can_override = QtWidgets.QCheckBox(tr("覆盖适配器速率", "Override adapter bit rates"))
         self.can_override.setChecked(main.can_panel.rate_override is not None)
         form.addRow(self.can_override)
@@ -2307,7 +2627,20 @@ class SettingsDialog(QtWidgets.QDialog):
             self.can_override.toggled.connect(rate.setEnabled)
             self.can_rates.append(rate)
             form.addRow(label, rate)
-        nav.setCurrentRow(nav.count() - 1 if section_name == "can" else 0)
+        can_page = nav.count() - 1
+        form = section(tr("快捷键", "Shortcuts"))
+        self.shortcut_fields = {}
+        for key, label, english, default in SHORTCUTS:
+            field = QtWidgets.QKeySequenceEdit(QtGui.QKeySequence(main.shortcut_keys.get(key, default)))
+            field.setMaximumSequenceLength(1)
+            self.shortcut_fields[key] = field
+            form.addRow(tr(label, english), field)
+        self.marker_modifier = QtWidgets.QComboBox()
+        for name, modifier in MARKER_MODIFIERS:
+            self.marker_modifier.addItem(tr("禁用", "Disabled") if modifier is None else name + tr("+左键", "+left click"), name)
+        self.marker_modifier.setCurrentIndex(max(0, self.marker_modifier.findData(main.marker_modifier)))
+        form.addRow(tr("点击波形添加标记", "Mark time with mouse"), self.marker_modifier)
+        nav.setCurrentRow(can_page if section_name == "can" else 0)
 
         row = QtWidgets.QHBoxLayout()
         row.addStretch(1)
@@ -2322,11 +2655,20 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _apply(self) -> None:
         m = self.main
-        can_path = self.can_library.text().strip()
+        keys = {key: field.keySequence().toString(QtGui.QKeySequence.SequenceFormat.PortableText)
+                for key, field in self.shortcut_fields.items()}
+        assigned = [key for key in keys.values() if key]
+        if len(assigned) != len(set(assigned)) or "Ctrl+Return" in assigned:
+            QtWidgets.QMessageBox.warning(self, tr("快捷键", "Shortcuts"),
+                                          tr("快捷键不能重复或占用 Ctrl+Return。", "Use unique shortcuts and leave Ctrl+Return available."))
+            return
+        m.shortcut_keys = keys
+        m.marker_modifier = self.marker_modifier.currentData()
+        m._install_shortcuts()
+
         can_rates = tuple(rate.value() for rate in self.can_rates) if self.can_override.isChecked() else None
-        if (can_path, can_rates) != (m.can_panel.library, m.can_panel.rate_override):
+        if can_rates != m.can_panel.rate_override:
             m.can_panel.stop()
-            m.can_panel.library = can_path
             m.can_panel.rate_override = can_rates
             m.can_panel.discover()
 
@@ -2393,7 +2735,21 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             stem = os.path.splitext(os.path.basename(self.config_path))[0]
             self.history_path = os.path.join(_HERE, f"{stem}_history.npz")
-        self.cfg = load_config(self.config_path)
+        self._config_error = ""
+        self._config_source_version = SCHEMA_VERSION
+        try:
+            self.cfg, self._config_source_version = read_settings(self.config_path)
+        except FileNotFoundError:
+            self.cfg = {}
+        except (OSError, ValueError) as exc:
+            self.cfg = {}
+            self._config_error = str(exc)
+        raw_shortcuts = self.cfg.get("shortcuts", {})
+        self.shortcut_keys = {key: value for key, value in raw_shortcuts.items() if isinstance(value, str)} if isinstance(raw_shortcuts, dict) else {}
+        self.marker_modifier = self.cfg.get("marker_modifier", "Ctrl")
+        self.tutorial_seen = bool(self.cfg.get("tutorial_seen", False))
+        self._shortcuts = []
+
         self.language = "en" if self.cfg.get("language") == "en" else "zh"
         set_language(self.language)
         self.setWindowTitle(tr("INFINILOG — 高性能串口示波器"))
@@ -2413,8 +2769,11 @@ class MainWindow(QtWidgets.QMainWindow):
         except (TypeError, ValueError):
             pass
         max_idx = 1
-        for p in self.cfg.get("panels", []) if isinstance(self.cfg.get("panels"), list) else []:
-            for x in p.get("channels", []) if isinstance(p, dict) else []:
+        panels = [*self.cfg.get("panels", []), *(panel for workspace in self.cfg.get("workspaces", [])
+                 if isinstance(workspace, dict) and isinstance(workspace.get("panels"), list)
+                 for panel in workspace["panels"])]
+        for p in panels:
+            for x in p.get("channels", []) if isinstance(p, dict) and isinstance(p.get("channels"), list) else []:
                 try:
                     max_idx = max(max_idx, int(x) + 1)
                 except (TypeError, ValueError):
@@ -2486,6 +2845,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_frames = 0
         self.fps = 0.0
         self._last_raw_update = 0.0
+        self._next_draw = 0.0
+        self._next_checkpoint = time.monotonic() + 15.0
+        self._checkpoint_thread = None
+        self._checkpoint_lock = threading.Lock()
+        self._checkpoint_generation = 0
+        self._checkpoint_ts = None
         self._tick_error = False
         self._closing = False
 
@@ -2556,6 +2921,9 @@ class MainWindow(QtWidgets.QMainWindow):
         tools_menu.addAction(tr("切换通道模板", "Load channel template"), lambda: self._template_file("channels", True))
         tools_menu.addAction(tr("导出工作区模板", "Export workspace template"), lambda: self._template_file("workspaces", False))
         tools_menu.addAction(tr("切换工作区模板", "Load workspace template"), lambda: self._template_file("workspaces", True))
+        tools_menu.addSeparator()
+        tools_menu.addAction(tr("导入完整配置…", "Import complete settings…"), self._import_settings)
+        tools_menu.addAction(tr("导出完整配置…", "Export complete settings…"), self._export_settings)
         tools_btn.setMenu(tools_menu)
         header.addWidget(tools_btn)
         self.update_task = None
@@ -2690,6 +3058,8 @@ class MainWindow(QtWidgets.QMainWindow):
         f1.setContentsMargins(8, 8, 8, 8)
 
         self.port_combo = QtWidgets.QComboBox()
+        self._remembered_port = str(self.cfg.get("port", ""))
+        self.port_combo.activated.connect(self._remember_selected_port)
         self.port_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.port_combo.setMinimumContentsLength(8)
         self.refresh_btn = QtWidgets.QPushButton("↻")
@@ -2918,12 +3288,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     "auto_y": True,
                     "follow": True,
                 }]
-            saved_ws = [{"name": tr("工作区 1", "Workspace 1"), "panels": saved}]
+            saved_ws = [{"name": tr("波形工作区 1", "Waveform workspace 1"), "panels": saved}]
         for ws_cfg in saved_ws:
             if isinstance(ws_cfg, dict):
                 self._create_workspace(ws_cfg)
         if not self.workspaces:
-            self._create_workspace({"name": tr("工作区 1", "Workspace 1"), "panels": []})
+            self._create_workspace({"name": tr("波形工作区 1", "Waveform workspace 1"), "panels": []})
         try:
             idx = int(self.cfg.get("current_workspace", 0))
         except (TypeError, ValueError):
@@ -2935,7 +3305,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return w
 
     def _create_workspace(self, ws_cfg: dict) -> dict:
-        name = str(ws_cfg.get("name") or tr("工作区 {}", "Workspace {}").format(len(self.workspaces) + 1))[:24]
+        name = str(ws_cfg.get("name") or tr("波形工作区 {}", "Waveform workspace {}").format(len(self.workspaces) + 1))[:24]
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -3010,10 +3380,20 @@ class MainWindow(QtWidgets.QMainWindow):
             crosshair=bool(cfg.get("crosshair", True)),
         )
         panel.apply_theme(self.theme == "studio")
-        panel.view_mode.setCurrentIndex(1 if cfg.get("view_mode") == "bar" else 0)
+        baseline = cfg.get("bar_center", 0)
+        if type(baseline) in (float, int) and -1e12 <= baseline <= 1e12:
+            panel.bar_center.setValue(baseline)
+        def restored(key, legacy_disabled):
+            saved = cfg.get(key)
+            if isinstance(saved, list):
+                return {i for i in saved if type(i) is int and 0 <= i < MAX_CHANNELS}
+            return set() if cfg.get("view_mode") == legacy_disabled else set(channels)
+
+        panel.line_channels = restored("line_channels", "bar")
+        panel.bar_channels = restored("bar_channels", "line")
         panel.swap_requested.connect(self._swap_panels)
         panel.plot.getViewBox().sigXRangeChanged.connect(lambda _view, span: self._sync_time_axis(panel, span))
-        panel.follow.toggled.connect(lambda _: self._sync_time_axis(panel, panel.plot.viewRange()[0]))
+        panel.follow.clicked.connect(lambda _: self._sync_time_axis(panel, panel.plot.viewRange()[0]))
         panel.set_channels(self.channel_count, self.channel_names, self._channel_colors(), self.channel_visible)
         panel.set_markers(
             [m for m in self.markers if m.get("visible", True)],
@@ -3025,6 +3405,7 @@ class MainWindow(QtWidgets.QMainWindow):
         panel.changed.connect(lambda p=panel: self._on_panel_changed(p))
         panel.close_requested.connect(lambda p=panel: self._remove_panel(p))
         panel.marker_requested.connect(self._add_marker_at)
+        panel.plot.viewport().installEventFilter(self)
         panel.plot.range_export_requested.connect(lambda: self._export_region(panel))
         panel.marker_delete_requested.connect(self._delete_marker_at)
         panel.maximize_requested.connect(lambda p=panel: self._toggle_maximize(p))
@@ -3046,39 +3427,50 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sync_x = enabled
         self._schedule_save()
         if enabled and self.panels:
-            panel = next((p for p in self.panels if p.view_mode.currentData() == "line"), None)
+            panel = next(iter(self.panels), None)
             if panel is not None:
                 self._sync_time_axis(panel, panel.plot.viewRange()[0])
 
     def _sync_time_axis(self, source, interval):
-        if (not self.sync_x or self._syncing_x or source not in self.panels
-                or source.view_mode.currentData() != "line"):
+        if (not self.sync_x or self._syncing_x or source not in self.panels):
+            return
+        start, end = interval
+        span = end - start
+        if not math.isfinite(span) or span <= 0:
             return
         self._syncing_x = True
         try:
             following = source.follow.isChecked()
             for panel in self.panels:
-                if panel.view_mode.currentData() != "line":
-                    continue
                 if panel is not source:
                     panel.follow.setChecked(following)
-                    panel.plot.setXRange(*interval, padding=0)
+                    panel.plot.setXRange(start, end, padding=0)
                 if following:
-                    panel.follow_width = interval[1] - interval[0]
+                    panel.follow_width = span
+        except Exception:
+            write_crash("Synchronizing X axes", sys.exc_info())
         finally:
             self._syncing_x = False
 
     def _follow_all(self):
-        for workspace in self.workspaces:
-            panels = [panel for panel in workspace["panels"] if panel.view_mode.currentData() == "line"]
-            if not panels:
-                continue
-            x0, x1 = panels[0].plot.viewRange()[0]
-            for panel in panels:
-                panel.follow.setChecked(True)
-                if self.sync_x:
-                    panel.follow_width = x1 - x0
-        self._update_plots_from_buffer()
+        previous = self._syncing_x
+        self._syncing_x = True
+        try:
+            for workspace in self.workspaces:
+                panels = workspace["panels"]
+                if not panels:
+                    continue
+                x0, x1 = panels[0].plot.viewRange()[0]
+                span = x1 - x0
+                for panel in panels:
+                    panel.follow.setChecked(True)
+                    if self.sync_x and math.isfinite(span) and span > 0:
+                        panel.follow_width = span
+            self._update_plots_from_buffer()
+        except Exception:
+            write_crash("Enabling Follow latest", sys.exc_info())
+        finally:
+            self._syncing_x = previous
 
     def _template_payload(self, kind):
         if kind == "channels":
@@ -3262,7 +3654,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._schedule_save()
 
     def _add_workspace(self) -> None:
-        ws = self._create_workspace({"name": tr("工作区 {}", "Workspace {}").format(len(self.workspaces) + 1), "panels": []})
+        ws = self._create_workspace({"name": tr("波形工作区 {}", "Waveform workspace {}").format(len(self.workspaces) + 1), "panels": []})
         self.workspace_tabs.blockSignals(True)
         self.workspace_tabs.setCurrentWidget(ws["page"])
         self.workspace_tabs.blockSignals(False)
@@ -3336,6 +3728,67 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_panel_changed(self, panel: PlotPanel) -> None:
         self._schedule_save()
 
+    def _show_tutorial(self):
+        if getattr(self, "workbench_guide", None) is not None:
+            return
+        self.workbench_guide = WorkbenchGuide(self)
+        self.workbench_guide.completed.connect(self._finish_tutorial)
+
+    def _finish_tutorial(self, remember):
+        self.workbench_guide = None
+        if remember:
+            self.tutorial_seen = True
+            self._schedule_save()
+
+    def _install_shortcuts(self):
+        for shortcut in self._shortcuts:
+            shortcut.setEnabled(False)
+            shortcut.deleteLater()
+        self._shortcuts.clear()
+        for key, _, _, default in SHORTCUTS:
+            sequence = QtGui.QKeySequence(self.shortcut_keys.get(key, default))
+            if not sequence.isEmpty():
+                shortcut = QtGui.QShortcut(sequence, self)
+                shortcut.activated.connect(lambda action=key: self._plot_shortcut(action))
+                self._shortcuts.append(shortcut)
+
+    def _plot_shortcut(self, action):
+        if self.workbench_tabs.currentIndex() != 0:
+            return
+        if action == "snap":
+            self.snap_cb.toggle()
+            return
+        if action == "follow_all":
+            self._follow_all()
+            return
+        if action == "pause_btn":
+            self.pause_btn.click()
+            return
+        if action == "marker":
+            latest = self.buffer.latest_ts()
+            if latest is not None:
+                self._add_marker_at(latest, prompt=False)
+            return
+        panels = [panel for panel in self.panels if panel.isVisible() and getattr(panel, action).isEnabled()]
+        pos = QtGui.QCursor.pos()
+        target = next((panel for panel in panels if panel.rect().contains(panel.mapFromGlobal(pos))), None)
+        if target is not None or panels:
+            getattr(target or panels[0], action).click()
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QtCore.QEvent.Type.MouseButtonPress
+                and event.button() == QtCore.Qt.MouseButton.LeftButton):
+            modifier = dict(MARKER_MODIFIERS).get(self.marker_modifier)
+            if modifier is not None and event.modifiers() == modifier:
+                for panel in self.panels:
+                    if panel.plot.viewport() is watched:
+                        view = panel.plot.getViewBox()
+                        scene = panel.plot.mapToScene(event.position().toPoint())
+                        if view.sceneBoundingRect().contains(scene):
+                            self._add_marker_at(view.mapSceneToView(scene).x(), prompt=False)
+                            return True
+        return super().eventFilter(watched, event)
+
     def _show_help(self) -> None:
         HelpDialog(self).exec()
 
@@ -3384,7 +3837,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._add_marker_at(t)
 
-    def _add_marker_at(self, t: float) -> None:
+    def _add_marker_at(self, t: float, *, prompt=True) -> None:
         try:
             t = float(t)
         except (TypeError, ValueError):
@@ -3392,15 +3845,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if not math.isfinite(t):
             return
         default = tr("标记 {}", "Marker {}").format(len(self.markers) + 1)
-        text, ok = QtWidgets.QInputDialog.getText(
-            self,
-            tr("添加标记"),
-            tr("标记名称（可留空）", "Marker name (optional)"),
-            QtWidgets.QLineEdit.EchoMode.Normal,
-            default,
-        )
-        if not ok:
-            return
+        text = default
+        if prompt:
+            text, ok = QtWidgets.QInputDialog.getText(self, tr("添加标记"),
+                tr("标记名称（可留空）", "Marker name (optional)"), QtWidgets.QLineEdit.EchoMode.Normal, default)
+            if not ok:
+                return
         self.markers.append({"t": t, "label": str(text).strip()[:40], "visible": True})
         self.markers.sort(key=lambda m: float(m.get("t", 0.0)))
         self._refresh_markers()
@@ -3539,11 +3989,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _rebuild_channel_rows(self, count: int) -> None:
         count = max(1, min(int(count), MAX_CHANNELS))
-        for row in self.rows:
-            row.setParent(None)
+        for row in self.rows[count:]:
+            self.channel_layout.removeWidget(row)
+            row.hide()
             row.deleteLater()
-        self.rows.clear()
-        for i in range(count):
+        del self.rows[count:]
+        for i, row in enumerate(self.rows):
+            if row.edit.isReadOnly():
+                row.set_name(self.channel_names[i])
+            row.color = self.channel_palette[i]
+            with QtCore.QSignalBlocker(row.check):
+                row.check.setChecked(self.channel_visible[i])
+            row.set_visible_style(self.channel_visible[i])
+        for i in range(len(self.rows), count):
             row = ChannelRow(i, self.channel_palette[i], self.channel_names[i], self.channel_visible[i])
             row.set_visible_style(self.channel_visible[i])
             row.renamed.connect(self._on_rename)
@@ -3597,6 +4055,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rbar.addWidget(self.raw_info)
         rv.addLayout(rbar)
 
+        self._raw_display_key = None
         self.raw_edit = QtWidgets.QPlainTextEdit()
         self.raw_edit.setReadOnly(True)
         self.raw_edit.setMinimumHeight(40)
@@ -4134,17 +4593,19 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             ports = []
         if not self.all_ports.isChecked():
-            ports = [port for port in ports if port.vid is not None and port.pid is not None]
+            ports = [port for port in ports if port.device == self._remembered_port
+                     or (port.vid is not None and port.pid is not None)]
         for p in ports:
             desc = p.description or ""
             if (p.vid, p.pid) == (0x34B7, 0x6877):
                 desc = "DM USB2FDCAN"
             desc = re.sub(r"\s*\(" + re.escape(p.device) + r"\)$", "", desc, flags=re.IGNORECASE)
             self.port_combo.addItem(f"{p.device} — {desc}" if desc else p.device, p.device)
-        if current:
-            idx = self.port_combo.findData(current)
-            if idx >= 0:
-                self.port_combo.setCurrentIndex(idx)
+        idx = self.port_combo.findData(current) if current else -1
+        if idx < 0 and self._remembered_port:
+            self._select_port(self._remembered_port)
+        elif idx >= 0:
+            self.port_combo.setCurrentIndex(idx)
         elif self.port_combo.count():
             preferred = 0
             for i in range(self.port_combo.count()):
@@ -4158,9 +4619,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.port_combo.blockSignals(False)
         self._update_port_state()
 
+    def _remember_selected_port(self, _index):
+        self._remembered_port = self.port_combo.currentData() or ""
+        self._schedule_save()
+
     def _select_port(self, port: str) -> None:
         if not port:
             return
+        self._remembered_port = port
         idx = self.port_combo.findData(port)
         if idx < 0:
             self.port_combo.addItem(port, port)
@@ -4429,6 +4895,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 pass
         self._collect_terminal_tx(w)
         self._finish_recording()
+        if w is not None and not self._closing:
+            self._checkpoint_history()
         self._update_port_state()
         if self.buffer.count > 0 or self.raw_total > 0:
             self.state_label.setText(tr("已断开 · 历史保留"))
@@ -4625,12 +5093,22 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.read_api is not None:
             self.read_api.raw_segments = ()
         self.raw_total = 0
+        self._raw_display_key = None
         self.raw_edit.clear()
         self.raw_info.setText("0 B")
 
     def _update_raw_view(self) -> None:
         if not self.raw_segments and not self.terminal_tx:
             return
+        mode = self.raw_mode.currentData()
+        timestamps = self.raw_ts.isChecked()
+        last_rx = self.raw_segments[-1] if self.raw_segments else None
+        last_tx = self.terminal_tx[-1] if self.terminal_tx else None
+        previous = self._raw_display_key
+        if (previous is not None and previous[0] is last_rx and previous[1] is last_tx
+                and previous[2:] == (mode, timestamps, self.raw_total)):
+            return
+        self._raw_display_key = (last_rx, last_tx, mode, timestamps, self.raw_total)
         received = ((ts, "RX", data) for ts, data in reversed(self.raw_segments))
         batches = merge(received, reversed(self.terminal_tx), key=lambda batch: batch[0], reverse=True)
         selected = []
@@ -4643,9 +5121,9 @@ class MainWindow(QtWidgets.QMainWindow):
         parts = []
         for ts, direction, chunk in reversed(selected):
             prefix = f"[{direction}] "
-            if self.raw_ts.isChecked():
+            if timestamps:
                 prefix = time.strftime("[%H:%M:%S]", time.localtime(ts)) + " " + prefix
-            if self.raw_mode.currentData() == "HEX":
+            if mode == "HEX":
                 lines = [chunk[i:i + 16].hex(" ").upper() for i in range(0, len(chunk), 16)]
                 parts.append(prefix + ("\n" + " " * len(prefix)).join(lines))
             else:
@@ -4789,18 +5267,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------------------------------------------------------------- tick
     def _tick(self) -> None:
-        self._poll_csv()
         try:
+            self._poll_csv()
             self._tick_impl()
+            self._tick_error = False
         except Exception:
             if not self._tick_error:
                 self._tick_error = True
-                try:
-                    with open(CRASH_LOG, "a", encoding="utf-8") as f:
-                        f.write(time.strftime("\n[%Y-%m-%d %H:%M:%S] 绘图更新异常\n"))
-                        traceback.print_exc(file=f)
-                except Exception:
-                    pass
+                write_crash("Plot refresh", sys.exc_info())
                 self.statusBar().showMessage(tr("绘图更新异常，已记录到 infinilog_crash.log", "Plot update failed. See infinilog_crash.log."), 5000)
 
     def _reset_follow_widths(self) -> None:
@@ -4829,12 +5303,13 @@ class MainWindow(QtWidgets.QMainWindow):
         window = float(self.window_spin.value())
         history = float(self.history_spin.value())
         snapshots = {}
+        channels = tuple(sorted({i for panel in self.panels if panel.isVisible()
+                                 for i in panel.line_channels if i < len(last_values) and self.channel_visible[i]}))
+        rows = {channel: i for i, channel in enumerate(channels)}
         for panel in self.panels:
             if not panel.isVisible():
                 continue
-            if panel.view_mode.currentData() == "bar":
-                panel.update_bars(last_values, self.channel_visible)
-                continue
+            panel._update_bar_controls(self.channel_visible)
             bounds = (last_ts - history, last_ts)
             if panel.follow.isChecked():
                 t1 = last_ts
@@ -4844,29 +5319,43 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 x0, x1 = panel.plot.viewRange()[0]
                 panel.time_slider.sync(bounds, (x0, x1), oldest_ts)
-                t1 = min(max(float(x1), 0.0), last_ts)
+                t1 = min(float(x1), last_ts)
                 t0 = float(x0)
-                if t1 <= t0:
+                if t1 < t0:
                     panel.clear_data(reset_slider=False)
                     continue
             viewport = panel.plot.viewport()
-            max_points = max(600, min(12000, round(viewport.width() * viewport.devicePixelRatioF() * 3)))
+            pixels = round(viewport.width() * viewport.devicePixelRatioF())
+            plotted_channels = sum(i in rows for i in panel.line_channels)
+            point_budget = max(240, 12000 // max(1, plotted_channels))
+            max_points = max(240, min(point_budget, 128 * max(1, pixels * 3 // 128)))
             t0 = max(t0, oldest_ts)
-            key = (t0, t1, max_points, last_values.size)
+            key = (t0, t1, max_points, channels)
             if key not in snapshots:
                 if key in self.plot_snapshots:
                     snapshots[key] = self.plot_snapshots[key]
                 else:
-                    ts, data = self.buffer.snapshot_range(t0, t1)
-                    snapshots[key] = peak_samples(ts, data, max_points) if ts is not None else None
+                    if channels:
+                        ts, data = self.buffer.snapshot_range(t0, t1, channels=channels)
+                        snapshots[key] = peak_samples(ts, data, max_points) if ts is not None else None
+                    else:
+                        snapshots[key] = None
             snapshot = snapshots[key]
             panel.sample_lookup = (
                 lambda x, start=t0, end=t1: self.buffer.nearest_sample(x, start, end)
             ) if panel.snap_enabled and panel.snap_mode == "all" else None
             if snapshot is not None:
-                panel.update_data(*snapshot, self.channel_visible, latest_ts=last_ts)
-            else:
+                panel.update_data(*snapshot, self.channel_visible, latest_ts=last_ts, channel_rows=rows)
+            if panel.bar_channels:
+                sample = self.buffer.nearest_sample(t1, t0, t1) if t1 != last_ts else (last_ts, last_values)
+                values = sample[1] if sample is not None else None
+                if values is not None:
+                    panel.update_bars(values, self.channel_visible, tuple(panel.plot.viewRange()[0]))
+                elif snapshot is None and (panel._display_ts is not None or panel._bar_render_key is not None):
+                    panel.clear_data(reset_slider=False)
+            elif snapshot is None and panel._display_ts is not None:
                 panel.clear_data(reset_slider=False)
+            panel.update_auto_y()
             panel.time_slider.sync(bounds, tuple(panel.plot.viewRange()[0]), oldest_ts)
         self.plot_snapshots = snapshots
         if last_values is not None:
@@ -4938,30 +5427,80 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._last_raw_update = now
                 if getattr(self, "raw_page", None) is not None and self.raw_page.isVisible():
                     self._update_raw_view()
-        self._update_plots_from_buffer()
+        if now >= self._next_checkpoint:
+            self._next_checkpoint = now + 15.0
+            self._checkpoint_history()
+        if now >= self._next_draw:
+            started = time.perf_counter()
+            self._update_plots_from_buffer()
+            finished = time.perf_counter()
+            # Leave a turn for the event loop after expensive view updates.
+            self._next_draw = finished + min(0.12, (finished - started) * 0.75)
 
     # ------------------------------------------------------------- config
     def _load_history_file(self) -> None:
         if not self.save_history_enabled:
             return
-        if not os.path.isfile(self.history_path):
+        candidates = [path for path in (self.history_path, self.history_path + ".recovery.npz",
+                                       self.history_path + ".bak.npz") if os.path.isfile(path)]
+        for path in sorted(candidates, key=os.path.getmtime, reverse=True):
+            try:
+                with np.load(path, allow_pickle=False) as archive:
+                    ts, data = archive["ts"], archive["data"]
+                if ts.ndim != 1 or data.ndim != 2 or not len(ts) or data.shape[1] != len(ts):
+                    continue
+                ch = min(data.shape[0], MAX_CHANNELS)
+                if not ch:
+                    continue
+                self.channel_count = max(ch, self.channel_count)
+                self.buffer.reset(self.channel_count)
+                self.buffer.load(ts, data)
+                self._history_loaded = True
+                return
+            except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+                continue
+
+    def _checkpoint_history(self):
+        if not self.save_history_enabled or self._skip_history_on_close:
             return
-        try:
-            with np.load(self.history_path, allow_pickle=False) as z:
-                ts = z["ts"]
-                data = z["data"]
-            if ts.ndim != 1 or data.ndim != 2 or not len(ts) or data.shape[1] != len(ts):
-                return
-            ch = min(int(data.shape[0]), MAX_CHANNELS)
-            if ch < 1:
-                return
-            if ch > self.channel_count:
-                self.channel_count = ch
-            self.buffer.reset(self.channel_count)
-            self.buffer.load(ts, data)
-            self._history_loaded = self.buffer.count > 0
-        except Exception:
-            self._history_loaded = False
+        if self._checkpoint_thread is not None and self._checkpoint_thread.is_alive():
+            return
+        latest = self.buffer.latest_ts()
+        if latest is None or latest == self._checkpoint_ts:
+            return
+        self._checkpoint_ts = latest
+        generation = self._checkpoint_generation
+        path = self.history_path + ".recovery.npz"
+
+        def checkpoint():
+            try:
+                timestamps, frames = self.buffer.export()
+                if timestamps is None:
+                    return
+                self._write_history_temp(path + ".tmp.npz", timestamps, frames)
+                with self._checkpoint_lock:
+                    if generation == self._checkpoint_generation:
+                        os.replace(path + ".tmp.npz", path)
+            except Exception:
+                with self._checkpoint_lock:
+                    if generation == self._checkpoint_generation:
+                        self._checkpoint_ts = None
+                write_crash("History checkpoint", sys.exc_info())
+            finally:
+                try:
+                    Path(path + ".tmp.npz").unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        self._checkpoint_thread = threading.Thread(target=checkpoint, daemon=True, name="history-checkpoint")
+        self._checkpoint_thread.start()
+
+    @staticmethod
+    def _write_history_temp(path, timestamps, frames):
+        with open(path, "wb") as stream:
+            np.savez(stream, ts=timestamps, data=frames)
+            stream.flush()
+            os.fsync(stream.fileno())
 
     def _save_history(self) -> bool:
         if not self.save_history_enabled or self._skip_history_on_close:
@@ -4976,7 +5515,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 except Exception:
                     pass
             tmp = self.history_path + ".tmp.npz"
-            np.savez(tmp, ts=ts, data=data)
+            self._write_history_temp(tmp, ts, data)
             os.replace(tmp, self.history_path)
         except Exception as exc:
             self.statusBar().showMessage(tr("保存历史失败。{}", "Could not save history. {}").format(exc), 5000)
@@ -4984,6 +5523,10 @@ class MainWindow(QtWidgets.QMainWindow):
         return True
 
     def _remove_history_file(self) -> None:
+        with self._checkpoint_lock:
+            self._checkpoint_generation += 1
+            self._checkpoint_ts = None
+            Path(self.history_path + ".recovery.npz").unlink(missing_ok=True)
         for path in (self.history_path, self.history_path + ".bak.npz"):
             try:
                 if os.path.isfile(path):
@@ -4994,9 +5537,13 @@ class MainWindow(QtWidgets.QMainWindow):
     def _schedule_save(self) -> None:
         self._save_timer.start(400)
 
-    def _save_now(self) -> bool:
+    def _settings_snapshot(self):
         data = {
-            "version": 1,
+            **self.cfg,
+            "version": SCHEMA_VERSION,
+            "tutorial_seen": self.tutorial_seen,
+            "shortcuts": self.shortcut_keys,
+            "marker_modifier": self.marker_modifier,
             "theme": self.theme,
             "language": self.language,
             "ui_zoom": self.ui_zoom,
@@ -5036,8 +5583,57 @@ class MainWindow(QtWidgets.QMainWindow):
             "can_library": self.can_panel.library,
             "can_rates": self.can_panel.rate_override,
         }
+        return data
+
+    def _export_settings(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, tr("导出完整配置", "Export complete settings"),
+                                                       "infinilog-settings.json", "JSON (*.json)")
+        if path:
+            try:
+                write_settings(path, self._settings_snapshot())
+            except (OSError, ValueError) as exc:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, str(exc))
+
+    def _import_settings(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, tr("导入完整配置", "Import complete settings"),
+                                                       "", "JSON (*.json)")
+        if not path:
+            return
         try:
-            write_config(self.config_path, data)
+            data, _ = read_settings(path)
+            if not any(key in data for key in ("baud", "workspaces", "panels", "channel_names", "theme")):
+                raise ValueError(tr("未识别到完整配置", "This is not a complete settings profile"))
+            if self.worker is not None or self.csv_job is not None:
+                raise ValueError(tr("请先断开采集并结束 CSV 录制", "Disconnect and finish recording before importing"))
+            if not self._config_error and not self._save_now():
+                raise OSError(tr("当前配置备份失败", "Could not back up current settings"))
+            if not self._save_history():
+                raise OSError(tr("历史保存失败", "Could not save history"))
+            source = Path(self.config_path)
+            if source.is_file():
+                stamp = time.time_ns()
+                shutil.copy2(source, source.with_name(f"{source.stem}.pre-import-{stamp}{source.suffix}"))
+            write_settings(source, data)
+        except (OSError, ValueError) as exc:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, str(exc))
+            return
+        self._pending_settings_restart = True
+        QtWidgets.QApplication.instance().exit(23)
+
+    def _save_now(self) -> bool:
+        if getattr(self, "_pending_settings_restart", False):
+            return True
+        if self._config_error:
+            self.statusBar().showMessage(tr("配置文件无法读取，原文件已保留。", "Settings could not be read. Original file kept.")
+                                         + " " + self._config_error, 7000)
+            return False
+        try:
+            if self._config_source_version < SCHEMA_VERSION and Path(self.config_path).is_file():
+                backup = Path(self.config_path + f".v{self._config_source_version}.bak")
+                if not backup.exists():
+                    shutil.copy2(self.config_path, backup)
+            write_settings(self.config_path, self._settings_snapshot())
+            self._config_source_version = SCHEMA_VERSION
         except Exception as exc:
             self.statusBar().showMessage(tr("保存配置失败。{}", "Could not save settings. {}").format(exc), 3000)
             return False
@@ -5060,6 +5656,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.csv_job is not None:
             self.csv_job.join()
             self._poll_csv()
+        if self._checkpoint_thread is not None:
+            self._checkpoint_thread.join()
         history_saved = self._save_history()
         config_saved = self._save_now()
         try:
@@ -5152,6 +5750,15 @@ class MainWindow(QtWidgets.QMainWindow):
 # ----------------------------------------------------------------------------
 # 入口
 # ----------------------------------------------------------------------------
+def write_crash(context, info):
+    try:
+        with open(CRASH_LOG, "a", encoding="utf-8") as stream:
+            stream.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] INFINILOG {VERSION} · {context}\n")
+            traceback.print_exception(*info, file=stream)
+    except OSError:
+        pass
+
+
 def main() -> int:
     if sys.argv[1:2] == ["--can-native-helper"]:
         from dm_can_native import run_helper
@@ -5173,18 +5780,23 @@ def main() -> int:
 
     def excepthook(exc_type, exc, tb) -> None:
         text = "".join(traceback.format_exception(exc_type, exc, tb))
-        try:
-            with open(CRASH_LOG, "a", encoding="utf-8") as f:
-                f.write(time.strftime("\n[%Y-%m-%d %H:%M:%S] 未处理异常\n"))
-                f.write(text)
-        except Exception:
-            pass
+        write_crash("Unhandled exception", (exc_type, exc, tb))
         try:
             QtWidgets.QMessageBox.critical(None, tr("程序错误"), "发生未处理错误，详情见 infinilog_crash.log\n\n" + text[-1200:])
         except Exception:
             sys.__excepthook__(exc_type, exc, tb)
 
     sys.excepthook = excepthook
+    threading.excepthook = lambda args: write_crash(
+        f"Thread {args.thread.name if args.thread else '?'}", (args.exc_type, args.exc_value, args.exc_traceback)
+    )
+    try:
+        fault_stream = open(CRASH_LOG, "a", encoding="utf-8")
+        fault_stream.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] INFINILOG {VERSION} session\n")
+        fault_stream.flush()
+        faulthandler.enable(fault_stream, all_threads=True)
+    except OSError:
+        fault_stream = None
 
     win = MainWindow(config_path=args.config)
     if args.demo:
@@ -5192,6 +5804,9 @@ def main() -> int:
         win._skip_history_on_close = True
     app.aboutToQuit.connect(win._begin_close)
     win.show()
+    win._install_shortcuts()
+    if not (args.demo or args.screenshot or args.port or win.tutorial_seen):
+        QtCore.QTimer.singleShot(0, win._show_tutorial)
     if args.port:
         win._select_port(args.port)
     if args.baud:
@@ -5214,7 +5829,23 @@ def main() -> int:
 
         QtCore.QTimer.singleShot(3500, grab)
 
-    return app.exec()
+    try:
+        result = app.exec()
+        while result == 23 and getattr(win, "_pending_settings_restart", False):
+            config_path = win.config_path
+            win._begin_close()
+            app.aboutToQuit.disconnect(win._begin_close)
+            win.close()
+            win = MainWindow(config_path=config_path)
+            app.aboutToQuit.connect(win._begin_close)
+            win.show()
+            win._install_shortcuts()
+            result = app.exec()
+        return result
+    finally:
+        if fault_stream is not None:
+            faulthandler.disable()
+            fault_stream.close()
 
 
 if __name__ == "__main__":

@@ -66,10 +66,9 @@ class V12Tests(unittest.TestCase):
         ordering = [first.readout_items[i].pos() for i in (0, 1)]
         first._update_readouts(2, data, window.channel_visible)
         self.assertEqual(ordering, [first.readout_items[i].pos() for i in (0, 1)])
-        first.view_mode.setCurrentIndex(1)
-        first.update_bars(data[:, -1], window.channel_visible)
+        first.bar_channels = set(first.channel_indices)
+        first.update_bars(data[:, -1], window.channel_visible, (-0.5, 1.5))
         self.assertEqual(first.bars.opts["height"], [2.0, 1.0])
-        first.view_mode.setCurrentIndex(0)
         window.sync_action.setChecked(True)
         first.set_time_view(0, 2)
         self.assertEqual(first.plot.viewRange()[0], second.plot.viewRange()[0])
@@ -101,6 +100,7 @@ class V12Tests(unittest.TestCase):
         history_path = Path(window.history_path)
         self.addCleanup(history_path.unlink, missing_ok=True)
         self.addCleanup(Path(str(history_path) + ".bak.npz").unlink, missing_ok=True)
+        self.addCleanup(Path(str(history_path) + ".recovery.npz").unlink, missing_ok=True)
         window.save_history_enabled = True
         window.buffer.load(np.array([5.0, 6.0]), np.ones((18, 2)))
         config_path, settings = window.config_path, window.qsettings
@@ -184,6 +184,144 @@ class V12Tests(unittest.TestCase):
             self.assertEqual(window.port_combo.currentData(), "COM3")
             window.all_ports.setChecked(True)
             self.assertEqual(window.port_combo.count(), 2)
+
+    def test_v13_chart_slots_and_follow(self):
+        window = self.window
+        first, second = window.panels[:2]
+        window._rebuild_channels(18)
+        first.select_channels([1, 8])
+        first.bar_channels = set(first.channel_indices)
+        first.bar_center.setValue(3.5)
+        values = np.zeros(18)
+        values[1], values[8] = -1, 7
+        first.update_bars(values, window.channel_visible, (-0.5, 1.5))
+        self.assertEqual(first.bars.opts["x"], [0, 1])
+        self.assertEqual(first.bars.opts["height"], [-4.5, 3.5])
+        self.assertEqual(first.to_dict()["bar_center"], 3.5)
+        self.assertEqual(first.bar_labels[1].pos().x(), 1)
+        window.sync_action.setChecked(True)
+        first.time_scale.setValue(1.375)
+        second.follow.click()
+        window._follow_all()
+        self.assertTrue(first.follow.isChecked() and second.follow.isChecked())
+        self.assertAlmostEqual(first.follow_width, second.follow_width)
+
+    def test_v13_follow_repeatedly_and_log_failure(self):
+        window = self.window
+        first, second = window.panels[:2]
+        window.buffer.load(np.array([1.0, 2.0, 3.0]), np.ones((18, 3)))
+        window.sync_action.setChecked(True)
+        first.set_time_view(1.0, 2.0)
+        for _ in range(20):
+            first.follow.click()
+            window._tick()
+            self.assertEqual(first.follow.isChecked(), second.follow.isChecked())
+            self.assertTrue(np.all(np.isfinite(first.plot.viewRange()[0])))
+        log = self.directory / "fault.log"
+        with patch("infinilog.CRASH_LOG", str(log)), patch.object(
+            window, "_tick_impl", side_effect=RuntimeError("simulated refresh error")
+        ):
+            window._tick()
+        self.assertIn("simulated refresh error", log.read_text(encoding="utf-8"))
+        self.assertIn("Plot refresh", log.read_text(encoding="utf-8"))
+
+    def test_mixed_bars_use_latest_sample_at_window_edge(self):
+        window = self.window
+        first = window.panels[0]
+        window._rebuild_channels(18)
+        first.select_channels([0, 2])
+        from PySide6.QtWidgets import QCheckBox
+        line, bars = first.menu_actions[2].defaultWidget().findChildren(QCheckBox)
+        self.assertTrue(line.isChecked() and bars.isChecked())
+        line.click()
+        self.assertFalse(first.fit_btn.icon().isNull())
+        self.assertFalse(first.max_btn.icon().isNull())
+        self.assertNotIn(2, first.line_channels)
+        self.assertIn(2, first.bar_channels)
+        data = np.zeros((18, 4))
+        data[0], data[2] = [1, 3, 10, 20], [2, 4, 11, 21]
+        window.buffer.load(np.array([1., 2., 3., 4.]), data)
+        first.set_time_view(0.5, 2.8)
+        window._update_plots_from_buffer()
+        self.assertEqual(first.bars.opts["height"], [3, 4])
+        self.assertTrue(first.curves[0].isVisible())
+        self.assertAlmostEqual(first.plot.viewRange()[0][1], 2.8)
+        first.set_time_view(1., 3.1)
+        window._update_plots_from_buffer()
+        self.assertEqual(first.bars.opts["height"], [10, 11])
+        self.assertEqual(first.to_dict()["line_channels"], [0])
+        self.assertEqual(first.to_dict()["bar_channels"], [0, 2])
+
+    def test_batch_capture_and_checkpoint_recovery(self):
+        buffer = ChannelBuffer(capacity=5)
+        buffer.append_batch(np.arange(8).reshape(4, 2), np.arange(4, dtype=float))
+        buffer.append_batch(np.arange(8, 16).reshape(4, 2), np.arange(4, 8, dtype=float))
+        ts, data = buffer.export()
+        np.testing.assert_array_equal(ts, [3, 4, 5, 6, 7])
+        np.testing.assert_array_equal(data[0], [6, 8, 10, 12, 14])
+        window = self.window
+        window.save_history_enabled = True
+        window.buffer.load(ts, data)
+        self.addCleanup(lambda: Path(window.history_path).unlink(missing_ok=True))
+        self.addCleanup(lambda: Path(window.history_path + ".recovery.npz").unlink(missing_ok=True))
+        window._checkpoint_history()
+        window._checkpoint_thread.join()
+        window.buffer.reset()
+        window._load_history_file()
+        np.testing.assert_array_equal(window.buffer.export()[0], ts)
+        window._remove_history_file()
+        self.assertFalse(Path(window.history_path + ".recovery.npz").exists())
+
+    def test_disabling_recorder_mid_batch_keeps_capture(self):
+        from infinilog import SerialWorker
+
+        buffer = ChannelBuffer(capacity=8)
+        worker = SerialWorker(buffer, "unused", 115200, "JustFloat", sample_rate=1000)
+        written = []
+
+        class Recorder:
+            def append_batch(self, records):
+                for timestamp, frame in records:
+                    written.append((timestamp, frame[0]))
+                    worker.recorder = None
+
+        worker.recorder = Recorder()
+        worker._append_batch([np.array([value], dtype=np.float32) for value in range(4)], 0.004)
+        self.assertEqual(worker.frames, 4)
+        self.assertEqual([value for _, value in written], [0, 1, 2, 3])
+        np.testing.assert_array_equal(buffer.export()[1][0], [0, 1, 2, 3])
+
+    def test_v13_shortcut_marker_and_onboarding(self):
+        from infinilog import GUIDE, HelpDialog
+
+        window = self.window
+        panel = window.panels[0]
+        view = panel.plot.getViewBox()
+        point = panel.plot.mapFromScene(view.sceneBoundingRect().center())
+        initial = len(window.markers)
+        fixture.QtTest.QTest.mouseClick(panel.plot.viewport(), QtCore.Qt.MouseButton.LeftButton,
+                                       QtCore.Qt.KeyboardModifier.ControlModifier, point)
+        self.assertEqual(len(window.markers), initial + 1)
+        self.assertTrue(window.rows[0].edit.isReadOnly())
+        window._install_shortcuts()
+        self.assertEqual(len(window._shortcuts), 4)
+        manual = HelpDialog(window)
+        self.assertGreater(manual.width(), 620)
+        window._show_tutorial()
+        guide = window.workbench_guide
+        self.app.processEvents()
+        self.assertEqual(guide.target, window.left_scroll)
+        guide.next_button.click()
+        self.app.processEvents()
+        self.assertEqual(guide.target, window.workbench_tabs)
+        for _ in range(len(GUIDE) - 2):
+            guide.next_button.click()
+        self.assertIs(guide.target, window.help_btn)
+        guide.next_button.click()
+        self.assertIsNone(window.workbench_guide)
+        self.assertTrue(window.tutorial_seen)
+        self.assertTrue(window._save_now())
+        self.assertTrue(json.loads(Path(window.config_path).read_text(encoding="utf-8"))["tutorial_seen"])
 
     def test_ai_control_http_approval_audit_and_analysis(self):
         window = self.window

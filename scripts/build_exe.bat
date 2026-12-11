@@ -29,6 +29,9 @@ if not defined VERSION goto :fail
 "%PY%" -m PyInstaller --noconfirm --clean --windowed --name INFINILOG ^
   --paths "%CD%\.deps" ^
   --exclude-module torch ^
+  --exclude-module scipy ^
+  --exclude-module matplotlib ^
+  --exclude-module PIL ^
   --collect-submodules serial ^
   --hidden-import serial.tools.list_ports ^
   --icon "%CD%\assets\INFINILOG.ico" ^
@@ -46,6 +49,15 @@ copy /Y "README.md" "build\portable\INFINILOG\" >nul
 if errorlevel 1 goto :fail
 mkdir "build\portable\INFINILOG\docs"
 copy /Y "docs\RELEASING.md" "build\portable\INFINILOG\docs\" >nul
+if errorlevel 1 goto :fail
+
+echo [INFINILOG] bundling the DM CAN runtime ...
+"%PY%" -c "from dm_can_native import install_runtime; from pathlib import Path; p=Path('.local/can'); (p/'dm_device.dll').is_file() and (p/'libusb-1.0.dll').is_file() or install_runtime('.')"
+if errorlevel 1 goto :fail
+mkdir "build\portable\INFINILOG\.local\can"
+copy /Y ".local\can\dm_device.dll" "build\portable\INFINILOG\.local\can\" >nul
+if errorlevel 1 goto :fail
+copy /Y ".local\can\libusb-1.0.dll" "build\portable\INFINILOG\.local\can\" >nul
 if errorlevel 1 goto :fail
 
 echo [INFINILOG] creating portable zip ...

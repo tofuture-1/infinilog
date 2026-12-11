@@ -88,7 +88,12 @@ class DMCan:
             info.nominal, info.data = rates
             if not self.device_set_channel_baudrate(self.device, channel, info):
                 raise OSError("Could not configure adapter CAN bit rates")
-        if not self.device_enable_channel(self.device, channel):
+        for attempt in range(3):
+            if self.device_enable_channel(self.device, channel):
+                break
+            if attempt < 2:
+                time.sleep(0.5)
+        else:
             raise OSError("Could not enable adapter CAN channel")
         return info
 
@@ -108,6 +113,32 @@ def find_library(root):
             if candidate.is_file():
                 return str(candidate)
     return ""
+
+def install_runtime(root):
+    import hashlib
+    from tempfile import TemporaryDirectory
+    from urllib.request import urlopen
+
+    base = "https://raw.githubusercontent.com/dmBots/dm-device-sdk/36a8b3971dc35608701d128f353a32cad3ee6cdb/"
+    assets = (
+        ("dm_device.dll", "C%26C%2B%2B/lib/v1.1.0/windows/msvc/dm_device.dll",
+         "dec6d79f25aee0422aa1908ad6cc68161e14408726265da8adbfffdc74645176"),
+        ("libusb-1.0.dll", "Python/demo/libusb-1.0.dll",
+         "40ffbce49f804d232691beee09fda8cd9c7b8c980fd627cb56cc857dffc1160c"),
+    )
+    target = Path(root) / ".local" / "can"
+    target.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=target) as staging:
+        staging = Path(staging)
+        for name, url, expected in assets:
+            with urlopen(base + url, timeout=12) as response:
+                data = response.read(8 * 1024 * 1024 + 1)
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise OSError(f"Invalid checksum: {name}")
+            (staging / name).write_bytes(data)
+        for name, _, _ in reversed(assets):
+            (staging / name).replace(target / name)
+
 
 WIRE_PREFIX = "INFINILOG_CAN "
 
@@ -134,6 +165,10 @@ def run_helper(args):
         print(WIRE_PREFIX + json.dumps(values), flush=True)
 
     try:
+        if operation == "install":
+            install_runtime(path)
+            publish({"installed": True})
+            return 0
         adapter = DMCan(path)
         count = adapter.discover()
         if operation == "list":

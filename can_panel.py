@@ -45,6 +45,10 @@ class CanPanel(QtWidgets.QWidget):
         buttons = QtWidgets.QHBoxLayout()
         buttons.addWidget(self.devices, 1)
         buttons.addWidget(self.scan)
+        self.install = QtWidgets.QPushButton(tr("安装 CAN 支持", "Install CAN support"))
+        self.install.clicked.connect(lambda: self._start_helper("install"))
+        self.install.setVisible(not bool(self.library_path()))
+        buttons.addWidget(self.install)
         buttons.addWidget(self.settings)
         self.toggle = QtWidgets.QPushButton(tr("开始分析", "Start capture"))
         self.toggle.clicked.connect(self._toggle)
@@ -73,21 +77,22 @@ class CanPanel(QtWidgets.QWidget):
         self.timer.start(250)
 
     def library_path(self):
-        return self.library or find_library(self.root)
+        return find_library(self.root) or (self.library if self.library and Path(self.library).is_file() else "")
 
     def _start_helper(self, operation, *args):
         if self.operation:
             return
-        path = self.library_path()
+        path = self.root if operation == "install" else self.library_path()
         if not path:
-            self.status.setText(tr("请在 CAN 设置中选择达妙原生 DLL",
-                                   "Select the native DM DLL in CAN settings"))
+            self.status.setText(tr("点击「安装 CAN 支持」从达妙下载运行库",
+                                   "Use Install CAN support to download the runtime from DM"))
             return
         self.operation = operation
         self.pending.clear()
         self.errors.clear()
         self.reported_error = self.stopping = False
         self.scan.setEnabled(False)
+        self.install.setEnabled(False)
         self.devices.setEnabled(False)
         self.toggle.setEnabled(operation == "capture")
         if operation == "capture":
@@ -158,8 +163,13 @@ class CanPanel(QtWidgets.QWidget):
         operation, self.operation = self.operation, ""
         self.devices.setEnabled(True)
         self.scan.setEnabled(True)
+        self.install.setEnabled(True)
         self.toggle.setEnabled(True)
         self.toggle.setText(tr("开始分析", "Start capture"))
+        if operation == "install" and code == 0 and not self.stopping:
+            self.install.hide()
+            QtCore.QTimer.singleShot(0, self.discover)
+            return
         if self.stopping or (operation == "capture" and code == 0):
             self.status.setText(tr("未连接"))
         elif code and not self.reported_error:

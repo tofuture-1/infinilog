@@ -43,3 +43,7 @@ dist/
 *.sha256
 .infinilog-update-*/
 .infinilog-update.lock
+
+# local settings migrations
+*.json.v1.bak
+*.pre-import-*.json

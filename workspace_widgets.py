@@ -6,7 +6,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 class FocusWheelGuard(QtCore.QObject):
     def eventFilter(self, control, event):
-        if event.type() == QtCore.QEvent.Type.Wheel and not control.hasFocus():
+        if event.type() == QtCore.QEvent.Type.Wheel and not (
+                control.hasFocus() or (isinstance(control, QtWidgets.QAbstractSpinBox) and control.lineEdit().hasFocus())):
             event.ignore()
             return True
         return super().eventFilter(control, event)
@@ -16,6 +17,10 @@ class FocusWheelGuard(QtCore.QObject):
         controls = sidebar.findChildren(QtWidgets.QAbstractSpinBox)
         controls += sidebar.findChildren(QtWidgets.QComboBox)
         for control in controls:
+            if isinstance(control, QtWidgets.QAbstractSpinBox):
+                control.setReadOnly(False)
+                control.setKeyboardTracking(False)
+                control.lineEdit().setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
             control.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
             control.installEventFilter(self)
             if isinstance(control, QtWidgets.QComboBox) and control.lineEdit():

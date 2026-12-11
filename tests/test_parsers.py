@@ -22,7 +22,7 @@ def test_justfloat_random_chunks() -> None:
         out.extend(parser.feed(stream[i : i + n]))
         i += n
 
-    assert len(out) >= len(frames) - 1, (len(out), len(frames))
+    assert len(out) == len(frames), (len(out), len(frames))
     for expected, actual in zip(frames[-len(out):], out):
         assert np.allclose(expected, actual), (expected, actual)
     assert parser.channels == 18
@@ -35,7 +35,7 @@ def test_justfloat_known_screenshot_frame() -> None:
     parser = JustFloatParser()
     parser.feed(tail)  # 第一帧用于稳定通道数
     out = parser.feed(tail)
-    assert len(out) == 1
+    assert len(out) == 2
     assert np.allclose(out[0], [0.726283, -70.911682, -0.518712], atol=1e-4)
     print("JustFloat known frame:", out[0])
 
