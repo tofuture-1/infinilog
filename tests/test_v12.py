@@ -23,6 +23,95 @@ class V12Tests(unittest.TestCase):
         self.window, self.app = context.window, context.app
         self.directory = Path(context.tmp.name)
 
+    def test_distinct_views_read_only_their_own_channels(self):
+        w = self.window
+        w._preset(2, "Two views")
+        self.app.processEvents()
+        w.buffer.load(np.arange(100.), np.ones((18, 100)))
+        w._set_sync_x(False)
+        for index, panel in enumerate(w.panels):
+            panel.set_time_view(index * 10, index * 10 + 5)
+        w.plot_snapshots.clear()
+        with patch.object(w.buffer, "snapshot_range", wraps=w.buffer.snapshot_range) as read:
+            w._update_plots_from_buffer()
+            self.assertEqual(read.call_count, 2)
+            for call, panel in zip(read.call_args_list, w.panels):
+                self.assertEqual(set(call.kwargs["channels"]), panel.line_channels)
+
+    def test_presets_and_analysis_jump(self):
+        w = self.window
+        previous = list(w.panels)
+        w._preset(4, "Grid")
+        self.assertEqual(len(w.panels), 4)
+        self.assertTrue(all(p in w._all_panels() for p in previous))
+        w.buffer.load(np.arange(10.), np.ones((18, 10)))
+        w._apply_ai_control("publish_analysis", {"title": "Test", "summary": "Signal",
+                            "range_s": [1, 6], "anomalies_s": [2, 3, 3]})
+        w._jump_analysis()
+        w._jump_analysis()
+        self.assertEqual([item["t"] for item in w.markers if item["label"].startswith("AI")], [2, 3])
+        np.testing.assert_allclose(w.panels[0].plot.viewRange()[0], [1, 6])
+        with self.assertRaises(ValueError):
+            w._apply_ai_control("publish_analysis", {"title": "", "summary": "", "range_s": [3, 2]})
+
+    def test_replay_seek_and_pause(self):
+        from csv_replay import ReplayDialog
+        path = self.directory / "trace.csv"
+        path.write_text("time_s,a,b\n0,1,2\n1,,3\n2,4,5\n", encoding="utf-8-sig")
+        dialog = ReplayDialog(self.window, path, self.window._channel_colors())
+        self.addCleanup(dialog.close)
+        dialog.loader.join(5)
+        dialog._poll()
+        self.assertFalse(dialog.error)
+        dialog.position.setValue(1)
+        dialog.channel.setCurrentIndex(1)
+        self.assertEqual(dialog.curve.getData()[1][-1], 3)
+        dialog.play.click()
+        dialog.speed.setCurrentIndex(5)
+        dialog.last_tick -= 0.05
+        dialog._advance()
+        self.assertGreater(dialog.current, 1.3)
+        dialog.play.click()
+        self.assertFalse(dialog.timer.isActive())
+        dialog.seek(100)
+        self.assertEqual(dialog.current, 2)
+        self.assertIsNone(self.window.worker)
+
+    def test_recording_warns_without_stopping(self):
+        from recording import CsvExport
+        job = CsvExport(self.directory / "record.csv", ["value"])
+        with patch("recording.shutil.disk_usage") as usage:
+            usage.return_value.free = 1024
+            job._check_space(self.directory)
+            self.assertTrue(job.warning)
+            usage.return_value.free = 1024 ** 3
+            job._check_space(self.directory)
+            self.assertFalse(job.warning)
+        job._pending_rows = 40000
+        self.assertTrue(job.warning)
+        self.assertFalse(job.stopping.is_set())
+
+    def test_guide_fits_content_and_keeps_navigation_visible(self):
+        window = self.window
+        window.resize(640, 410)
+        window.show()
+        window._show_tutorial()
+        guide = window.workbench_guide
+        self.app.processEvents()
+        guide.body.setPlainText("Short")
+        guide._reposition()
+        self.app.processEvents()
+        compact = guide.card.height()
+        self.assertEqual(guide.body.verticalScrollBar().maximum(), 0)
+        guide.body.setPlainText("Long text\n" * 100)
+        guide._reposition()
+        self.app.processEvents()
+        self.assertGreater(guide.card.height(), compact)
+        self.assertGreater(guide.body.verticalScrollBar().maximum(), 0)
+        self.assertTrue(guide.rect().contains(guide.card.geometry()))
+        self.assertTrue(guide.card.rect().contains(guide.next_button.geometry()))
+        guide._finish(False)
+
     def test_waveform_format_palette_and_swap(self):
         window = self.window
         self.assertEqual(len(set(window.channel_palette)), 32)

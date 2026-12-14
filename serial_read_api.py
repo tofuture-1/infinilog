@@ -63,7 +63,9 @@ class SampleReadServer:
         "set_channels": {"template": "channels template v1"},
         "set_workspaces": {"template": "workspaces template v1"},
         "set_presets": {"commands": "same JSON list as Commands → Export"},
-        "publish_analysis": {"title": "string", "summary": "string", "metrics": "object of scalar values"},
+        "publish_analysis": {"title": "string", "summary": "string", "metrics": "object of scalar values",
+                             "range_s": "optional [start, end] in buffer seconds",
+                             "anomalies_s": "optional timestamps inside range_s, max 32"},
     }
     def __init__(self, snapshot, names):
         self.snapshot = snapshot

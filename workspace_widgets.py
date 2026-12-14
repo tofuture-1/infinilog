@@ -208,7 +208,9 @@ class ActivityButton(QtWidgets.QToolButton):
         super().paintEvent(event)
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        color = QtGui.QColor(self.property("accent") or "#779FDF") if self.isChecked() else QtGui.QColor("#b7c5da")
+        color = QtGui.QColor(self.property("iconInk") or "#b7c5da")
+        if self.isChecked():
+            color = QtGui.QColor(self.property("accent") or "#779FDF")
         if self.icon_name == "help":
             p.setPen(QtGui.QPen(color, 1.4))
             p.drawEllipse(QtCore.QRectF(self.rect()).center(), 11, 11)

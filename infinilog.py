@@ -66,6 +66,7 @@ try:
     )
     from recording import CsvExport, recover_recordings
     from plot_sampling import peak_samples
+    from csv_replay import ReplayDialog
     from localization import tr, set_language, is_english
     from serial_commands import CommandPresets, LINE_ENDINGS, encode_payload, validate_presets
     from serial_read_api import CommandGrant, SampleReadServer
@@ -1618,8 +1619,8 @@ GUIDE = (
      "先选端口、波特率和协议，再点连接。列表默认只显示 USB，蓝牙和虚拟端口可通过「显示所有串口」查看。JustFloat 用于浮点帧，FireWater 用于 CSV 文本，RawData 用于查看字节。无设备时点「演示数据」。停止接收会丢弃这段时间的数据，冻结画面则继续接收和录制。",
      "Select a port, bitrate and protocol, then Connect. Show all ports includes Bluetooth and virtual serial ports. Use JustFloat for floating-point frames, FireWater for CSV text, and RawData for bytes. Demo works without hardware. Stop receiving discards new input; Freeze keeps acquisition and recording running."),
     ("navigation", "工作台与模板", "Workbenches and templates",
-     "顶部在波形工作台 INFINILOG 和 CAN 工作台 INFINICAN 间切换。「工作区工具」可同步当前页的时间轴、全部跟随、导出缓冲 CSV，以及保存或载入通道和工作区模板。模板可用于快速恢复常用布局。",
-     "Switch between INFINILOG and INFINICAN at the top. Workspace tools synchronizes the current tab, follows live in all plots, exports buffered CSV, and saves or loads channel and workspace templates."),
+     "顶部在波形工作台 INFINILOG 和 CAN 工作台 INFINICAN 间切换。「工作区工具」可同步当前页的时间轴、全部跟随、导出缓冲 CSV，以及保存或载入通道和工作区模板。「布局预设」新建单图、双图或四宫格。「回放 CSV」可独立选通道、暂停、调速和跳转时间。",
+     "Switch between INFINILOG and INFINICAN at the top. Workspace tools synchronizes the current tab, follows live in all plots, exports buffered CSV, and saves or loads templates. Layouts creates single, dual or four-plot pages. Replay CSV supports channel selection, pause, speed and seek."),
     ("plots", "波形、柱形与时间导航", "Plots, bars and time navigation",
      "点 + 新建工作区或图卡，双击工作区页签重命名。拖动图卡标题栏的拖柄可交换位置。下方输入时间窗长度，拖动滑条回看历史。重新开启跟随会保留时间窗宽度。在「通道」菜单分别勾选曲线和柱形，可同时显示曲线和视窗右端读数；上方为通道名，下方仍是时间。中线可设置柱形基准。右键波形可选择时间段并导出。",
      "Use + for new workspaces and plots, double-click a tab to rename it, and drag plot grips to swap positions. Type a time span and drag the navigator to inspect history. Follow preserves span. The Channel menu selects lines and bars independently; bars show the right-edge sample; Baseline sets the bar origin. Right-click a plot to select and export a time range."),
@@ -1639,8 +1640,8 @@ GUIDE = (
      "在左侧 AI 设置开启本机接口，再复制请求示例。读取、配置接管和发送预设分别受控。",
      "Start the local API from AI settings and copy a request example. Reading, control and preset sending have separate permissions."),
     ("ai", "AI 活动与结果", "AI activity and results",
-     "底部 AI 活动可查看读取区间、命令参数、结果和分析摘要，也能复制 JSON。",
-     "AI activity shows read ranges, command parameters, results and analysis, and can copy JSON."),
+     "底部 AI 活动可查看读取区间、命令参数、结果和分析摘要，也能复制 JSON。分析包含时间范围时，点「定位波形」查看对应区间并添加异常标记。",
+     "AI activity shows read ranges, commands and analysis. Use Locate waveform to jump to a reported interval and mark anomalies."),
     ("can", "CAN 分析", "CAN analysis",
      "在 INFINICAN 刷新设备、选择适配器并开始分析。可查看 CAN 或 CAN FD 的 ID、DLC、载荷和估算负载。默认沿用设备速率。设备被其他程序占用时，先释放再刷新。",
      "Refresh devices in INFINICAN, select the adapter and start capture. Inspect IDs, DLC, payload and estimated load. The default is the adapter's current bitrate. Release the adapter from other tools before refreshing."),
@@ -1722,17 +1723,34 @@ class WorkbenchGuide(QtWidgets.QWidget):
         self.old_state = (main.workbench_tabs.currentIndex(), main.sidebar.currentIndex(),
                           main.bottom_tabs.currentIndex(), main.channel_panel_override)
         self.card = QtWidgets.QFrame(self)
-        self.card.setStyleSheet("QFrame { background:#202b3b; border:1px solid #779fdf; border-radius:8px; }"
-                                "QLabel { border:0; background:transparent; }")
+        self.card.setObjectName("guideCard")
+        accent, surface, _, _ = SKINS[main.theme]
+        light = QtGui.QColor(surface).lightness() > 150
+        ink = "#23354b" if light else "#e3ebf8"
+        background = "#ffffff" if light else "#202b3b"
+        self.card.setStyleSheet(
+            f"QFrame#guideCard {{ background:{background}; border:1px solid {accent}; border-radius:10px; }}"
+            f"QLabel, QTextBrowser, QCheckBox {{ border:0; background:transparent; color:{ink}; }}"
+            f"QPushButton#guideNext {{ background:{accent}; color:{'#ffffff' if light else '#101722'}; }}"
+        )
         layout = QtWidgets.QVBoxLayout(self.card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
         self.heading = QtWidgets.QLabel()
-        self.heading.setStyleSheet("color:#a9caff;font-size:15pt;font-weight:600")
+        self.heading.setStyleSheet(f"color:{accent};font-size:{12 * main.ui_zoom / 100:g}pt;font-weight:600")
         self.heading.setWordWrap(True)
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, len(GUIDE))
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(3)
+        self.progress.setStyleSheet(f"QProgressBar {{background:{surface};border:0}} QProgressBar::chunk {{background:{accent}}}")
         self.body = QtWidgets.QTextBrowser()
-        self.body.setStyleSheet("background:transparent;border:0;color:#e3ebf8")
-        self.body.setMinimumHeight(40)
+        self.body.document().setDocumentMargin(0)
+        self.body.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.body.setMinimumHeight(1)
         self.body.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self.heading)
+        layout.addWidget(self.progress)
         layout.addWidget(self.body)
         buttons = QtWidgets.QGridLayout()
         self.no_repeat = QtWidgets.QCheckBox(tr("不再自动显示", "Do not show automatically"))
@@ -1744,6 +1762,7 @@ class WorkbenchGuide(QtWidgets.QWidget):
         skip.clicked.connect(lambda: self._finish(self.no_repeat.isChecked()))
         buttons.addWidget(skip, 1, 1)
         self.next_button = QtWidgets.QPushButton()
+        self.next_button.setObjectName("guideNext")
         self.next_button.clicked.connect(lambda: self._move(1))
         buttons.addWidget(self.next_button, 1, 2)
         layout.addLayout(buttons)
@@ -1759,6 +1778,7 @@ class WorkbenchGuide(QtWidgets.QWidget):
         workbench, sidebar, bottom, override = self.old_state
         m.workbench_tabs.setCurrentIndex(workbench)
         m.sidebar.setCurrentIndex(sidebar)
+        m.sidebar_actions.button(sidebar).setChecked(True)
         m.bottom_tabs.setCurrentIndex(bottom)
         m.channel_panel_override = override
         m._update_channel_sidebar()
@@ -1785,6 +1805,7 @@ class WorkbenchGuide(QtWidgets.QWidget):
         sidebar_steps = {"connection": 0, "commands": 1, "markers": 2, "ai_settings": 3, "ai": 3}
         if region in sidebar_steps:
             m.sidebar.setCurrentIndex(sidebar_steps[region])
+            m.sidebar_actions.button(sidebar_steps[region]).setChecked(True)
         m.bottom_tabs.setCurrentIndex(int(region == "ai"))
         self.target = {
             "connection": m.left_scroll, "navigation": m.workbench_tabs, "plots": m.workspace_tabs,
@@ -1792,13 +1813,14 @@ class WorkbenchGuide(QtWidgets.QWidget):
             "ai_settings": m.sidebar, "terminal": m.bottom_tabs,
             "ai": m.bottom_tabs, "can": m.can_panel, "settings": m.help_btn,
         }[region]
-        self.target.setAccessibleName(tr(title, en_title))
+        self.card.setAccessibleName(tr(title, en_title))
         self.heading.setText(f"{self.step + 1}/{len(GUIDE)}  {tr(title, en_title)}")
+        self.progress.setValue(self.step + 1)
         self.body.setPlainText(tr(zh, en))
         self.body.verticalScrollBar().setValue(0)
         self.back.setEnabled(self.step > 0)
         self.next_button.setText(tr("完成", "Finish") if self.step + 1 == len(GUIDE) else tr("下一步", "Next"))
-        QtCore.QTimer.singleShot(0, self._reposition)
+        QtCore.QTimer.singleShot(0, self, self._reposition)
 
     def eventFilter(self, watched, event):
         if event.type() == QtCore.QEvent.Type.Resize:
@@ -1813,23 +1835,35 @@ class WorkbenchGuide(QtWidgets.QWidget):
 
     def _reposition(self):
         self.setGeometry(self.parent().rect())
-        self.card.setFixedWidth(max(1, min(460, self.width() - 24)))
-        self.card.setFixedHeight(min(max(1, self.height() - 20), 310 * self.main.ui_zoom // 100))
-        target = self._highlight()
-        width, height = self.card.width(), self.card.height()
-        candidates = ((target.right() + 12, target.top()), (target.left() - width - 12, target.top()),
-                      (target.left(), target.bottom() + 12), (target.left(), target.top() - height - 12))
         area = self.rect().adjusted(8, 8, -8, -8)
-        for x, y in candidates:
-            x = max(area.left(), min(x, area.right() - width))
-            y = max(area.top(), min(y, area.bottom() - height))
-            card = QtCore.QRect(x, y, width, height)
-            if not card.intersects(target):
-                break
-        else:
-            x = max(8, self.width() - width - 12)
-            y = max(8, self.height() - height - 12)
-        self.card.move(x, y)
+        layout = self.card.layout()
+        width = min(max(1, area.width()), 420)
+        self.card.setFixedWidth(width)
+        text_width = max(1, width - layout.contentsMargins().left() - layout.contentsMargins().right()
+                         - 2 * self.card.frameWidth())
+        # Measure without a scrollbar so a long previous step cannot affect wrapping.
+        document = self.body.document().clone()
+        document.setTextWidth(text_width)
+        desired = math.ceil(document.size().height()) + 3
+        self.heading.setFixedHeight(self.heading.heightForWidth(text_width))
+        chrome = layout.minimumSize().height() - self.body.minimumHeight() + 2 * self.card.frameWidth()
+        height = min(max(1, area.height()), chrome + desired)
+        self.card.setFixedHeight(height)
+        layout.activate()
+        target = self._highlight()
+        candidates = ((target.right() + 12, target.top()), (target.left() - width - 12, target.top()),
+                      (target.left(), target.bottom() + 12), (target.left(), target.top() - height - 12),
+                      (area.right() - width, area.bottom() - height))
+
+        def placement(point):
+            x, y = point
+            x = max(area.left(), min(x, area.right() - width + 1))
+            y = max(area.top(), min(y, area.bottom() - height + 1))
+            overlap = QtCore.QRect(x, y, width, height).intersected(target)
+            return overlap.width() * overlap.height(), QtCore.QPoint(x, y)
+
+        _, position = min(map(placement, candidates), key=lambda candidate: candidate[0])
+        self.card.move(position)
         self.update()
 
     def paintEvent(self, _event):
@@ -1840,8 +1874,25 @@ class WorkbenchGuide(QtWidgets.QWidget):
         mask.addRect(QtCore.QRectF(self.rect()))
         mask.addRoundedRect(highlight, 6, 6)
         painter.fillPath(mask, QtGui.QColor(12, 24, 42, 155))
-        painter.setPen(QtGui.QPen(QtGui.QColor("#93b9fa"), 2))
+        painter.setPen(QtGui.QPen(QtGui.QColor(SKINS[self.main.theme][0]), 2))
         painter.drawRoundedRect(highlight, 6, 6)
+        card = QtCore.QRectF(self.card.geometry())
+        if not highlight.isEmpty() and not card.intersects(highlight):
+            center = highlight.center()
+            x = min(card.right() - 16, max(card.left() + 16, center.x()))
+            y = min(card.bottom() - 16, max(card.top() + 16, center.y()))
+            if highlight.right() < card.left():
+                origin, angle = QtCore.QPointF(card.left(), y), 180
+            elif highlight.left() > card.right():
+                origin, angle = QtCore.QPointF(card.right(), y), 0
+            elif highlight.bottom() < card.top():
+                origin, angle = QtCore.QPointF(x, card.top()), -90
+            else:
+                origin, angle = QtCore.QPointF(x, card.bottom()), 90
+            painter.translate(origin)
+            painter.rotate(angle)
+            painter.setBrush(painter.pen().color())
+            painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(0, -5), QtCore.QPointF(8, 0), QtCore.QPointF(0, 5)]))
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -2307,6 +2358,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sync_action.setChecked(self.sync_x)
         self.sync_action.toggled.connect(self._set_sync_x)
         tools_menu.addAction(tr("全部跟随最新", "Follow live in all plots"), self._follow_all)
+        layouts = tools_menu.addMenu(tr("布局预设", "Layouts"))
+        for count, name in ((1, tr("单图", "Single")), (2, tr("左右双图", "Side by side")),
+                            (4, tr("四宫格", "Four plots"))):
+            layouts.addAction(name, lambda checked=False, n=count, title=name: self._preset(n, title))
+        layouts.addSeparator()
+        layouts.addAction(tr("恢复默认布局", "Reset layout"), self._reset_all_window_sizes)
+        tools_menu.addAction(tr("回放 CSV…", "Replay CSV…"), self._open_replay)
         tools_menu.addAction(tr("导出缓冲数据 CSV", "Export buffered CSV"), self._export_history_csv)
         tools_menu.addAction(tr("导出通道模板", "Export channel template"), lambda: self._template_file("channels", False))
         tools_menu.addAction(tr("切换通道模板", "Load channel template"), lambda: self._template_file("channels", True))
@@ -2721,6 +2779,8 @@ class MainWindow(QtWidgets.QMainWindow):
         layout_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         host = WorkbenchSurface()
         host.setObjectName("workspaceSurface")
+        host.setProperty("surface", SKINS[self.theme][1])
+        host.setProperty("dots", SKINS[self.theme][2])
         host_layout = QtWidgets.QVBoxLayout(host)
         host_layout.setContentsMargins(0, 0, 0, 0)
         host_layout.setSpacing(0)
@@ -3058,6 +3118,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.current_workspace = index
         self._refresh_markers()
         self._update_plots_from_buffer()
+        self._schedule_save()
+
+    def _open_replay(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, tr("回放 CSV", "Replay CSV"), "", "CSV (*.csv)")
+        if path:
+            ReplayDialog(self, path, self._channel_colors()).show()
+
+    def _preset(self, count, title):
+        channels = [i for i in range(self.channel_count) if self.channel_visible[i]] or [0]
+        panels = []
+        for index in range(count):
+            group = channels[index::count] or [channels[index % len(channels)]]
+            panels.append({"channels": group, "bar_channels": [], "auto_y": True, "follow": True})
+        ws = self._create_workspace({"name": title, "panels": panels})
+        self.workspace_tabs.setCurrentWidget(ws["page"])
         self._schedule_save()
 
     def _add_workspace(self) -> None:
@@ -3656,6 +3731,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ai_analysis.setMaximumHeight(160)
         self.ai_analysis.setPlaceholderText(tr("AI 分析摘要与指标", "AI analysis summary and metrics"))
         layout.addWidget(self.ai_analysis)
+        self.analysis_range = None
+        self.analysis_jump = QtWidgets.QPushButton()
+        self.analysis_jump.hide()
+        self.analysis_jump.clicked.connect(self._jump_analysis)
+        layout.addWidget(self.analysis_jump)
 
         self.ai_events = []
         self.ai_list = QtWidgets.QComboBox()
@@ -3877,6 +3957,23 @@ class MainWindow(QtWidgets.QMainWindow):
                         or (isinstance(value, float) and not math.isfinite(value))
                         for value in metrics.values())):
                 raise ValueError("Invalid analysis summary or metrics")
+            interval = args.get("range_s")
+            points = args.get("anomalies_s", [])
+            if not isinstance(points, list) or len(points) > 32:
+                raise ValueError("Expected at most 32 anomaly times")
+            if interval is not None or points:
+                if (not isinstance(interval, list) or len(interval) != 2
+                        or any(type(x) not in (int, float) or not math.isfinite(x) for x in interval + points)
+                        or interval[0] >= interval[1] or any(not interval[0] <= x <= interval[1] for x in points)):
+                    raise ValueError("Invalid waveform interval or anomaly times")
+                points = sorted(set(points))
+                self.analysis_range = (*interval, points)
+                self.analysis_jump.setText(tr("定位波形", "Locate waveform") +
+                                           f"   {interval[0]:g} – {interval[1]:g} s   ·   {len(points)} " +
+                                           tr("处异常", "anomalies"))
+            else:
+                self.analysis_range = None
+            self.analysis_jump.setVisible(self.analysis_range is not None)
             self.ai_analysis.setPlainText("\n".join([title, "", summary, "",
                                                      *(f"{name}   {value}" for name, value in metrics.items())]))
             return {"displayed": True}
@@ -3995,6 +4092,29 @@ class MainWindow(QtWidgets.QMainWindow):
         if payload:
             QtWidgets.QApplication.clipboard().setText(json.dumps(payload, ensure_ascii=False))
 
+    def _jump_analysis(self):
+        if self.analysis_range is None:
+            return
+        start, end, points = self.analysis_range
+        oldest, latest = self.buffer.oldest_ts(), self.buffer.latest_ts()
+        if oldest is None or start < oldest or end > latest:
+            self.statusBar().showMessage(tr("该区间已超出缓存", "Interval outside buffer"), 5000)
+            return
+        self.workbench_tabs.setCurrentIndex(0)
+        self.pause_btn.setChecked(False)
+        for panel in self.panels:
+            panel.set_time_view(start, end)
+        existing = {item["t"] for item in self.markers}
+        for stamp in points:
+            if stamp in existing:
+                continue
+            self.markers.append({"t": stamp, "label": tr("AI 异常", "AI anomaly"), "visible": True})
+        self.markers.sort(key=lambda item: item["t"])
+        self._refresh_markers()
+        self._refresh_marker_table()
+        self._update_plots_from_buffer()
+        self._schedule_save()
+
     def _show_ai_range(self):
         self.workbench_tabs.setCurrentIndex(0)
         rows = self._selected_ai_payload().get("rows", [])
@@ -4014,8 +4134,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.workbench.setProperty("surface", surface)
         self.workbench.setProperty("dots", edge)
         self.workbench.update()
+        for workspace in self.workspaces:
+            host = workspace["host"]
+            host.setProperty("surface", surface)
+            host.setProperty("dots", edge)
+            host.update()
         for button in self.findChildren(ActivityButton):
             button.setProperty("accent", accent)
+            button.setProperty("iconInk", "#405675" if light else "#b7c5da")
             button.update()
         skin_dir = os.path.join(getattr(sys, "_MEIPASS", _HERE), "themes")
         with open(os.path.join(skin_dir, base + ".qss"), encoding="utf-8") as sheet:
@@ -4528,6 +4654,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._remove_history_file()
 
     def _reset_data(self) -> None:
+        self.analysis_range = None
+        self.analysis_jump.hide()
         self.plot_snapshots.clear()
         self._clear_raw_memory()
         for panel in self._all_panels():
@@ -4704,8 +4832,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _poll_csv(self) -> None:
         job = self.csv_job
-        if job is None or job.is_alive():
+        if job is None:
             return
+        if job.is_alive():
+            if job.warning and job.warning != getattr(self, "_csv_warning", ""):
+                self.statusBar().showMessage(job.warning, 15000)
+            self._csv_warning = job.warning
+            return
+        self._csv_warning = ""
         if self.worker is not None and self.worker.recorder is job:
             self.worker.recorder = None
         self.csv_job = None
@@ -4754,9 +4888,9 @@ class MainWindow(QtWidgets.QMainWindow):
         window = float(self.window_spin.value())
         history = float(self.history_spin.value())
         snapshots = {}
-        channels = tuple(sorted({i for panel in self.panels if panel.isVisible()
-                                 for i in panel.line_channels if i < len(last_values) and self.channel_visible[i]}))
-        rows = {channel: i for i, channel in enumerate(channels)}
+        # Only combine channel reads for panels with the same viewport and point budget.
+        groups = {}
+        views = []
         for panel in self.panels:
             if not panel.isVisible():
                 continue
@@ -4766,7 +4900,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 t1 = last_ts
                 span = panel.follow_width or min(window, history)
                 t0 = t1 - span
-                panel.plot.setXRange(t0, t1, padding=0)
+                if tuple(panel.plot.viewRange()[0]) != (t0, t1):
+                    panel.plot.setXRange(t0, t1, padding=0)
             else:
                 x0, x1 = panel.plot.viewRange()[0]
                 panel.time_slider.sync(bounds, (x0, x1), oldest_ts)
@@ -4777,10 +4912,18 @@ class MainWindow(QtWidgets.QMainWindow):
                     continue
             viewport = panel.plot.viewport()
             pixels = round(viewport.width() * viewport.devicePixelRatioF())
-            plotted_channels = sum(i in rows for i in panel.line_channels)
+            selected = {i for i in panel.line_channels if i < len(last_values) and self.channel_visible[i]}
+            plotted_channels = len(selected)
             point_budget = max(240, 12000 // max(1, plotted_channels))
             max_points = max(240, min(point_budget, 128 * max(1, pixels * 3 // 128)))
             t0 = max(t0, oldest_ts)
+            group = (t0, t1, max_points)
+            groups.setdefault(group, set()).update(selected)
+            views.append((panel, group))
+
+        for panel, (t0, t1, max_points) in views:
+            channels = tuple(sorted(groups[t0, t1, max_points]))
+            rows = {channel: i for i, channel in enumerate(channels)}
             key = (t0, t1, max_points, channels)
             if key not in snapshots:
                 if key in self.plot_snapshots:
@@ -5324,6 +5467,19 @@ def main() -> int:
     if hasattr(win, "auto_check") and not (args.screenshot or args.demo):
         QtCore.QTimer.singleShot(3000, win, win._startup_check)
     win._install_shortcuts()
+    if _FROZEN and not (args.demo or args.screenshot or args.port):
+        previous = win.qsettings.value("lastSeenVersion", "")
+        win.qsettings.setValue("lastSeenVersion", VERSION)
+        upgraded = (Path(_HERE) / "infinilog_update.log").is_file() or any(Path(_HERE).glob(".infinilog-update-*/previous/INFINILOG.exe"))
+        if previous != VERSION and (previous or upgraded) and win.tutorial_seen:
+            notice = QtWidgets.QMessageBox(win)
+            notice.setWindowTitle(tr("更新完成", "Update complete"))
+            notice.setText(f"INFINILOG {VERSION}")
+            notice.setInformativeText(tr(
+                "工作区工具新增 CSV 回放与布局预设。录制时会提示磁盘余量和积压。AI 分析支持定位波形和异常点。",
+                "Replay CSV files and create layouts in Workspace tools. Recording now warns about disk space and backlog. AI results can locate intervals and anomalies."))
+            notice.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+            notice.show()
     if not (args.demo or args.screenshot or args.port or win.tutorial_seen):
         QtCore.QTimer.singleShot(0, win._show_tutorial)
     if args.port:

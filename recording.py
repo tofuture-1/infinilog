@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import shutil
 import tempfile
 import threading
 import time
@@ -84,6 +85,7 @@ class CsvExport(threading.Thread):
         self.lock = threading.Lock()
         self.stopping = threading.Event()
         self.error = ""
+        self.disk_warning = ""
         self.partial_path = ""
         self.rows = 0
 
@@ -104,6 +106,23 @@ class CsvExport(threading.Thread):
                 self.error = tr("写盘积压超过缓冲上限，录制提前结束", "Recording stopped because the disk backlog exceeded its buffer")
                 self.stopping.set()
 
+    @property
+    def warning(self):
+        if self.disk_warning:
+            return self.disk_warning
+        if self._pending_rows >= 32768 or self.pending.qsize() >= 4096:
+            return tr("CSV 写入积压超过一半，请检查磁盘速度", "CSV backlog above 50%. Check disk speed.")
+        return ""
+
+    def _check_space(self, folder):
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            return
+        self.disk_warning = (tr("CSV 目标盘剩余不足 512 MiB，请尽快结束录制",
+                                "Less than 512 MiB free. Finish recording soon.")
+                             if free < 512 * 1024 ** 2 else "")
+
     def finish(self):
         with self.lock:
             self.stopping.set()
@@ -112,6 +131,7 @@ class CsvExport(threading.Thread):
         marker = lock = None
         try:
             folder = os.path.dirname(os.path.abspath(self.path))
+            self._check_space(folder)
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8-sig", newline="", dir=folder,
                 prefix="infinilog-", suffix=".csv.part", delete=False,
@@ -136,6 +156,8 @@ class CsvExport(threading.Thread):
                         file.flush()
                         os.fsync(file.fileno())
                         synced_at = now
+                        if not force:
+                            self._check_space(folder)
                 if self.snapshot is not None:
                     ts, data = self.snapshot
                     for t, frame in zip(ts, data.T):

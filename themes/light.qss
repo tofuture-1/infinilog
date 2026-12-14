@@ -17,3 +17,20 @@ QTabBar::tab:selected, QToolButton:checked, QPushButton:checked, QPushButton#pri
 QPushButton:hover, QToolButton:hover, QMenu::item:selected {
     background: @edge; color: #15253b;
 }
+
+QTabWidget#workspaceTabs QTabBar::tab, QTabWidget#utilityTabs QTabBar::tab,
+QToolButton#activityButton, QComboBox QAbstractItemView, QMenu, QTableWidget {
+    background: #ffffff; color: #2e4562; border-color: @edge;
+}
+QTabWidget#workspaceTabs QTabBar::tab:selected, QTabWidget#utilityTabs QTabBar::tab:selected,
+QToolButton#activityButton:checked, QCheckBox:checked, QCheckBox:hover,
+QWidget#plotHeader QToolButton#plotAction:hover, QToolButton#timeScale:hover {
+    background: #dbe9fa; color: #153b70; border-color: #779FDF;
+}
+QCheckBox::indicator { background: white; border: 1px solid #7b8fa9; }
+QCheckBox::indicator:checked { background: #779FDF; border-color: #779FDF; }
+QPushButton:disabled, QToolButton:disabled, QComboBox:disabled, QLineEdit:disabled {
+    background: #e8eef5; color: #64748b; border-color: @edge;
+}
+QMenu::item:selected, QComboBox QAbstractItemView::item:selected { background: #dbe9fa; color: #153b70; }
+QHeaderView::section { background: @surface; color: #253752; border: 1px solid @edge; }
