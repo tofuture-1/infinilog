@@ -1,3 +1,4 @@
+from urllib.error import HTTPError
 import hashlib
 import base64
 import json
@@ -11,7 +12,7 @@ from io import BytesIO
 from unittest.mock import patch
 import zipfile
 
-from app_update import PACKAGE, SUM_NAME, REPO, latest_release, stage_update, version_tuple
+from app_update import cached_package, defer_update, PACKAGE, SUM_NAME, REPO, latest_release, stage_update, version_tuple
 
 
 class AppUpdateTests(unittest.TestCase):
@@ -39,12 +40,43 @@ class AppUpdateTests(unittest.TestCase):
         )
         return archive
 
+    def test_legacy_release_title(self):
+        asset = {"name": PACKAGE, "state": "uploaded", "digest": "sha256:" + "b" * 64,
+                 "browser_download_url": f"https://github.com/{REPO}/releases/download/INFINILOG/{PACKAGE}"}
+        data = {"tag_name": "INFINILOG", "name": "v1.3.5", "assets": [asset]}
+        with patch("app_update._request", return_value=BytesIO(json.dumps(data).encode())):
+            self.assertEqual(latest_release("1.3.4").version, "v1.3.5")
+
+    def test_rate_limit_uses_public_release_redirect(self):
+        for code in (403, 429):
+            page = BytesIO()
+            page.geturl = lambda: f"https://github.com/{REPO}/releases/tag/v1.3.7"
+            error = HTTPError("api", code, "rate limit", {}, None)
+            with patch("app_update._request", side_effect=[error, page, BytesIO(b"a" * 64)]):
+                result = latest_release("1.3.6")
+                self.assertEqual(result.version, "v1.3.7")
+                self.assertEqual(result.digest, "a" * 64)
+
     def test_local_staging_keeps_configuration_and_history_out_of_payload(self):
-        stage, version = stage_update(self.installed, archive=self.archive(), current="1.1.0")
+        received = []
+        archive = self.archive()
+        stage, version = stage_update(self.installed, archive=archive, current="1.1.0", progress=received.append)
+        self.assertEqual(received[-1], archive.stat().st_size)
         self.assertEqual(version, "1.2.0")
         self.assertEqual({file.name for file in (stage / "payload").iterdir()}, {"INFINILOG.exe", "_internal"})
         self.assertEqual((self.installed / "infinilog_config.json").read_bytes(), b'{"theme":"classic"}')
         self.assertEqual((self.installed / "custom_history.npz").read_bytes(), b"history")
+
+    def test_cached_archive_is_rechecked_after_restart(self):
+        stage, _ = stage_update(self.installed, archive=self.archive(), current="1.1.0")
+        defer_update(stage)
+        archive = cached_package(self.installed)
+        self.assertEqual(archive, stage / "package.zip")
+        _, version = stage_update(self.installed, archive=archive, current="1.1.0")
+        self.assertEqual(version, "1.2.0")
+        archive.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            stage_update(self.installed, archive=archive, current="1.1.0")
 
     def test_bad_hash_version_and_zip_paths_leave_no_stage(self):
         archive = self.archive()

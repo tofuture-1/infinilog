@@ -200,7 +200,7 @@ class ActivityButton(QtWidgets.QToolButton):
         super().__init__()
         self.icon_name = icon_name
         self.setObjectName("activityButton")
-        self.setFixedSize(40, 38)
+        self.setFixedSize(38, 38)
         self.setToolTip(label)
         self.setAccessibleName(label)
 
@@ -208,7 +208,10 @@ class ActivityButton(QtWidgets.QToolButton):
         super().paintEvent(event)
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        color = QtGui.QColor("#779FDF" if self.isChecked() else "#a6b4c9")
+        color = QtGui.QColor(self.property("accent") or "#779FDF") if self.isChecked() else QtGui.QColor("#b7c5da")
+        if self.icon_name == "help":
+            p.setPen(QtGui.QPen(color, 1.4))
+            p.drawEllipse(QtCore.QRectF(self.rect()).center(), 11, 11)
         p.setPen(QtGui.QPen(color, 1.4, QtCore.Qt.PenStyle.SolidLine,
                             QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin))
         p.translate((self.width() - 18) / 2, (self.height() - 18) / 2)
@@ -219,8 +222,8 @@ class ActivityButton(QtWidgets.QToolButton):
 class WorkbenchSurface(QtWidgets.QWidget):
     def paintEvent(self, event):
         p = QtGui.QPainter(self)
-        p.fillRect(event.rect(), QtGui.QColor("#141b25"))
-        p.setPen(QtGui.QColor("#29374a"))
+        p.fillRect(event.rect(), QtGui.QColor(self.property("surface") or "#141b25"))
+        p.setPen(QtGui.QColor(self.property("dots") or "#29374a"))
         rect = event.rect()
         step = 14
         points = [QtCore.QPoint(x, y)

@@ -247,7 +247,12 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(window.panels[0].plot.backgroundBrush().color().name(), "#0b1016")
         window.theme = "studio"
         window._apply_style()
-        self.assertEqual(window.panels[0].plot.backgroundBrush().color().name(), "#101214")
+        self.assertEqual(window.panels[0].plot.backgroundBrush().color().name(), "#0e151f")
+        for skin, background, accent in (("jade", "#0c171a", "#64c9b5"), ("iris", "#14121e", "#b29bf5")):
+            window.theme = skin
+            window._apply_style()
+            self.assertEqual(window.panels[0].plot.backgroundBrush().color().name(), background)
+            self.assertEqual(window.panels[0].time_slider.accent.name(), accent)
 
     def test_local_api_uses_live_samples_and_creates_visible_read(self):
         window = self.window

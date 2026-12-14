@@ -59,7 +59,7 @@ class SampleReadServer:
                        "sample_rate": "integer Hz, zero for receive clock", "reconnect": "boolean",
                        "data_bits": "5|6|7|8", "parity": "N|E|O|M|S", "stop_bits": "1|1.5|2",
                        "flow": "none|rtscts|xonxoff|dsrdtr"},
-        "set_display": {"theme": "studio|classic", "window_s": "seconds", "sync_x": "boolean"},
+        "set_display": {"theme": "studio|jade|iris|daylight|classic", "window_s": "seconds", "sync_x": "boolean"},
         "set_channels": {"template": "channels template v1"},
         "set_workspaces": {"template": "workspaces template v1"},
         "set_presets": {"commands": "same JSON list as Commands → Export"},

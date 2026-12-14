@@ -1,0 +1,19 @@
+
+QMainWindow, QWidget, QWidget#leftPanel, QWidget#rightPanel, QFrame#activityBar,
+QMenu, QStatusBar, QTabWidget::pane { background: @surface; color: #253752; }
+QWidget#leftPanel QGroupBox, QWidget#rightPanel QGroupBox, QWidget#panelCard,
+QGroupBox, QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit,
+QTextEdit, QAbstractItemView, QComboBox QAbstractItemView, QTabBar::tab,
+QToolButton, QPushButton, QToolButton#timeScale {
+    background: #ffffff; color: #253752; border: 1px solid @edge;
+}
+QLabel, QLabel#sidebarHeading, QCheckBox, QGroupBox::title,
+QWidget#plotHeader QToolButton#plotAction { background: transparent; color: #253752; }
+QTabBar#modeTabs::tab, QTabWidget#utilityTabs QTabBar::tab { color: #415470; }
+QTabBar#modeTabs::tab:selected, QTabWidget#utilityTabs QTabBar::tab:selected,
+QTabBar::tab:selected, QToolButton:checked, QPushButton:checked, QPushButton#primary {
+    background: #779FDF; color: white;
+}
+QPushButton:hover, QToolButton:hover, QMenu::item:selected {
+    background: @edge; color: #15253b;
+}

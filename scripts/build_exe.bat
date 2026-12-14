@@ -28,6 +28,11 @@ for /f "delims=" %%V in ('call "%PY%" "%~dp0release_package.py" --version') do s
 if not defined VERSION goto :fail
 "%PY%" -m PyInstaller --noconfirm --clean --windowed --name INFINILOG ^
   --paths "%CD%\.deps" ^
+  --exclude-module PySide6.QtQuick ^
+  --exclude-module PySide6.QtQml ^
+  --exclude-module PySide6.QtPdf ^
+  --hidden-import PySide6.QtOpenGL ^
+  --hidden-import PySide6.QtOpenGLWidgets ^
   --exclude-module torch ^
   --exclude-module scipy ^
   --exclude-module matplotlib ^

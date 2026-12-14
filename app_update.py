@@ -40,10 +40,37 @@ class Release:
     version: str
     archive: str
     digest: str
+    notes: str = ""
 
 
 def _request(url):
     return urlopen(Request(url, headers={"User-Agent": f"INFINILOG/{VERSION}"}), timeout=20)
+
+
+def latest_from_page(current):
+    # GitHub's public release redirect does not consume the REST API quota.
+    base = f"https://github.com/{REPO}/releases"
+    with _request(base + "/latest") as page:
+        url = urlparse(page.geturl())
+        if url.path == f"/{REPO}/releases/tag/INFINILOG":
+            title = re.search(rb"<title>Release ([vV]?\d+\.\d+\.\d+) ", page.read(524288))
+            if not title:
+                raise ValueError("Missing stable release title")
+    if url.scheme != "https" or url.netloc != "github.com":
+        raise ValueError("Unexpected release host")
+    if url.path.rstrip("/") == f"/{REPO}/releases":
+        return None
+    prefix = f"/{REPO}/releases/tag/"
+    if not url.path.startswith(prefix):
+        raise ValueError("Unexpected release redirect")
+    tag = url.path[len(prefix):]
+    version = title[1].decode("ascii") if tag == "INFINILOG" else tag
+    if version_tuple(version) <= version_tuple(current):
+        return None
+    assets = f"{base}/download/{tag}/"
+    with _request(assets + SUM_NAME) as response:
+        digest = _digest(response.read(1024).decode("ascii"))
+    return Release(version, assets + PACKAGE, digest)
 
 
 def latest_release(current=VERSION):
@@ -51,10 +78,13 @@ def latest_release(current=VERSION):
         with _request(f"https://api.github.com/repos/{REPO}/releases/latest") as response:
             release = json.loads(response.read(1024 * 1024))
     except HTTPError as exc:
+        if exc.code in (403, 429):
+            return latest_from_page(current)
         if exc.code == 404:
             return None
         raise
-    version = release["tag_name"]
+    tag = release["tag_name"]
+    version = release.get("name", "").strip() if tag == "INFINILOG" else tag
     if release.get("draft") or release.get("prerelease") or version_tuple(version) <= version_tuple(current):
         return None
     assets = {asset["name"]: asset for asset in release["assets"] if asset.get("state") == "uploaded"}
@@ -64,7 +94,7 @@ def latest_release(current=VERSION):
             raise ValueError(f"Release {version} is missing {name}")
         url = urlparse(assets[name]["browser_download_url"])
         if (url.scheme, url.netloc, url.path) != (
-            "https", "github.com", f"/{REPO}/releases/download/{version}/{name}"
+            "https", "github.com", f"/{REPO}/releases/download/{tag}/{name}"
         ):
             raise ValueError("Unexpected release download URL")
         return url.geturl()
@@ -76,7 +106,7 @@ def latest_release(current=VERSION):
             raise ValueError(f"Release {version} has no SHA-256 digest")
         with _request(asset_url(SUM_NAME)) as response:
             published_digest = "sha256:" + response.read(1024).decode("ascii")
-    return Release(version, archive, _digest(published_digest.removeprefix("sha256:")))
+    return Release(version, archive, _digest(published_digest.removeprefix("sha256:")), str(release.get("body") or "")[:3000])
 
 
 def _digest(text):
@@ -86,7 +116,7 @@ def _digest(text):
     return match[1].lower()
 
 
-def stage_update(installation, *, release=None, archive=None, current=VERSION):
+def stage_update(installation, *, release=None, archive=None, current=VERSION, progress=None):
     """Return a verified staging directory on the same volume as the installation."""
     if (release is None) == (archive is None):
         raise ValueError("Select exactly one update source")
@@ -110,6 +140,8 @@ def stage_update(installation, *, release=None, archive=None, current=VERSION):
                     raise ValueError("Update archive is too large")
                 digest.update(block)
                 target.write(block)
+                if progress:
+                    progress(total)
         if digest.hexdigest() != expected:
             raise ValueError("Update SHA-256 does not match")
 
@@ -120,11 +152,37 @@ def stage_update(installation, *, release=None, archive=None, current=VERSION):
             raise ValueError("Select a version newer than the installed version")
         if release and version_tuple(version) != version_tuple(release.version):
             raise ValueError("Release tag and package version differ")
-        bundle.unlink()
+        # Keep the verified archive for a deferred restart. Re-extract on resume.
+        (stage / "package.zip.sha256").write_text(expected, encoding="ascii")
         return stage, version
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
+
+
+def cached_package(root):
+    root = Path(root)
+    marker = root / ".infinilog-pending"
+    try:
+        name = marker.read_text(encoding="ascii")
+        if not re.fullmatch(r"\.infinilog-update-[a-z0-9_]{8}", name):
+            return None
+        stage = root / name
+        archive = stage / "package.zip"
+        if stage.resolve().parent != root.resolve() or stage.is_symlink() or stage.is_junction():
+            return None
+        if archive.is_file() and not archive.is_symlink():
+            return archive
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def defer_update(stage):
+    marker = stage.parent / ".infinilog-pending"
+    temporary = stage / "pending.tmp"
+    temporary.write_text(stage.name, encoding="ascii")
+    temporary.replace(marker)
 
 
 def _extract(bundle, payload):

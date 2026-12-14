@@ -47,3 +47,6 @@ dist/
 # local settings migrations
 *.json.v1.bak
 *.pre-import-*.json
+
+.recordings/
+.infinilog-pending

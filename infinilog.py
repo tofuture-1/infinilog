@@ -60,13 +60,21 @@ try:
         ActivityButton, ChannelNameEdit, ConnectionLamp, FocusWheelGuard, FrostedCard,
         TimeRangeSlider, WorkbenchSurface,
     )
+    from acquisition import (
+        JF_TAIL, MAX_CHANNELS, CAPACITY, RAW_DISPLAY_BYTES, ParserBase, JustFloatParser,
+        FireWaterParser, RawParser, make_parser, ChannelBuffer, BaseSource, SerialWorker, DemoWorker,
+    )
+    from recording import CsvExport, recover_recordings
+    from plot_sampling import peak_samples
     from localization import tr, set_language, is_english
     from serial_commands import CommandPresets, LINE_ENDINGS, encode_payload, validate_presets
     from serial_read_api import CommandGrant, SampleReadServer
     from can_panel import CanPanel
     from config_migration import SCHEMA_VERSION, read_settings, write_settings
-    from app_update import VERSION, latest_release, stage_update, launch_installer
+    from app_update import cached_package, defer_update, VERSION, latest_release, stage_update, launch_installer
 except ImportError as exc:  # pragma: no cover
+    if sys.stderr is None:
+        raise
     sys.stderr.write(
         "\n缺少依赖：%s\n"
         "请在当前目录执行：\n"
@@ -85,10 +93,6 @@ BAUD_RATES = [
     "230400", "460800", "921600", "1000000", "2000000",
 ]
 PROTOCOLS = ["JustFloat", "FireWater", "RawData"]
-JF_TAIL = b"\x00\x00\x80\x7f"
-MAX_CHANNELS = 32
-CAPACITY = 600000
-RAW_DISPLAY_BYTES = 4096
 RAW_BUFFER_LIMIT = 262144
 CONFIG_PATH = os.path.join(_HERE, "infinilog_config.json")
 HISTORY_PATH = os.path.join(_HERE, "infinilog_history.npz")
@@ -132,674 +136,6 @@ def write_config(path: str, data: dict) -> None:
 
 # ----------------------------------------------------------------------------
 # 协议解析
-# ----------------------------------------------------------------------------
-class ParserBase:
-    name = "Base"
-
-    def __init__(self, max_channels: int = MAX_CHANNELS):
-        self.max_channels = max_channels
-        self.buf = bytearray()
-        self.frames = 0
-        self.resyncs = 0
-        self.channels = 0
-
-    def feed(self, data: bytes) -> list[np.ndarray]:
-        raise NotImplementedError
-
-
-class JustFloatParser(ParserBase):
-    name = "JustFloat"
-
-    def __init__(self, max_channels: int = MAX_CHANNELS):
-        super().__init__(max_channels=max_channels)
-        self._candidate_n = 0
-        self._stable = 0
-        self._candidate = None
-
-    def feed(self, data: bytes) -> list[np.ndarray]:
-        self.buf.extend(data)
-        if len(self.buf) > 2_000_000:
-            del self.buf[:-1_000_000]
-
-        out: list[np.ndarray] = []
-        pos = 0
-        while True:
-            idx = self.buf.find(JF_TAIL, pos)
-            if idx < 0:
-                break
-            frame = self.buf[pos:idx]
-            pos = idx + len(JF_TAIL)
-            if len(frame) < 4 or len(frame) % 4 != 0:
-                self.resyncs += 1
-                continue
-            n = len(frame) // 4
-            if n < 1 or n > self.max_channels:
-                self.resyncs += 1
-                continue
-            arr = np.frombuffer(bytes(frame), dtype="<f4").astype(np.float32, copy=True)
-            if not np.all(np.isfinite(arr)) or float(np.max(np.abs(arr))) > 1e12:
-                self.resyncs += 1
-                continue
-            # 连接/重连时第一包可能是从半帧开始的残帧；
-            # 连续两帧通道数一致才认可，避免一次截断把通道数永久加多。
-            if n != self._candidate_n:
-                self._candidate_n = n
-                self._stable = 1
-                self._candidate = arr
-                continue
-            self._stable += 1
-            if self._candidate is not None:
-                out.append(self._candidate)
-                self.frames += 1
-                self._candidate = None
-            self.channels = n
-            self.frames += 1
-            out.append(arr)
-
-        if pos:
-            del self.buf[:pos]
-        return out
-
-
-class FireWaterParser(ParserBase):
-    name = "FireWater"
-
-    def feed(self, data: bytes) -> list[np.ndarray]:
-        self.buf.extend(data)
-        if len(self.buf) > 2_000_000:
-            del self.buf[:-1_000_000]
-
-        out: list[np.ndarray] = []
-        while True:
-            idx = self.buf.find(b"\n")
-            if idx < 0:
-                break
-            line = bytes(self.buf[:idx]).strip()
-            del self.buf[: idx + 1]
-            if not line:
-                continue
-            text = line.decode("utf-8", "replace").strip()
-            if not text:
-                continue
-            values: list[float] = []
-            for token in re.split(r"[,;\s]+", text):
-                if not token:
-                    continue
-                if ":" in token:
-                    token = token.rsplit(":", 1)[-1]
-                try:
-                    values.append(float(token))
-                except ValueError:
-                    continue
-            if not values:
-                continue
-            if len(values) > self.max_channels:
-                values = values[: self.max_channels]
-            self.channels = max(self.channels, len(values))
-            self.frames += 1
-            out.append(np.asarray(values, dtype=np.float32))
-        return out
-
-
-class RawParser(ParserBase):
-    name = "RawData"
-
-    def feed(self, data: bytes) -> list[np.ndarray]:
-        return []
-
-
-def make_parser(name: str) -> ParserBase:
-    return {
-        "JustFloat": JustFloatParser,
-        "FireWater": FireWaterParser,
-        "RawData": RawParser,
-    }.get(name, JustFloatParser)()
-
-
-# ----------------------------------------------------------------------------
-# 环形缓冲
-# ----------------------------------------------------------------------------
-class ChannelBuffer:
-    """固定容量的环形缓冲，按时间查询时最多查找两段连续数据。"""
-
-    def __init__(self, channels: int = 1, capacity: int = CAPACITY):
-        self.capacity = capacity
-        self.channels = 0
-        self.data: Optional[np.ndarray] = None
-        self.ts: Optional[np.ndarray] = None
-        self.count = 0
-        self.lock = threading.Lock()
-        self.reset(channels)
-
-    def reset(self, channels: Optional[int] = None) -> None:
-        with self.lock:
-            if channels is not None:
-                self.channels = max(1, min(int(channels), MAX_CHANNELS))
-            self.channels = max(1, self.channels)
-            self.data = np.full((self.channels, self.capacity), np.nan, dtype=np.float32)
-            self.ts = np.zeros(self.capacity, dtype=np.float64)
-            self.count = 0
-            self.next_index = 0
-
-    def append(self, frame: np.ndarray, t: float) -> None:
-        n = int(frame.size)
-        if n <= 0:
-            return
-        with self.lock:
-            n = min(n, MAX_CHANNELS)
-            if n > self.channels:
-                new = np.full((n, self.capacity), np.nan, dtype=np.float32)
-                new[:self.channels] = self.data
-                self.data = new
-                self.channels = n
-            i = self.next_index
-            self.data[:n, i] = frame[:n]
-            if n < self.channels:
-                self.data[n:, i] = np.nan
-            self.ts[i] = t
-            self.next_index = (i + 1) % self.capacity
-            self.count = min(self.count + 1, self.capacity)
-
-    def append_batch(self, frames, times):
-        channels = frames.shape[1]
-        count = len(times)
-        if not count or not channels:
-            return
-        frames, times = frames[-self.capacity:, :MAX_CHANNELS], times[-self.capacity:]
-        channels = frames.shape[1]
-        with self.lock:
-            if channels > self.channels:
-                expanded = np.full((channels, self.capacity), np.nan, dtype=np.float32)
-                expanded[:self.channels] = self.data
-                self.data, self.channels = expanded, channels
-            first = min(len(times), self.capacity - self.next_index)
-            for start, stop, offset in ((self.next_index, self.next_index + first, 0),
-                                        (0, len(times) - first, first)):
-                end = offset + stop - start
-                self.data[:channels, start:stop] = frames[offset:end].T
-                self.data[channels:, start:stop] = np.nan
-                self.ts[start:stop] = times[offset:end]
-            self.next_index = (self.next_index + len(times)) % self.capacity
-            self.count = min(self.count + count, self.capacity)
-
-    def latest_ts(self) -> Optional[float]:
-        with self.lock:
-            if self.count < 1 or self.ts is None:
-                return None
-            return float(self.ts[self.next_index - 1])
-
-    def oldest_ts(self) -> Optional[float]:
-        with self.lock:
-            if self.count == 0:
-                return None
-            return float(self.ts[(self.next_index - self.count) % self.capacity])
-
-    def export(self):
-        return self.snapshot_range(-math.inf, math.inf)
-
-    def load(self, ts: np.ndarray, data: np.ndarray) -> None:
-        if ts is None or data is None:
-            return
-        n = min(len(ts), data.shape[1], self.capacity)
-        if n < 1:
-            return
-        ts = np.asarray(ts, dtype=np.float64)[-n:]
-        data = np.asarray(data, dtype=np.float32)[:, -n:]
-        with self.lock:
-            if data.shape[0] > self.channels:
-                self.channels = min(MAX_CHANNELS, data.shape[0])
-                self.data = np.full((self.channels, self.capacity), np.nan, dtype=np.float32)
-            if self.data is None:
-                self.data = np.full((self.channels, self.capacity), np.nan, dtype=np.float32)
-            if self.ts is None:
-                self.ts = np.zeros(self.capacity, dtype=np.float64)
-            self.data[:, :n] = np.nan
-            m = min(self.channels, data.shape[0])
-            self.data[:m, :n] = data[:m, :]
-            self.ts[:n] = ts
-            self.count = n
-            self.next_index = n % self.capacity
-
-    def latest(self):
-        with self.lock:
-            if self.count < 1 or self.data is None or self.ts is None:
-                return None, None
-            i = self.next_index - 1
-            return float(self.ts[i]), self.data[:, i].copy()
-
-    def nearest_sample(self, x, start, end):
-        with self.lock:
-            if not self.count:
-                return None
-            first = (self.next_index - self.count) % self.capacity
-            stop = first + self.count
-            best = None
-            for lo, hi in ((first, min(stop, self.capacity)), (0, max(0, stop - self.capacity))):
-                times = self.ts[lo:hi]
-                left = int(times.searchsorted(start))
-                right = int(times.searchsorted(end, side="right"))
-                if left == right:
-                    continue
-                at = int(times.searchsorted(x))
-                for index in {max(left, min(right - 1, at - 1)), max(left, min(right - 1, at))}:
-                    timestamp = float(times[index])
-                    candidate = (abs(timestamp - x), timestamp, lo + index)
-                    if best is None or candidate < best:
-                        best = candidate
-            return None if best is None else (best[1], self.data[:, best[2]].copy())
-
-    def snapshot_range(self, t0: float, t1: float, max_rows: Optional[int] = None, channels=None):
-        with self.lock:
-            if self.count == 0:
-                return None, None
-            start = (self.next_index - self.count) % self.capacity
-            end = start + self.count
-            spans = [(start, min(end, self.capacity))]
-            if end > self.capacity:
-                spans.append((0, end - self.capacity))
-            times, values = [], []
-            remaining = max_rows
-            for lo, hi in reversed(spans):
-                ts = self.ts[lo:hi]
-                k0 = lo + int(np.searchsorted(ts, float(t0), side="left"))
-                k1 = lo + int(np.searchsorted(ts, float(t1), side="right"))
-                if k0 < k1:
-                    if remaining is not None:
-                        k0 = max(k0, k1 - remaining)
-                        remaining -= k1 - k0
-                    times.append(self.ts[k0:k1])
-                    block = self.data[:, k0:k1]
-                    values.append(block if channels is None else block[list(channels)])
-                    if remaining == 0:
-                        break
-            if not times:
-                return None, None
-            if len(times) == 1:
-                return times[0].copy(), values[0].copy() if channels is None else values[0]
-            return np.concatenate(times[::-1]), np.concatenate(values[::-1], axis=1)
-
-
-def peak_samples(ts: np.ndarray, data: np.ndarray, max_points: int):
-    """按通道保留分桶极值的原始时间，以及端点和缺失值断点。"""
-    if ts.size <= max_points:
-        return ts, data
-    has_gaps = not np.isfinite(data).all()
-    points_per_bucket = 3 if has_gaps else 2
-    step = math.ceil((ts.size - 2) / ((max_points - 2) // points_per_bucket))
-    offsets = np.arange(1, ts.size - 1, step)
-    padded = np.empty((data.shape[0], offsets.size * step), dtype=data.dtype)
-    padded[:, :ts.size - 2] = data[:, 1:-1]
-    padded[:, ts.size - 2:] = np.nan if has_gaps else data[:, -2:-1]
-    buckets = padded.reshape(data.shape[0], -1, step)
-    if has_gaps:
-        finite = np.isfinite(buckets)
-        low = np.where(finite, buckets, np.inf).argmin(axis=2)
-        high = np.where(finite, buckets, -np.inf).argmax(axis=2)
-        missing = ~finite & (offsets[:, None] + np.arange(step) < ts.size - 1)
-        gap = np.where(missing.any(axis=2), missing.argmax(axis=2), low)
-        extrema = (low, high, gap)
-    else:
-        extrema = (buckets.argmin(axis=2), buckets.argmax(axis=2))
-    indices = np.sort(np.stack(extrema, axis=2), axis=2) + offsets[:, None]
-    indices = np.concatenate((
-        np.zeros((data.shape[0], 1), dtype=int),
-        indices.reshape(data.shape[0], -1),
-        np.full((data.shape[0], 1), ts.size - 1, dtype=int),
-    ), axis=1)
-    return ts[indices], np.take_along_axis(data, indices, axis=1)
-
-
-class CsvExport(threading.Thread):
-    """连续录制和历史选区共用后台写盘与文件收尾逻辑。"""
-
-    def __init__(self, path, names, snapshot=None):
-        super().__init__()
-        self.path = path
-        self.names = names
-        self.snapshot = snapshot
-        self.pending = queue.Queue(maxsize=8192)
-        self._pending_rows = 0
-        self.lock = threading.Lock()
-        self.stopping = threading.Event()
-        self.error = ""
-        self.partial_path = ""
-        self.rows = 0
-
-    def append(self, t, frame):
-        self.append_batch(((t, frame),))
-
-    def append_batch(self, records):
-        with self.lock:
-            if self.stopping.is_set():
-                return
-            count = len(records)
-            try:
-                if self._pending_rows + count > 65536:
-                    raise queue.Full
-                self.pending.put_nowait(records)
-                self._pending_rows += count
-            except queue.Full:
-                self.error = tr("写盘积压超过缓冲上限，录制提前结束", "Recording stopped because the disk backlog exceeded its buffer")
-                self.stopping.set()
-
-    def finish(self):
-        with self.lock:
-            self.stopping.set()
-
-    def run(self):
-        try:
-            folder = os.path.dirname(os.path.abspath(self.path))
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8-sig", newline="", dir=folder,
-                prefix="infinilog-", suffix=".csv.part", delete=False,
-            ) as file:
-                self.partial_path = file.name
-                writer = csv.writer(file)
-                writer.writerow(["time_s", *self.names])
-                synced_at = time.monotonic()
-
-                def sync_partial(force=False):
-                    nonlocal synced_at
-                    now = time.monotonic()
-                    if force or now - synced_at >= 2:
-                        file.flush()
-                        os.fsync(file.fileno())
-                        synced_at = now
-                if self.snapshot is not None:
-                    ts, data = self.snapshot
-                    for t, frame in zip(ts, data.T):
-                        self._write_row(writer, t, frame)
-                        sync_partial()
-                else:
-                    while not self.stopping.is_set() or not self.pending.empty():
-                        try:
-                            records = self.pending.get(timeout=0.1)
-                        except queue.Empty:
-                            sync_partial()
-                            continue
-                        with self.lock:
-                            self._pending_rows -= len(records)
-                        for t, frame in records:
-                            self._write_row(writer, t, frame)
-                        sync_partial()
-                sync_partial(force=True)
-            if not self.error:
-                os.replace(self.partial_path, self.path)
-                self.partial_path = ""
-        except Exception as exc:
-            self.error = str(exc)
-            self.finish()
-
-    def _write_row(self, writer, t, frame):
-        values = [str(value) if math.isfinite(value) else "" for value in frame]
-        writer.writerow([t, *values, *([""] * (len(self.names) - len(values)))])
-        self.rows += 1
-
-
-# ----------------------------------------------------------------------------
-# 数据源线程
-# ----------------------------------------------------------------------------
-class BaseSource(QtCore.QThread):
-    error = QtCore.Signal(str)
-    send_error = QtCore.Signal(str)
-    closed = QtCore.Signal()
-    channels_changed = QtCore.Signal(int)
-
-    def __init__(self, buffer: ChannelBuffer):
-        super().__init__()
-        self.buffer = buffer
-        self.running = True
-        self.rx_bytes = 0
-        self.tx_bytes = 0
-        self.frames = 0
-        self.paused = False
-        self.dropped_frames = 0
-        self.dropped_bytes = 0
-        self.raw_lock = threading.Lock()
-        self.raw_chunks: deque[tuple[float, bytes]] = deque(maxlen=512)
-        self.recorder: Optional[CsvExport] = None
-
-    def _store_frame(self, frame: np.ndarray, t: float) -> None:
-        self.buffer.append(frame, t)
-        recorder = self.recorder
-        if recorder is not None:
-            recorder.append(t, frame)
-        self.frames += 1
-
-    def set_paused(self, paused: bool) -> None:
-        """停止接收：串口保持打开，期间新数据丢弃。"""
-        self.paused = bool(paused)
-
-    def drain_raw(self) -> list[tuple[float, bytes]]:
-        with self.raw_lock:
-            if not self.raw_chunks:
-                return []
-            chunks = list(self.raw_chunks)
-            self.raw_chunks.clear()
-            return chunks
-
-    def send(self, data: bytes) -> bool:
-        return False
-
-    def stop(self) -> None:
-        self.running = False
-
-
-class SerialWorker(BaseSource):
-    def __init__(
-        self,
-        buffer: ChannelBuffer,
-        port: str,
-        baud: int,
-        protocol: str,
-        bytesize: int = 8,
-        parity: str = "N",
-        stopbits: float = 1,
-        xonxoff: bool = False,
-        rtscts: bool = False,
-        dsrdtr: bool = False,
-        time_offset: float = 0.0,
-        sample_rate: int = 0,
-    ):
-        super().__init__(buffer)
-        self.port = port
-        self.baud = baud
-        self.parser = make_parser(protocol)
-        self.bytesize = bytesize
-        self.parity = parity
-        self.stopbits = stopbits
-        self.xonxoff = xonxoff
-        self.rtscts = rtscts
-        self.dsrdtr = dsrdtr
-        self.time_offset = float(time_offset)
-        self.ser: Optional[serial.Serial] = None
-        self.tx_pending = queue.Queue(maxsize=32)
-        self.tx_lock = threading.Lock()
-        self.tx_log = deque(maxlen=256)
-        self.sample_rate = sample_rate
-        self._last_frame_t = None
-        self._clock_synced = False
-        self.frame_channels = 0
-        self._t0 = 0.0
-
-    def stop(self) -> None:
-        with self.tx_lock:
-            self.running = False
-        try:
-            if self.ser is not None and self.ser.is_open:
-                self.ser.close()
-        except Exception:
-            pass
-
-    def run(self) -> None:
-        try:
-            self.ser = serial.Serial(
-                port=self.port,
-                baudrate=self.baud,
-                bytesize=self.bytesize,
-                parity=self.parity,
-                stopbits=self.stopbits,
-                timeout=0.02,
-                write_timeout=0.2,
-                xonxoff=self.xonxoff,
-                rtscts=self.rtscts,
-                dsrdtr=self.dsrdtr,
-            )
-        except Exception as exc:
-            self.error.emit(tr("打开 {} 失败。{}", "Could not open {}. {}").format(self.port, exc))
-            self.closed.emit()
-            return
-
-        self._t0 = time.perf_counter()
-        try:
-            while self.running:
-                self._write_pending()
-                try:
-                    waiting = int(self.ser.in_waiting)
-                    data = self.ser.read(min(waiting, 65536) if waiting > 0 else 1)
-                except Exception as exc:
-                    if self.running:
-                        self.error.emit(tr("串口读取失败。{}", "Serial read failed. {}").format(exc))
-                    break
-                if not data:
-                    continue
-                arrival = self.time_offset + time.perf_counter() - self._t0
-                self.rx_bytes += len(data)
-                if not self.paused:
-                    with self.raw_lock:
-                        self.raw_chunks.append((time.time(), data))
-                frames = self.parser.feed(data)
-                if self.paused:
-                    self.dropped_frames += len(frames)
-                    self.dropped_bytes += len(data)
-                    self._clock_synced = False
-                    continue
-                self._append_batch(frames, arrival)
-        finally:
-            with self.tx_lock:
-                self.running = False
-            while True:
-                try:
-                    _, completed, _, _ = self.tx_pending.get_nowait()
-                except queue.Empty:
-                    break
-                if completed is not None:
-                    completed("cancelled", 0)
-            try:
-                if self.ser and self.ser.is_open:
-                    self.ser.close()
-            except Exception:
-                pass
-            self.closed.emit()
-
-    def _append_batch(self, frames: list[np.ndarray], arrival: float) -> None:
-        if not frames:
-            return
-        start = max(self.time_offset, self._last_frame_t or self.time_offset)
-        if self.sample_rate:
-            step = 1.0 / self.sample_rate
-            first = start + step
-            if not self._clock_synced:
-                first = max(first, arrival - (len(frames) - 1) * step)
-        else:
-            step = max(0.0, arrival - start) / len(frames)
-            if not self._clock_synced:
-                step = min(step, 0.02 / len(frames))
-            first = arrival - (len(frames) - 1) * step
-        self._clock_synced = True
-        first = max(first, start)
-        times = first + np.arange(len(frames), dtype=np.float64) * step
-        old_channels = self.buffer.channels
-        self.frame_channels = int(frames[-1].size)
-        if len(frames) > 1 and all(frame.size == self.frame_channels for frame in frames):
-            self.buffer.append_batch(np.stack(frames), times)
-            recorder = self.recorder
-            if recorder is not None:
-                recorder.append_batch(tuple(zip(times, frames)))
-            self.frames += len(frames)
-        else:
-            for t, frame in zip(times, frames):
-                self._store_frame(frame, t)
-        self._last_frame_t = float(times[-1])
-        if self.buffer.channels > old_channels:
-            self.channels_changed.emit(self.buffer.channels)
-
-    def send(self, data: bytes, *, completed=None, permitted=None, origin="TX") -> bool:
-        with self.tx_lock:
-            if not self.running or not self.ser or not self.ser.is_open or (permitted and not permitted()):
-                return False
-            try:
-                self.tx_pending.put_nowait((data, completed, permitted, origin))
-                return True
-            except queue.Full:
-                return False
-
-    def _write_pending(self) -> None:
-        try:
-            data, completed, permitted, origin = self.tx_pending.get_nowait()
-        except queue.Empty:
-            return
-        if not self.running or (permitted and not permitted()):
-            if completed is not None:
-                completed("cancelled", 0)
-            return
-        try:
-            written = self.ser.write(data)
-            self.tx_bytes += written
-            if written:
-                with self.raw_lock:
-                    self.tx_log.append((time.time(), origin, data[:min(written, RAW_DISPLAY_BYTES)]))
-            if written != len(data):
-                self.send_error.emit(tr("仅发送了 {}/{} 字节。", "Only sent {}/{} bytes.").format(written, len(data)))
-        except Exception as exc:
-            if completed is not None:
-                completed("failed", None)
-            if self.running:
-                self.send_error.emit(tr("发送失败，可能已发送部分数据。{}", "Send failed. Some bytes may have reached the device. {}").format(exc))
-        else:
-            if completed is not None:
-                completed("sent" if written == len(data) else "partial", written)
-
-
-class DemoWorker(BaseSource):
-    def __init__(self, buffer: ChannelBuffer, channels: int = 18, rate: int = 1000, time_offset: float = 0):
-        super().__init__(buffer)
-        self.channels = channels
-        self.rate = rate
-        self.time_offset = time_offset
-
-    def run(self) -> None:
-        t0 = time.perf_counter()
-        next_t = t0
-        while self.running:
-            now = time.perf_counter()
-            if now < next_t:
-                time.sleep(min(0.003, next_t - now))
-                continue
-            t = now - t0
-            vals = np.empty(self.channels, dtype=np.float32)
-            for k in range(self.channels):
-                freq = 0.25 + 0.13 * k
-                amp = 1.0 + 0.28 * k
-                vals[k] = (
-                    amp * math.sin(2.0 * math.pi * freq * t + 0.55 * k)
-                    + 0.06 * math.sin(2.0 * math.pi * 19.0 * t + k)
-                )
-            if self.channels > 3:
-                vals[2] = 3.0 if int(t * 0.5) % 2 else -3.0
-            if self.paused:
-                self.dropped_frames += 1
-                self.dropped_bytes += vals.nbytes + len(JF_TAIL)
-            else:
-                self._store_frame(vals, self.time_offset + t)
-                with self.raw_lock:
-                    self.raw_chunks.append((time.time(), vals.tobytes() + JF_TAIL))
-                self.rx_bytes += vals.nbytes + len(JF_TAIL)
-            next_t += 1.0 / self.rate
-            if next_t < now - 0.2:
-                next_t = now
-
-
 # ----------------------------------------------------------------------------
 # 右侧通道行
 # ----------------------------------------------------------------------------
@@ -1467,14 +803,22 @@ class PlotPanel(FrostedCard):
             start, end = self.plot.viewRange()[0]
             self.follow_width = end - start
 
-    def apply_theme(self, studio):
+    def apply_theme(self, theme):
+        accent, _, _, background = SKINS[theme]
+        studio = theme != "classic"
         self.frosted = studio
         self.update()
-        self.plot.setBackground("#101214" if studio else "#0b1016")
-        self.time_slider.accent = QtGui.QColor("#779FDF")
-        self.region.setBrush(pg.mkBrush(119, 159, 223, 38))
+        self.plot.setBackground(background)
+        ink = "#253752" if QtGui.QColor(background).lightness() > 150 else "#cfd8dc"
+        for name in ("left", "bottom"):
+            axis = self.plot.getAxis(name)
+            axis.setTextPen(ink)
+            axis.setPen(ink)
+            axis.label.setDefaultTextColor(QtGui.QColor(ink))
+        self.time_slider.accent = QtGui.QColor(accent)
+        self.region.setBrush(pg.mkBrush(*self.time_slider.accent.getRgb()[:3], 38))
         for handle in self.region.lines:
-            handle.setPen(pg.mkPen("#779FDF"))
+            handle.setPen(pg.mkPen(accent))
         self.time_slider.update()
 
     def minimumSizeHint(self):  # noqa: N802
@@ -2383,8 +1727,11 @@ class WorkbenchGuide(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self.card)
         self.heading = QtWidgets.QLabel()
         self.heading.setStyleSheet("color:#a9caff;font-size:15pt;font-weight:600")
-        self.body = QtWidgets.QLabel()
-        self.body.setWordWrap(True)
+        self.heading.setWordWrap(True)
+        self.body = QtWidgets.QTextBrowser()
+        self.body.setStyleSheet("background:transparent;border:0;color:#e3ebf8")
+        self.body.setMinimumHeight(40)
+        self.body.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self.heading)
         layout.addWidget(self.body)
         buttons = QtWidgets.QGridLayout()
@@ -2447,7 +1794,8 @@ class WorkbenchGuide(QtWidgets.QWidget):
         }[region]
         self.target.setAccessibleName(tr(title, en_title))
         self.heading.setText(f"{self.step + 1}/{len(GUIDE)}  {tr(title, en_title)}")
-        self.body.setText(tr(zh, en))
+        self.body.setPlainText(tr(zh, en))
+        self.body.verticalScrollBar().setValue(0)
         self.back.setEnabled(self.step > 0)
         self.next_button.setText(tr("完成", "Finish") if self.step + 1 == len(GUIDE) else tr("下一步", "Next"))
         QtCore.QTimer.singleShot(0, self._reposition)
@@ -2465,8 +1813,8 @@ class WorkbenchGuide(QtWidgets.QWidget):
 
     def _reposition(self):
         self.setGeometry(self.parent().rect())
-        self.card.setFixedWidth(max(280, min(440, self.width() - 24)))
-        self.card.adjustSize()
+        self.card.setFixedWidth(max(1, min(460, self.width() - 24)))
+        self.card.setFixedHeight(min(max(1, self.height() - 20), 310 * self.main.ui_zoom // 100))
         target = self._highlight()
         width, height = self.card.width(), self.card.height()
         candidates = ((target.right() + 12, target.top()), (target.left() - width - 12, target.top()),
@@ -2531,9 +1879,21 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow(tr("语言（重启生效）"), self.language_combo)
         self.theme_combo = QtWidgets.QComboBox()
         self.theme_combo.addItem(tr("工作台"), "studio")
+        self.theme_combo.addItem(tr("青玉", "Jade"), "jade")
+        self.theme_combo.addItem(tr("鸢尾", "Iris"), "iris")
+        self.theme_combo.addItem(tr("晨光", "Daylight"), "daylight")
+        for name in sorted(SKINS):
+            if name.startswith("user-"):
+                self.theme_combo.addItem(name[5:], name)
+        for index in range(self.theme_combo.count()):
+            swatch = QtGui.QPixmap(24, 16)
+            swatch.fill(QtGui.QColor(SKINS[self.theme_combo.itemData(index)][0]))
+            self.theme_combo.setItemIcon(index, QtGui.QIcon(swatch))
         self.theme_combo.addItem(tr("经典"), "classic")
         self.theme_combo.setCurrentIndex(self.theme_combo.findData(main.theme))
         form.addRow(tr("主题"), self.theme_combo)
+        self.theme_combo.currentIndexChanged.connect(lambda: main._apply_style(self.theme_combo.currentData()))
+        self.rejected.connect(lambda: main._apply_style())
         self.zoom_spin = QtWidgets.QSpinBox()
         self.zoom_spin.setRange(85, 140)
         self.zoom_spin.setSuffix(" %")
@@ -2699,7 +2059,34 @@ class SettingsDialog(QtWidgets.QDialog):
         self.accept()
 
 
+# Accent, workbench, card edge and plot background.
+SKINS = {
+    "studio": ("#779FDF", "#111925", "#30415a", "#0e151f"),
+    "jade": ("#64c9b5", "#101d20", "#284743", "#0c171a"),
+    "iris": ("#b29bf5", "#191725", "#403857", "#14121e"),
+    "daylight": ("#315fa4", "#ebf1f8", "#c4d2e4", "#ffffff"),
+    "classic": ("#779FDF", "#10151c", "#243042", "#0b1016"),
+}
+
+
+def load_skins(folder):
+    for path in Path(folder).glob("*.json"):
+        try:
+            if path.stat().st_size > 8192:
+                continue
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            colors = tuple(data[key] for key in ("accent", "surface", "edge", "plot"))
+            if all(isinstance(c, str) and re.fullmatch(r"#[a-fA-F0-9]{6}", c) for c in colors):
+                SKINS["user-" + path.stem] = colors
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+
+
+load_skins(Path(_HERE) / "skins")
+
+
 class UpdateTask(QtCore.QThread):
+    progress = QtCore.Signal(int)
     completed = QtCore.Signal(object, object)
 
     def __init__(self, operation, parent):
@@ -2716,6 +2103,8 @@ class UpdateTask(QtCore.QThread):
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    recovered = QtCore.Signal(str)
+
     def __init__(self, config_path: str = "", parent=None):
         super().__init__(parent)
         if os.path.isfile(ICON_PATH):
@@ -2760,7 +2149,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not isinstance(self.refresh_rate, int) or not 10 <= self.refresh_rate <= 60:
             self.refresh_rate = 25
         self.theme = self.cfg.get("theme", "studio")
-        if self.theme not in ("classic", "studio"):
+        if self.theme not in SKINS:
             self.theme = "studio"
 
         cfg_count = 1
@@ -2845,6 +2234,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_frames = 0
         self.fps = 0.0
         self._last_raw_update = 0.0
+        self.draw_ms = deque(maxlen=120)
         self._next_draw = 0.0
         self._next_checkpoint = time.monotonic() + 15.0
         self._checkpoint_thread = None
@@ -2884,17 +2274,17 @@ class MainWindow(QtWidgets.QMainWindow):
         activity = QtWidgets.QFrame()
         activity.setObjectName("activityBar")
         rail = QtWidgets.QVBoxLayout(activity)
-        rail.setContentsMargins(0, 4, 0, 4)
-        rail.setSpacing(3)
+        rail.setContentsMargins(4, 7, 4, 7)
+        rail.setSpacing(6)
         shell.addWidget(activity)
-        workbench = WorkbenchSurface()
+        workbench = self.workbench = WorkbenchSurface()
         root = QtWidgets.QVBoxLayout(workbench)
         root.setContentsMargins(5, 4, 5, 5)
         root.setSpacing(4)
         shell.addWidget(workbench, 1)
 
         header = QtWidgets.QHBoxLayout()
-        header.setContentsMargins(4, 0, 4, 0)
+        header.setContentsMargins(4, 2, 4, 4)
         header.setSpacing(6)
         self.settings_btn = ActivityButton("settings", tr("设置"))
         self.settings_btn.clicked.connect(self._show_settings)
@@ -2904,6 +2294,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.record_btn.setToolTip(tr("录制收到的波形帧，结束后自动生成 CSV 文件"))
         self.record_btn.clicked.connect(self._toggle_recording)
         self.workbench_tabs = QtWidgets.QTabBar()
+        self.workbench_tabs.setObjectName("modeTabs")
         self.workbench_tabs.addTab("INFINILOG")
         self.workbench_tabs.addTab("INFINICAN")
         header.addWidget(self.workbench_tabs)
@@ -2924,9 +2315,12 @@ class MainWindow(QtWidgets.QMainWindow):
         tools_menu.addSeparator()
         tools_menu.addAction(tr("导入完整配置…", "Import complete settings…"), self._import_settings)
         tools_menu.addAction(tr("导出完整配置…", "Export complete settings…"), self._export_settings)
+        tools_menu.addAction(tr("性能诊断", "Performance"), self._diagnostics)
         tools_btn.setMenu(tools_menu)
         header.addWidget(tools_btn)
         self.update_task = None
+        self.pending_update = None
+        self.cached_archive = None
         self.update_btn = QtWidgets.QToolButton()
         self.update_btn.setText(f"v{VERSION}")
         self.update_btn.setToolTip(tr("检查更新", "Check for updates"))
@@ -2934,10 +2328,21 @@ class MainWindow(QtWidgets.QMainWindow):
             update_menu = QtWidgets.QMenu(self.update_btn)
             update_menu.addAction(tr("检查更新", "Check for updates"), self._check_update)
             update_menu.addAction(tr("从本地 ZIP 更新", "Install local ZIP"), self._local_update)
+            self.install_action = update_menu.addAction(tr("安装并重启", "Install and restart"), self._resume_update)
+            self.cached_archive = cached_package(_HERE)
+            self.install_action.setVisible(bool(self.cached_archive))
+            if self.cached_archive:
+                self.update_btn.setText(tr("待安装", "Install"))
+            self.auto_check = update_menu.addAction(tr("启动时检查更新", "Check on startup"))
+            self.auto_check.setCheckable(True)
+            self.auto_check.setChecked(self.qsettings.value("checkUpdates", True, type=bool))
+            self.auto_check.toggled.connect(lambda enabled: self.qsettings.setValue("checkUpdates", enabled))
             self.update_btn.setMenu(update_menu)
             self.update_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        header.addWidget(self.update_btn)
+        else:
+            self.update_btn.clicked.connect(self._check_update)
         header.addStretch(1)
+        header.addWidget(self.update_btn)
         self.channel_panel_btn = QtWidgets.QToolButton()
         self.channel_panel_btn.setText(tr("通道"))
         self.channel_panel_btn.setCheckable(True)
@@ -3030,6 +2435,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_channel_sidebar()
+        if hasattr(self, "fps_label"):
+            self.fps_label.setVisible(self.width() >= 830 * self.ui_zoom / 100)
 
     def _toggle_channel_sidebar(self, visible):
         self.channel_panel_override = visible
@@ -3039,7 +2446,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not hasattr(self, "right_sidebar"):
             return
         waveform = self.workbench_tabs.currentIndex() == 0
-        visible = self.channel_panel_override if self.channel_panel_override is not None else self.width() >= 720
+        visible = self.channel_panel_override if self.channel_panel_override is not None else self.width() >= max(720, round(720 * self.ui_zoom / 100))
         self.channel_panel_btn.setVisible(waveform)
         with QtCore.QSignalBlocker(self.channel_panel_btn):
             self.channel_panel_btn.setChecked(visible)
@@ -3379,7 +2786,7 @@ class MainWindow(QtWidgets.QMainWindow):
             readout=bool(cfg.get("readout", False)),
             crosshair=bool(cfg.get("crosshair", True)),
         )
-        panel.apply_theme(self.theme == "studio")
+        panel.apply_theme(self.theme)
         baseline = cfg.get("bar_center", 0)
         if type(baseline) in (float, int) and -1e12 <= baseline <= 1e12:
             panel.bar_center.setValue(baseline)
@@ -3791,6 +3198,33 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _show_help(self) -> None:
         HelpDialog(self).exec()
+
+    def _diagnostics(self):
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(tr("性能诊断", "Performance"))
+        layout = QtWidgets.QVBoxLayout(dialog)
+        label = QtWidgets.QLabel()
+        layout.addWidget(label)
+        def refresh():
+            worker = self.worker
+            job = self.csv_job
+            times = tuple(self.draw_ms) or (0,)
+            metrics = [
+                (tr("绘图均值 / 峰值", "Draw mean / peak"), f"{sum(times)/len(times):.1f} / {max(times):.1f} ms"),
+                (tr("接收帧", "Received frames"), getattr(worker, "frames", 0)),
+                (tr("暂停丢弃帧", "Paused drops"), getattr(worker, "dropped_frames", 0)),
+                (tr("解析重同步", "Parser resyncs"), getattr(getattr(worker, "parser", None), "resyncs", 0)),
+                (tr("CSV 排队行", "CSV backlog"), getattr(job, "_pending_rows", 0)),
+                (tr("CSV 已写行", "CSV rows written"), getattr(job, "rows", 0)),
+            ]
+            label.setText("\n".join(f"{key}    {value}" for key, value in metrics))
+        timer = QtCore.QTimer(dialog)
+        timer.timeout.connect(refresh)
+        timer.start(500)
+        refresh()
+        dialog.exec()
+        timer.stop()
+        dialog.deleteLater()
 
     def _show_settings(self) -> None:
         SettingsDialog(self).exec()
@@ -4418,7 +3852,7 @@ class MainWindow(QtWidgets.QMainWindow):
             theme = args.get("theme", self.theme)
             window = args.get("window_s", self.window_spin.value())
             sync = args.get("sync_x", self.sync_x)
-            if theme not in ("studio", "classic") or type(window) not in (int, float) or not 1 <= window <= 60 or not isinstance(sync, bool):
+            if theme not in SKINS or type(window) not in (int, float) or not 1 <= window <= 60 or not isinstance(sync, bool):
                 raise ValueError("Invalid display options")
             self.theme = theme
             self.window_spin.setValue(window)
@@ -4572,14 +4006,25 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_plots_from_buffer()
 
     # ------------------------------------------------------------- styling
-    def _apply_style(self) -> None:
-        studio = self.theme == "studio"
+    def _apply_style(self, preview=None) -> None:
+        theme = preview or self.theme
+        accent, surface, edge, _ = SKINS[theme]
+        base = "classic" if theme == "classic" else "studio"
+        light = QtGui.QColor(surface).lightness() > 150
+        self.workbench.setProperty("surface", surface)
+        self.workbench.setProperty("dots", edge)
+        self.workbench.update()
+        for button in self.findChildren(ActivityButton):
+            button.setProperty("accent", accent)
+            button.update()
         skin_dir = os.path.join(getattr(sys, "_MEIPASS", _HERE), "themes")
-        with open(os.path.join(skin_dir, self.theme + ".qss"), encoding="utf-8") as sheet:
+        with open(os.path.join(skin_dir, base + ".qss"), encoding="utf-8") as sheet:
             stylesheet = re.sub(r"([\d.]+)pt", lambda m: f"{float(m[1]) * self.ui_zoom / 100:g}pt", sheet.read())
-            self.setStyleSheet(stylesheet)
+            if light:
+                stylesheet += (Path(skin_dir) / "light.qss").read_text(encoding="utf8")
+            self.setStyleSheet(stylesheet.replace("#779FDF", accent).replace("@surface", surface).replace("@edge", edge))
         for panel in self._all_panels():
-            panel.apply_theme(studio)
+            panel.apply_theme(theme)
 
     # -------------------------------------------------------------- sources
     def _refresh_ports(self) -> None:
@@ -4747,6 +4192,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.restoreGeometry(geo)
         except Exception:
             pass
+        screen = self.screen() or QtGui.QGuiApplication.primaryScreen()
+        if screen and not self.isMaximized():
+            area = screen.availableGeometry().adjusted(8, 28, -8, -8)
+            self.resize(self.size().boundedTo(area.size()))
+            self.move(max(area.left(), min(self.x(), area.right() - self.width())),
+                      max(area.top(), min(self.y(), area.bottom() - self.height())))
 
     def toggle_connection(self) -> None:
         if self.worker is not None:
@@ -5208,7 +4659,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         path = self._csv_path(tr("选择录制结束后保存的 CSV 文件"))
         if path and w is self.worker and self.csv_job is None:
-            job = CsvExport(path, tuple(self.channel_names))
+            job = CsvExport(path, tuple(self.channel_names), recovery_dir=Path(self.config_path).parent / ".recordings")
             self.csv_job = job
             job.start()
             w.recorder = job
@@ -5435,6 +4886,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_plots_from_buffer()
             finished = time.perf_counter()
             # Leave a turn for the event loop after expensive view updates.
+            self.draw_ms.append((finished - started) * 1000)
             self._next_draw = finished + min(0.12, (finished - started) * 0.75)
 
     # ------------------------------------------------------------- config
@@ -5666,7 +5118,7 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
         return history_saved and config_saved
 
-    def _run_update_task(self, operation, callback, status):
+    def _run_update_task(self, operation, callback, status, quiet=False):
         self.update_btn.setEnabled(False)
         self.statusBar().showMessage(status)
         task = UpdateTask(operation, self)
@@ -5679,12 +5131,27 @@ class MainWindow(QtWidgets.QMainWindow):
             self.update_btn.setEnabled(True)
             self.statusBar().clearMessage()
             if error is not None:
-                QtWidgets.QMessageBox.warning(self, tr("更新失败", "Update failed"), error)
+                if not quiet:
+                    QtWidgets.QMessageBox.warning(self, tr("更新失败", "Update failed"), error)
             else:
                 callback(result)
 
+        task.progress.connect(self._show_update_progress)
         task.completed.connect(completed)
         task.start()
+
+    @QtCore.Slot(int)
+    def _show_update_progress(self, size):
+        self.statusBar().showMessage(tr("已读取 {:.1f} MiB · 正在校验", "Read {:.1f} MiB · Verifying").format(size / 1048576))
+
+    def _startup_check(self):
+        if self.update_task or self.cached_archive or self.pending_update or not self.auto_check.isChecked():
+            return
+        def announce(release):
+            if release:
+                self.update_btn.setText(f"↑ {release.version}")
+                self.statusBar().showMessage(tr("有可用更新，点击版本菜单查看", "Update available in the version menu"), 8000)
+        self._run_update_task(latest_release, announce, "", quiet=True)
 
     def _check_update(self):
         self._run_update_task(latest_release, self._offer_download, tr("正在检查更新…", "Checking for updates…"))
@@ -5694,11 +5161,18 @@ class MainWindow(QtWidgets.QMainWindow):
         if release is None:
             QtWidgets.QMessageBox.information(self, title, tr("暂无更新版本。", "No newer release found."))
             return
-        answer = QtWidgets.QMessageBox.question(
-            self, title,
-            tr("发现版本 {}。现在下载并校验？", "Version {} is available. Download and verify it now?").format(release.version)
-        )
-        if answer == QtWidgets.QMessageBox.StandardButton.Yes:
+        if not _FROZEN or sys.platform != "win32":
+            QtWidgets.QMessageBox.information(self, title, tr("可用版本 {} · 请在 Windows 便携版中安装", "Available {} · Install from the Windows portable app").format(release.version))
+            return
+        dialog = QtWidgets.QMessageBox(self)
+        dialog.setWindowTitle(title)
+        dialog.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        dialog.setText(tr("发现版本 {}，下载并校验？", "Download and verify {}?").format(release.version))
+        if release.notes:
+            dialog.setInformativeText(release.notes[:350])
+            dialog.setDetailedText(release.notes)
+        dialog.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No)
+        if dialog.exec() == QtWidgets.QMessageBox.StandardButton.Yes:
             self._prepare_update(release=release)
 
     def _local_update(self):
@@ -5710,11 +5184,32 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _prepare_update(self, **source):
         self._run_update_task(
-            lambda: stage_update(Path(_HERE), **source), self._install_update,
+            lambda: stage_update(Path(_HERE), progress=self.update_task.progress.emit, **source), self._install_update,
             tr("正在准备并校验更新包…", "Preparing and verifying the update…"),
         )
 
+    def _resume_update(self):
+        if self.cached_archive:
+            self._prepare_update(archive=self.cached_archive)
+        elif self.pending_update:
+            self._install_update(self.pending_update)
+
     def _install_update(self, update):
+        if self.cached_archive:
+            marker = Path(_HERE) / ".infinilog-pending"
+            if cached_package(_HERE) == self.cached_archive:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                else:
+                    shutil.rmtree(self.cached_archive.parent, ignore_errors=True)
+            self.cached_archive = None
+        if self.pending_update and self.pending_update != update:
+            shutil.rmtree(self.pending_update[0], ignore_errors=True)
+        self.pending_update = None
+        self.install_action.setVisible(False)
+        self.update_btn.setText(f"v{VERSION}")
         stage, version = update
         title = tr("安装更新", "Install update")
         answer = QtWidgets.QMessageBox.question(
@@ -5723,11 +5218,21 @@ class MainWindow(QtWidgets.QMainWindow):
                "Install {} and restart? Settings and waveform history will be saved first.").format(version),
         )
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-            shutil.rmtree(stage, ignore_errors=True)
+            try:
+                defer_update(stage)
+                self.cached_archive = stage / "package.zip"
+                shutil.rmtree(stage / "payload", ignore_errors=True)
+            except OSError:
+                self.pending_update = update
+            self.install_action.setVisible(True)
+            self.update_btn.setText(f"↑ {version}")
+            self.statusBar().showMessage(tr("可从版本菜单继续安装", "Resume installation from the version menu"), 8000)
             return
         try:
             if not self._begin_close(updating=True):
                 raise OSError(tr("保存配置或历史失败，已停止安装。", "Settings or history could not be saved. Update cancelled."))
+            (stage / "package.zip").unlink(missing_ok=True)
+            (stage / "package.zip.sha256").unlink(missing_ok=True)
             launch_installer(Path(_HERE), stage, self.config_path)
         except OSError as exc:
             self._closing = False
@@ -5742,6 +5247,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(tr("更新检查或校验正在进行。", "Update check or verification is in progress."))
             event.ignore()
             return
+        if self.pending_update:
+            shutil.rmtree(self.pending_update[0], ignore_errors=True)
+            self.pending_update = None
         self._begin_close()
         event.accept()
         super().closeEvent(event)
@@ -5799,11 +5307,22 @@ def main() -> int:
         fault_stream = None
 
     win = MainWindow(config_path=args.config)
+    if not args.screenshot:
+        index = Path(win.config_path).parent / ".recordings"
+        if index.exists():
+            def recover():
+                for path in recover_recordings(index):
+                    win.recovered.emit(str(path))
+            win.recovered.connect(lambda path: win.statusBar().showMessage(
+                tr("已恢复录制文件 ", "Recovered recording ") + path, 30000))
+            threading.Thread(target=recover, daemon=True).start()
     if args.demo:
         # 命令行演示不覆盖用户的持久化历史（不修改用户的设置）
         win._skip_history_on_close = True
     app.aboutToQuit.connect(win._begin_close)
     win.show()
+    if hasattr(win, "auto_check") and not (args.screenshot or args.demo):
+        QtCore.QTimer.singleShot(3000, win, win._startup_check)
     win._install_shortcuts()
     if not (args.demo or args.screenshot or args.port or win.tutorial_seen):
         QtCore.QTimer.singleShot(0, win._show_tutorial)
