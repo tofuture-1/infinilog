@@ -8,6 +8,14 @@
 
 平时改代码双击 `run_infinilog.bat` 验证。演示入口会把公开示例复制到 Git 忽略的 `.local/`，在演示里更改设置不会写回示例文件。
 
+## 双源发布与回退
+
+只构建一次。在 GitHub 和 [Gitee 发行页](https://gitee.com/ChaosAndAbyss/infinilog-chaos/releases) 发布相同版本标签，例如 v1.4.0，两站上传同一份 INFINILOG-portable.zip 和 INFINILOG-portable.zip.sha256。确认两站的 latest 指向预期版本。
+
+1.4 在设置中选择自动、GitHub 或 Gitee。以 GitHub 发布信息或官方页面提供的摘要为准，自动模式仅把版本与摘要一致的 Gitee 附件列为候选。下载失败或摘要不符时从备用源重新下载。手动选源时只从所选站下载 ZIP。主站不可用时，通过版本菜单选择「打开下载源 → Gitee」，核对可信摘要后使用本地升级。同站校验文件仅能检查一致性。
+
+升级前退出采集，另存配置和历史。首次写入第 3 版配置前会保留原文件的 .v1.bak 或 .v2.bak。退回旧版时先另存新配置，再恢复备份。工作区工具可以导出 1.3 波形模板，不含新组件、布局比例和锁定状态。历史继续使用 NPZ 的 ts 和 data 数组。
+
 ## 使用者安装与更新
 
 - **首次安装**：从 Releases 下载 `INFINILOG-portable.zip`，解压整个目录，双击 `INFINILOG.exe`。其旁边的 `_internal/` 包含运行库。
@@ -15,4 +23,4 @@
 - **离线升级**：用「从本地 ZIP 更新」，选比已安装版本更高的 ZIP。把打包时生成的 `INFINILOG-portable.zip.sha256` 和 ZIP 放在同一目录。
 - **从无更新入口的旧版迁移**：退出旧版，解压新版到另一个目录，再复制旧版的配置 JSON、`*_history.npz` 和 `*_history.bak.npz`。有自定义配置时，启动新版继续指定原来的 `--config` 路径。
 
-更新只交换 EXE 和 `_internal/`。旧程序保存在安装目录下的 `.infinilog-update-*/previous/`，路径记录在 `infinilog_update.log`。需要手动回退时，先退出应用，再用备份恢复这两项。
+更新只交换 EXE 和 `_internal/`。安装过程中保留回滚副本。新版正常启动 10 秒后在后台清理已成功更新的旧程序目录，包括 1.3 系列留下的备份。待安装包和失败现场保留。手动回退请从旧版发行页重新下载对应版本。

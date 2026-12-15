@@ -180,6 +180,8 @@ class ActivityButton(QtWidgets.QToolButton):
     """Paint matching line icons at one logical size on every screen."""
 
     paths = {
+        "components": (((1,1),(7,1),(7,7),(1,7),(1,1)),((11,1),(17,1),(17,7),(11,7),(11,1)),
+                       ((1,11),(7,11),(7,17),(1,17),(1,11)),((14,11),(14,17)),((11,14),(17,14))),
         "connection": (((2, 5), (10, 5), (10, 12), (2, 12), (2, 5)), ((4, 2), (4, 5)),
                        ((8, 2), (8, 5)), ((6, 12), (6, 16), (14, 16))),
         "commands": (((1, 3), (16, 3), (16, 15), (1, 15), (1, 3)), ((4, 6), (7, 9), (4, 12)),
@@ -213,10 +215,25 @@ class ActivityButton(QtWidgets.QToolButton):
             color = QtGui.QColor(self.property("accent") or "#779FDF")
         if self.icon_name == "help":
             p.setPen(QtGui.QPen(color, 1.4))
-            p.drawEllipse(QtCore.QRectF(self.rect()).center(), 11, 11)
+            p.drawEllipse(QtCore.QRectF(self.rect()).center(), 8.7, 8.7)
         p.setPen(QtGui.QPen(color, 1.4, QtCore.Qt.PenStyle.SolidLine,
                             QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin))
         p.translate((self.width() - 18) / 2, (self.height() - 18) / 2)
+        if self.icon_name == "settings":
+            p.translate(9,9)
+            p.drawEllipse(QtCore.QPointF(),3,3)
+            path = QtGui.QPainterPath()
+            for tooth in range(8):
+                for offset, radius in ((-22.5,6.4),(-12,6.4),(-9,8.7),(9,8.7),(12,6.4)):
+                    point = QtCore.QLineF.fromPolar(radius,tooth*45+offset).p2()
+                    if path.elementCount():
+                        path.lineTo(point)
+                    else:
+                        path.moveTo(point)
+            path.closeSubpath()
+            p.drawPath(path)
+            p.end()
+            return
         for path in self.paths[self.icon_name]:
             p.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x, y) for x, y in path]))
 
@@ -280,3 +297,32 @@ class FrostedCard(QtWidgets.QWidget):
         outline.addRoundedRect(QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1), 11, 11)
         painter.setClipPath(outline)
         painter.drawTiledPixmap(self.rect(), self._frost_texture())
+
+
+def plot_action_icon(action):
+    pixmap = QtGui.QPixmap(32, 32)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    pen = QtGui.QPen(QtGui.QColor("#b7c9e2"), 1.55)
+    pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    if action in ("add", "close"):
+        segments = ((2, 8, 14, 8), (8, 2, 8, 14)) if action == "add" else ((3.5, 3.5, 12.5, 12.5), (3.5, 12.5, 12.5, 3.5))
+        for x0, y0, x1, y1 in segments:
+            painter.drawLine(QtCore.QPointF(x0, y0), QtCore.QPointF(x1, y1))
+        painter.end()
+        return QtGui.QIcon(pixmap)
+    for x, y, dx, dy in ((2, 2, 1, 1), (14, 2, -1, 1), (2, 14, 1, -1), (14, 14, -1, -1)):
+        if action == "restore":
+            x, y, dx, dy = x + dx * 4, y + dy * 4, -dx, -dy
+        painter.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x + dx * 4, y))
+        painter.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x, y + dy * 4))
+    if action == "fit":
+        painter.drawLine(QtCore.QPointF(8, 4), QtCore.QPointF(8, 12))
+        for y, dy in ((4, 1), (12, -1)):
+            painter.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(6, y + 2 * dy))
+            painter.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(10, y + 2 * dy))
+    painter.end()
+    return QtGui.QIcon(pixmap)

@@ -3,6 +3,7 @@
 import base64
 from dataclasses import dataclass
 import hashlib
+from http.client import HTTPException
 import json
 import ntpath
 import os
@@ -41,6 +42,8 @@ class Release:
     archive: str
     digest: str
     notes: str = ""
+    alternatives: tuple = ()
+    source: str = "GitHub"
 
 
 def _request(url):
@@ -69,6 +72,8 @@ def latest_from_page(current):
         return None
     assets = f"{base}/download/{tag}/"
     with _request(assets + SUM_NAME) as response:
+        if hasattr(response,"geturl"):
+            check_host(response.geturl(),"github")
         digest = _digest(response.read(1024).decode("ascii"))
     return Release(version, assets + PACKAGE, digest)
 
@@ -83,6 +88,8 @@ def latest_release(current=VERSION):
         if exc.code == 404:
             return None
         raise
+    except (OSError, HTTPException, ValueError):
+        return latest_from_page(current)
     tag = release["tag_name"]
     version = release.get("name", "").strip() if tag == "INFINILOG" else tag
     if release.get("draft") or release.get("prerelease") or version_tuple(version) <= version_tuple(current):
@@ -105,8 +112,74 @@ def latest_release(current=VERSION):
         if SUM_NAME not in assets:
             raise ValueError(f"Release {version} has no SHA-256 digest")
         with _request(asset_url(SUM_NAME)) as response:
+            if hasattr(response,"geturl"):
+                check_host(response.geturl(),"github")
             published_digest = "sha256:" + response.read(1024).decode("ascii")
     return Release(version, archive, _digest(published_digest.removeprefix("sha256:")), str(release.get("body") or "")[:3000])
+
+
+GITEE = "https://gitee.com/ChaosAndAbyss/infinilog-chaos/releases"
+
+
+def find_update(source="auto", current=VERSION):
+    """GitHub authenticates version and checksum. A mirror may only supply those bytes."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    def timed(operation):
+        started = time.monotonic()
+        result = operation()
+        return result, time.monotonic() - started
+
+    def mirror():
+        with _request(GITEE + "/latest") as page:
+            final = page.geturl()
+        tag = final.rsplit("/", 1)[-1]
+        if final != GITEE + "/tag/" + tag:
+            raise ValueError("Unexpected Gitee redirect")
+        if version_tuple(tag) <= version_tuple(current):
+            return None
+        base = GITEE + "/download/" + tag + "/"
+        with _request(base + SUM_NAME) as response:
+            check_host(response.geturl(), "gitee")
+            digest = _digest(response.read(1024).decode("ascii"))
+        return Release(tag, base + PACKAGE, digest, source="Gitee")
+
+    if source == "github":
+        return latest_release(current)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        second = pool.submit(timed, mirror)
+        try:
+            primary, github_time = timed(lambda: latest_release(current))
+        except (OSError, ValueError, HTTPException) as exc:
+            raise ValueError(f"GitHub checksum unavailable. Manual download: {GITEE}/latest · {exc}") from exc
+        if primary is None:
+            return None
+        try:
+            other, mirror_time = second.result(timeout=4 if source == "auto" else 25)
+            if (other is None or version_tuple(other.version) != version_tuple(primary.version)
+                    or other.digest != primary.digest):
+                raise ValueError("Gitee version or SHA-256 mismatch")
+        except (OSError, ValueError, HTTPException) as exc:
+            if source == "gitee":
+                raise ValueError(f"Gitee unavailable: {exc}") from exc
+            return primary
+        if source == "gitee" or mirror_time < github_time:
+            return Release(primary.version, other.archive, primary.digest, primary.notes,
+                           (primary.archive,) if source == "auto" else (), "Gitee")
+        return Release(primary.version, primary.archive, primary.digest, primary.notes, (other.archive,))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def check_host(address, provider):
+    url = urlparse(address)
+    hosts = {"gitee": ("gitee.com", "foruda.gitee.com"),
+             "github": ("github.com", "release-assets.githubusercontent.com",
+                        "objects.githubusercontent.com", "github-releases.githubusercontent.com")}
+    if url.scheme != "https" or url.netloc not in hosts[provider]:
+        raise ValueError("Unexpected download host")
 
 
 def _digest(text):
@@ -116,7 +189,7 @@ def _digest(text):
     return match[1].lower()
 
 
-def stage_update(installation, *, release=None, archive=None, current=VERSION, progress=None):
+def stage_update(installation, *, release=None, archive=None, current=VERSION, progress=None, phase=None):
     """Return a verified staging directory on the same volume as the installation."""
     if (release is None) == (archive is None):
         raise ValueError("Select exactly one update source")
@@ -125,26 +198,41 @@ def stage_update(installation, *, release=None, archive=None, current=VERSION, p
         bundle = stage / "package.zip"
         if release:
             expected = release.digest
-            source = _request(release.archive)
+            addresses = (release.archive, *release.alternatives)
         else:
             archive = Path(archive)
             with archive.with_name(archive.name + ".sha256").open(encoding="ascii") as checksum:
                 expected = _digest(checksum.read(1024))
-            source = archive.open("rb")
-        digest = hashlib.sha256()
-        total = 0
-        with source, bundle.open("wb") as target:
-            while block := source.read(1024 * 1024):
-                total += len(block)
-                if total > LIMIT:
-                    raise ValueError("Update archive is too large")
-                digest.update(block)
-                target.write(block)
+            addresses = (None,)
+        for index, address in enumerate(addresses):
+            try:
+                digest = hashlib.sha256()
+                total = 0
+                with (_request(address) if address else archive.open("rb")) as source, bundle.open("wb") as target:
+                    if address and hasattr(source, "geturl"):
+                        check_host(source.geturl(), "gitee" if address.startswith(GITEE + "/") else "github")
+                    if phase:
+                        length = getattr(source, "headers", {}).get("Content-Length", "") if address else archive.stat().st_size
+                        phase("read", int(length) if str(length).isdigit() and int(length)<=LIMIT else 0)
+                    while block := source.read(1024 * 1024):
+                        total += len(block)
+                        if total > LIMIT:
+                            raise ValueError("Update archive is too large")
+                        digest.update(block)
+                        target.write(block)
+                        if progress:
+                            progress(total)
+                if digest.hexdigest() != expected:
+                    raise ValueError("Update SHA-256 does not match")
+                break
+            except (OSError, ValueError, EOFError, HTTPException):
+                if index + 1 == len(addresses):
+                    raise
                 if progress:
-                    progress(total)
-        if digest.hexdigest() != expected:
-            raise ValueError("Update SHA-256 does not match")
+                    progress(0)
 
+        if phase:
+            phase("extract", 0)
         payload = stage / "payload"
         _extract(bundle, payload)
         version = (payload / "_internal" / "version.txt").read_text(encoding="ascii").strip()
@@ -173,7 +261,7 @@ def cached_package(root):
             return None
         if archive.is_file() and not archive.is_symlink():
             return archive
-    except (OSError, ValueError):
+    except (OSError, ValueError, HTTPException):
         pass
     return None
 
@@ -251,3 +339,50 @@ def launch_installer(installation, stage, config_path):
     finally:
         if getattr(sys, "frozen", False):
             set_dll_directory(str(RESOURCES))
+
+
+def cleanup_installed(root):
+    """Remove only obsolete runtimes from logged successful swaps after startup."""
+    removed = []
+    try:
+        root = Path(root).resolve(strict=True)
+        current = version_tuple((root / "_internal/version.txt").read_text("ascii").strip())
+        if not (root / EXE).is_file():
+            return removed
+        # Windows PowerShell may have encoded the parent path using the local codepage.
+        lines = (root / "infinilog_update.log").read_bytes().splitlines()
+        marker = root / ".infinilog-pending"
+        pending = marker.read_text("ascii").strip() if marker.exists() else ""
+        for stage in root.glob(".infinilog-update-*"):
+            try:
+                if stage.name == pending or not re.fullmatch(r"\.infinilog-update-[a-z0-9_]{8}", stage.name):
+                    continue
+                suffix = b"\\" + stage.name.encode("ascii") + b"\\previous"
+                if not any(b" Update installed. Previous files: " in line and line.endswith(suffix) for line in lines):
+                    continue
+                def linked(path):
+                    return path.is_symlink() or path.is_junction()
+                if linked(stage) or stage.resolve().parent != root:
+                    continue
+                old = stage / "previous"
+                runtime = old / "_internal"
+                if any(linked(path) for path in (old,runtime,old / EXE)):
+                    continue
+                if {x.name for x in stage.iterdir()} - {"previous","payload","package.zip","package.zip.sha256"}:
+                    continue
+                if {x.name for x in old.iterdir()} != {EXE,"_internal"} or not (old / EXE).is_file():
+                    continue
+                payload = stage / "payload"
+                if linked(payload) or (payload.exists() and any(payload.iterdir())):
+                    continue
+                if any(linked(path) for path in stage.rglob("*")):
+                    continue
+                if version_tuple((runtime / "version.txt").read_text("ascii").strip()) >= current:
+                    continue
+                shutil.rmtree(stage)
+                removed.append(stage.name)
+            except (OSError, ValueError):
+                continue
+    except (OSError, ValueError):
+        pass
+    return removed

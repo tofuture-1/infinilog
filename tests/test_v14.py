@@ -1,0 +1,323 @@
+import hashlib
+from io import BytesIO
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch, Mock
+
+import numpy as np
+import app_update as updates
+import card_layout as tree
+from acquisition import SerialWorker
+from components import payload
+from config_migration import migrate
+from csv_replay import ReplayDialog
+from motion import quaternion, rotation, fuse
+from tests import test_infinilog as fixture
+from tests import test_app_update
+
+
+class ModelTests(unittest.TestCase):
+    def test_merge_split_and_invalid_layout(self):
+        root = tree.insert(tree.grid(["a","b"]), "b", "c", "left")
+        self.assertEqual(tree.leaves(root), ["a","c","b"])
+        tree.validate_layout(root, ["a","b","c"])
+        for ids in [["a","b"],["a","b","b"]]:
+            with self.assertRaises(ValueError):
+                tree.validate_layout(root, ids)
+        root["sizes"][0] = 0
+        with self.assertRaises(ValueError):
+            tree.validate_layout(root, ["a","b","c"])
+
+    def test_settings(self):
+        for version in (1,2):
+            raw = dict(version=version, theme="jade", baud=230400, channel_names=["a"],
+                       workspaces=[dict(name="A",panels=[dict(channels=[0])])])
+            new = migrate(raw)
+            self.assertEqual(new["version"],3)
+            for key in ("theme","baud","channel_names"):
+                self.assertEqual(raw[key],new[key])
+            self.assertEqual(migrate(new),new)
+            self.assertEqual(raw["version"],version)
+        with self.assertRaises(ValueError):
+            migrate(dict(workspaces=[dict(panels=[dict(type="slider", options=dict(step=0))])]))
+
+    def test_motion(self):
+        for sign in (1,-1):
+            np.testing.assert_allclose(quaternion([sign,0,0,sign]), rotation(0,0,np.pi/2),atol=1e-10)
+        for value in (0,np.nan,np.inf):
+            with self.assertRaises(ValueError):
+                quaternion([value,0,0,0])
+        data = np.zeros((6,1001))
+        data[2] = 1
+        data[5] = 90
+        state = fuse(np.arange(1001)*.001,data,(None,np.eye(3)),True,1)
+        np.testing.assert_allclose(state[1],rotation(0,0,np.pi/2),atol=1e-10)
+        np.testing.assert_allclose(fuse([2],data,state,True,1)[1],np.eye(3))
+
+    def test_mirror_policy(self):
+        master = updates.Release("v1.4.0","https://github.com/x","f"*64)
+        def mirror(url):
+            f = BytesIO(digest.encode())
+            f.geturl = lambda: url.replace("/latest","/tag/v1.4.0")
+            return f
+        with patch.object(updates,"latest_release",return_value=master),patch.object(updates,"_request",mirror):
+            digest = "e"*64
+            self.assertEqual(updates.find_update("auto","1.3.8"),master)
+            with self.assertRaises(ValueError):
+                updates.find_update("gitee","1.3.8")
+            digest = master.digest
+            self.assertEqual(updates.find_update("gitee","1.3.8").source,"Gitee")
+            self.assertEqual(len(updates.find_update("auto","1.3.8").alternatives),1)
+        with self.assertRaises(ValueError):
+            updates.check_host("https://gitee.com.invalid/file","gitee")
+
+    def test_restart_download(self):
+        case = test_app_update.AppUpdateTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.archive("1.4.0")
+        body = (case.root/updates.PACKAGE).read_bytes()
+        release = updates.Release("1.4.0","first",hashlib.sha256(body).hexdigest(),alternatives=("second",))
+        steps = []
+        with patch.object(updates,"_request",side_effect=[BytesIO(b"bad"),BytesIO(body)]):
+            stage,v = updates.stage_update(case.installed,release=release,current="1.3.8",progress=steps.append)
+        self.assertEqual((stage/"package.zip").read_bytes(),body)
+        self.assertIn(0,steps)
+
+
+class WorkspaceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture.WindowTests.setUpClass()
+
+    def setUp(self):
+        context = fixture.WindowTests()
+        self.addCleanup(context.doCleanups)
+        context.setUp()
+        self.w = context.window
+        self.root = Path(context.tmp.name)
+
+    def test_lock_undo_and_import(self):
+        w = self.w
+        ws = w._active_ws()
+        old = len(ws["panels"])
+        c = w._add_component("value")
+        w._toggle_maximize(c)
+        w._toggle_maximize(c)
+        tpl = w._template_payload("workspaces")
+        w._lock_workspace(True)
+        w._remove_panel(c)
+        self.assertIsNone(w._add_component("imu"))
+        self.assertEqual(len(ws["panels"]),old+1)
+        with self.assertRaises(ValueError):
+            w._apply_template("workspaces",tpl)
+        w._lock_workspace(False)
+        w._undo_layout()
+        self.assertEqual(len(ws["panels"]),old)
+        w._apply_template("workspaces",tpl)
+        self.assertEqual(w._active_ws()["panels"][-1].kind,"value")
+        self.assertTrue(w._save_now())
+
+    def test_unknown_card(self):
+        card = dict(type="future",id="test",metadata={"example":24})
+        self.w._apply_template("workspaces",dict(type="workspaces",version=2,
+            workspaces=[dict(name="X",panels=[card],layout="test")]))
+        self.assertEqual(self.w._workspace_state(self.w._active_ws())["panels"][0],card)
+
+    def test_controls(self):
+        w = self.w
+        worker = SerialWorker(w.buffer,"mock",115200,"JustFloat")
+        worker.running = True
+        written = []
+        worker.ser = Mock(is_open=True,write=lambda b: written.append(b) or len(b))
+        w.worker = worker
+        self.addCleanup(setattr,w,"worker",None)
+        button = w._add_component("button")
+        slider = w._add_component("slider")
+        button.options.update(mode="hold",text="on",release="off")
+        slider.options.update(text="p{value}",precision=1)
+        for c in (button,slider):
+            c.refresh(None,None,w.buffer,worker)
+            c.arm.setChecked(True)
+        button._press()
+        worker._write_pending()
+        slider.control.setValue(13)
+        slider._commit_slider()
+        worker._write_pending()
+        slider._commit_slider()
+        w._disarm_cards()
+        button.release()
+        for _ in range(3):
+            worker._write_pending()
+        self.assertEqual(written,[b"on",b"p13.0",b"off"])
+        self.assertFalse(slider.arm.isChecked())
+        self.assertEqual(payload(dict(text="AA FF",hex=True),1),b"\xaa\xff")
+
+    def test_replay_sensor_and_gravity(self):
+        c = self.w._add_component("accel")
+        c.bindings.extend(range(7))
+        c.options["remove"] = True
+        path = self.root/"s.csv"
+        path.write_text("time_s,x,y,z,w,i,j,k\n0,0,0,1,1,0,0,0\n1,1,0,1,1,0,0,0\n")
+        d = ReplayDialog(self.w,path,self.w._channel_colors())
+        self.addCleanup(d.close)
+        d.loader.join(3)
+        d._poll()
+        d.picker.setCurrentIndex(1)
+        np.testing.assert_allclose(d.preview.view.vector,[0,0,0])
+        d.seek(1)
+        np.testing.assert_allclose(d.preview.view.vector,[.5,0,0])
+        np.testing.assert_array_equal(c.view.vector,np.zeros(3))
+        self.assertIsNone(c.stamp)
+
+    def test_lock_follows_moved_tab_and_reopen(self):
+        from infinilog import MainWindow
+        w = self.w
+        w._add_workspace()
+        w._add_component("imu")
+        w._lock_workspace(True)
+        ws = w._active_ws()
+        w.workspace_tabs.tabBar().moveTab(w.current_workspace,0)
+        self.assertIs(w.workspaces[0],ws)
+        self.assertIs(w._active_ws(),ws)
+        self.assertTrue(w.lock_btn.isChecked())
+        with self.assertRaises(ValueError):
+            w._apply_ai_control("set_workspaces",{"template":w._template_payload("workspaces")})
+        path = self.root/"moved.json"
+        path.write_text(json.dumps(w._settings_snapshot()),encoding="utf8")
+        reopened = MainWindow(str(path))
+        self.addCleanup(reopened.close)
+        self.assertTrue(reopened.lock_btn.isChecked())
+        self.assertEqual(reopened._active_ws()["id"],ws["id"])
+        self.assertEqual(reopened._active_ws()["tree"],ws["tree"])
+
+    def test_v2_real_history(self):
+        from infinilog import MainWindow
+        path = self.root/"old.json"
+        history = self.root/"old_history.npz"
+        t = np.arange(20)*.02
+        frames = np.arange(40,dtype=np.float32).reshape(2,20)
+        np.savez(history,ts=t,data=frames)
+        old = dict(version=2,baud=230400,protocol="FireWater",theme="jade",channel_count=2,
+                   save_history=True,channel_names=["A","B"],
+                   workspaces=[dict(name="Scope",panels=[dict(channels=[0,1],line_channels=[1],bar_channels=[0])])])
+        path.write_text(json.dumps(old),encoding="utf8")
+        w = MainWindow(str(path))
+        try:
+            self.assertTrue(w._save_now())
+            self.assertEqual(json.loads((self.root/"old.json.v2.bak").read_text()),old)
+            self.assertEqual(w.panels[0].bar_channels,{0})
+            self.assertEqual(w.panels[0].line_channels,{1})
+            self.assertEqual(w.channel_names[:2],["A","B"])
+            self.assertEqual(w.theme,"jade")
+            np.testing.assert_allclose(w.buffer.export()[1],frames)
+        finally:
+            w.close()
+        second = MainWindow(str(path))
+        self.addCleanup(second.close)
+        np.testing.assert_allclose(second.buffer.export()[0],t)
+        np.testing.assert_allclose(second.buffer.export()[1],frames)
+
+    def test_source_change_and_backpressure(self):
+        w = self.w
+        worker = SerialWorker(w.buffer,"mock",115200,"JustFloat")
+        worker.running = True
+        worker.ser = Mock(is_open=True)
+        w.worker = worker
+        self.addCleanup(setattr,w,"worker",None)
+        c = w._add_component("slider")
+        c.options.update(text="v{value}",hz=20)
+        c.cfg["source"] = c.source_key()
+        c.refresh(None,None,w.buffer,worker)
+        c.arm.setChecked(True)
+        c.control.setSliderDown(True)
+        for i in range(1,80):
+            c.control.setValue(i)
+        self.assertEqual(worker.tx_pending.qsize(),1)
+        c.control.setSliderDown(False)
+        self.assertEqual(worker.tx_pending.qsize(),2)
+        self.assertEqual(worker.tx_pending.queue[-1][0],b"v79.00")
+        while not worker.tx_pending.full():
+            worker.send(b"q")
+        self.assertFalse(c.send(45))
+        worker.port = "other"
+        c.refresh(None,None,w.buffer,worker)
+        self.assertFalse(c.arm.isEnabled())
+        self.assertFalse(c.arm.isChecked())
+        worker._write_pending()
+        worker.ser.write.assert_not_called()
+
+    def test_invalid_import_preserves_live_layout(self):
+        ws = self.w._active_ws()
+        bad = self.w._template_payload("workspaces")
+        bad["workspaces"][0]["layout"] = "missing"
+        with self.assertRaises(ValueError):
+            self.w._apply_template("workspaces",bad)
+        self.assertIs(ws,self.w._active_ws())
+
+
+    def test_camera_pan_reset_and_fit(self):
+        from PySide6 import QtCore, QtTest
+        for kind in ("imu","accel"):
+            view = self.w._add_component(kind).view
+            before = view.camera[:]
+            button = QtCore.Qt.MouseButton.MiddleButton
+            QtTest.QTest.mousePress(view,button,pos=QtCore.QPoint(20,20))
+            QtTest.QTest.mouseMove(view,QtCore.QPoint(43,31))
+            QtTest.QTest.mouseRelease(view,button,pos=QtCore.QPoint(43,31))
+            self.assertEqual(view.camera,before)
+            self.assertEqual(view.pan,QtCore.QPointF(23,11))
+            QtTest.QTest.mouseDClick(view,QtCore.Qt.MouseButton.LeftButton)
+            self.assertTrue(view.pan.isNull())
+            if kind=="accel":
+                view.vector = np.array([-20.,2.,50.])
+            for size in ((360,95),(140,270)):
+                view.resize(*size)
+                image = view.grab().toImage()
+                self.assertFalse(image.isNull())
+                if kind=="accel":
+                    self.assertTrue(any(image.pixelColor(x,y).name()=="#ffd476"
+                                        for x in range(5,image.width()-5) for y in range(5,image.height()-5)))
+
+    def test_update_ui(self):
+        import threading
+        from PySide6 import QtTest
+        w = self.w
+        for key in ("github","gitee","auto"):
+            w._select_source(key)
+            self.assertEqual(w._settings_snapshot()["update_source"],key)
+        links = w.update_btn.menu().actions()[2]
+        self.assertEqual(links, w.release_links.menuAction())
+        self.assertEqual(len(w.release_links.actions()),2)
+        self.assertEqual(w.tools_btn.menu().actions()[2], w.layout_menu.menuAction())
+        for kind in ("imu","accel"):
+            view = w._add_component(kind).view
+            w._apply_style("daylight")
+            self.assertEqual(view.background.name(),"#ffffff")
+            w._apply_style("jade")
+            self.assertEqual(view.accent.name(),"#64c9b5")
+        gate = threading.Event()
+        done = []
+        w._run_update_task(lambda: gate.wait(4),done.append,"Checking")
+        try:
+            self.assertTrue(w.update_dialog.isVisible())
+            self.assertEqual(w.update_bar.maximum(),0)
+            w._download_names = ["Gitee","GitHub"]
+            w._download_index = 0
+            w._update_phase("read",1000)
+            w._show_update_progress(620)
+            self.assertEqual(w.update_bar.value(),620)
+            self.assertIn("62%",w.update_btn.text())
+            w._show_update_progress(0)
+            self.assertIn("GitHub",w.update_detail.text())
+            w._update_phase("extract",0)
+            self.assertEqual(w.update_bar.maximum(),0)
+        finally:
+            gate.set()
+            for i in range(100):
+                QtTest.QTest.qWait(10)
+                if done:
+                    break
+        self.assertEqual(done,[True])
+        self.assertIsNone(w.update_dialog)

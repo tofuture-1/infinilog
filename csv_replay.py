@@ -67,7 +67,20 @@ class ReplayDialog(QtWidgets.QDialog):
         for name in ("left", "bottom"):
             self.plot.getAxis(name).setTextPen("#cfd8dc")
         self.curve = self.plot.plot()
-        layout.addWidget(self.plot, 1)
+        self.views = QtWidgets.QHBoxLayout()
+        self.views.addWidget(self.plot, 2)
+        layout.addLayout(self.views, 1)
+        self.preview = None
+        self.picker = QtWidgets.QComboBox()
+        self.picker.addItem(tr("回放组件 · 无","Replay card · None"))
+        for ws in getattr(parent, "workspaces", []):
+            for card in ws["panels"]:
+                if getattr(card,"kind",None) in ("value","imu","accel"):
+                    self.picker.addItem(ws["name"] + " · " + card.title.text(), card.to_dict())
+        self.picker.setEnabled(False)
+        if self.picker.count() > 1:
+            layout.addWidget(self.picker)
+        self.picker.currentIndexChanged.connect(self._preview_card)
         self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.slider.setRange(0, 1000000)
         layout.addWidget(self.slider)
@@ -132,6 +145,29 @@ class ReplayDialog(QtWidgets.QDialog):
         self.position.valueChanged.connect(self.seek)
         self.channel.currentIndexChanged.connect(lambda: self.seek(self.current))
         self.seek(self.start)
+        self.picker.setEnabled(True)
+
+    def snapshot_range(self, start, stop, max_rows, channels):
+        right = self.times.searchsorted(stop, side="right")
+        left = max(right-max_rows, self.times.searchsorted(start))
+        return self.times[left:right], self.data[left:right, np.asarray(channels)+1].T
+
+    def _preview_card(self):
+        from components import Component
+        if self.preview:
+            self.preview.hide()
+            self.preview.deleteLater()
+            self.preview = None
+        cfg = self.picker.currentData()
+        if cfg:
+            self.preview = Component(self.parent(), cfg, QtWidgets.QToolButton())
+            if self.preview.view:
+                self.preview.view.apply_skin(self.parent().active_skin)
+            top = self.preview.layout().itemAt(0).layout()
+            for i in range(top.count()):
+                top.itemAt(i).widget().hide()
+            self.views.addWidget(self.preview, 1)
+            self.seek(self.current)
 
     def _toggle(self, running):
         self.play.setText(tr("暂停", "Pause") if running else tr("播放", "Play"))
@@ -158,6 +194,14 @@ class ReplayDialog(QtWidgets.QDialog):
                 self.position.setValue(self.current)
             self.slider.setValue(round(1000000 * (self.current - self.start) / duration))
         right = self.times.searchsorted(self.current, side="right")
+        if self.preview and right:
+            card = self.preview
+            t = float(self.times[right-1])
+            if card.stamp is not None and (t < card.stamp or t-card.stamp > .4):
+                card.reset()
+            card.refresh(t, self.data[right-1,1:], self, None)
+            if card.future:
+                QtCore.QTimer.singleShot(30, card, lambda: self._settle(card,t))
         left = max(right - 600000, self.times.searchsorted(self.current - 10))
         channel = self.channel.currentIndex()
         values = self.data[left:right, channel + 1]
@@ -165,3 +209,11 @@ class ReplayDialog(QtWidgets.QDialog):
         self.curve.setData(ts.reshape(-1), data[0], pen=self.palette_colors[channel], connect="finite")
         self.plot.setXRange(self.current - 10, self.current, padding=0)
         self.status.setText(f"{right:,} / {len(self.times):,}    ·    {self.current:.6f} / {self.end:.6f} s")
+
+    def _settle(self, card, stamp):
+        if card is self.preview and card.stamp == stamp and card.future:
+            if card.future.done():
+                right = self.times.searchsorted(stamp, side="right")
+                card.refresh(stamp, self.data[right-1,1:], self, None)
+            else:
+                QtCore.QTimer.singleShot(30, card, lambda: self._settle(card,stamp))

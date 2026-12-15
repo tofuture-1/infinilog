@@ -25,6 +25,28 @@ class AppUpdateTests(unittest.TestCase):
         (self.installed / "infinilog_config.json").write_bytes(b'{"theme":"classic"}')
         (self.installed / "custom_history.npz").write_bytes(b"history")
 
+    def test_cleanup_only_completed_older_versions(self):
+        from app_update import cleanup_installed
+        root = self.installed
+        def install(folder,version):
+            (folder / "_internal").mkdir(parents=True)
+            (folder / "_internal/version.txt").write_text(version)
+            (folder / "INFINILOG.exe").write_bytes(b"app")
+        install(root,"1.4.0")
+        stages = [root / (".infinilog-update-%08d" % i) for i in range(6)]
+        for i,stage in enumerate(stages):
+            install(stage / "previous","1.3.8" if i!=3 else "1.4.0")
+            (stage / "payload").mkdir()
+        (root / "infinilog_update.log").write_text("".join(
+            f"time Update installed. Previous files: C:\\app\\{stage.name}\\previous\n" for stage in stages[:-1]))
+        (root / ".infinilog-pending").write_text(stages[1].name)
+        (stages[2] / "recording.csv").touch()
+        (stages[4] / "payload/new.exe").touch()
+        self.assertEqual(cleanup_installed(root),[stages[0].name])
+        self.assertTrue(all(s.exists() for s in stages[1:]))
+        self.assertEqual(cleanup_installed(root),[])
+        self.assertEqual((root / "custom_history.npz").read_bytes(),b"history")
+
     def archive(self, version="1.2.0", unsafe=None):
         archive = self.root / PACKAGE
         with zipfile.ZipFile(archive, "w") as package:

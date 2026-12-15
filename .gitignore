@@ -46,6 +46,7 @@ dist/
 
 # local settings migrations
 *.json.v1.bak
+*.json.v2.bak
 *.pre-import-*.json
 
 .recordings/

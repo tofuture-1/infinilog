@@ -7,7 +7,9 @@ from pathlib import Path
 import tempfile
 
 
-SCHEMA_VERSION = 2
+from card_layout import check_ids, check_workspace
+
+SCHEMA_VERSION = 3
 MAX_CONFIG_BYTES = 4 * 1024 * 1024
 
 
@@ -49,6 +51,11 @@ def migrate(data):
             if not math.isfinite(value):
                 raise ValueError(f"Invalid {key}")
             settings[key] = int(value) if value.is_integer() else value
+    check_ids(settings.get("workspaces", []))
+    if not settings.get("workspaces"):
+        check_workspace({"panels":settings.get("panels",[])})
+    for ws in settings.get("workspaces", []):
+        check_workspace(ws)
     settings["version"] = SCHEMA_VERSION
     return settings
 

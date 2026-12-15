@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+import traceback
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -80,13 +81,16 @@ def verify(path, total):
     return count
 
 
-def run(seconds, directory):
+def run(seconds, directory, mixed=False):
     directory.mkdir(parents=True, exist_ok=False)
     progress = directory / "progress.json"
     total = seconds * RATE
     preferences = directory / "settings.json"
     panels = [{"title": f"Scope {i + 1}", "channels": list(range(CHANNELS)), "follow": True}
               for i in range(4)]
+    if mixed:
+        panels.extend({"type": kind, "bindings": list(range(n))}
+                      for kind,n in (("imu",4),("accel",3),("value",1),("slider",1)))
     preferences.write_text(json.dumps({"version": 2, "channel_count": CHANNELS, "save_history": True,
                                        "workspaces": [{"name": "Soak", "panels": panels}]}), encoding="utf-8")
     app = QtWidgets.QApplication([])
@@ -109,7 +113,42 @@ def run(seconds, directory):
     delays = {"max_ms": 0., "over_100_ms": 0, "over_500_ms": 0, "over_1000_ms": 0}
     sequence_index = None
 
+    gaps = []
+    paints = []
+    peak_queue = 0
+    main_id = threading.get_ident()
+    finished = threading.Event()
+
+    def watch_ui():
+        sampled = None
+        while not finished.wait(.1):
+            tick = last_tick
+            if tick != sampled and clock()-tick >= .45:
+                sampled = tick
+                frame = sys._current_frames().get(main_id)
+                if frame is not None:
+                    with (directory/"ui-stacks.log").open("a", encoding="utf-8") as stream:
+                        print(f"t={clock()-started:.3f}s frames={worker.frames} rows={recorder.rows}",file=stream)
+                        traceback.print_stack(frame,file=stream)
+                    del frame
+
+    def count_fps():
+        text = window.fps_label.text().split()[0]
+        if text.isdigit():
+            paints.append(int(text))
+    window.fps_timer.timeout.connect(count_fps)
+
     def update(status, **fields):
+        if gaps:
+            delays["p99_ms"] = round(sorted(gaps)[int(.99 * len(gaps))],2)
+        if paints:
+            delays["mean_fps"] = round(sum(paints)/len(paints),2)
+        if sys.platform == "win32":
+            # PROCESS_MEMORY_COUNTERS (two DWORD fields followed by eight SIZE_T fields).
+            counters = (ctypes.c_size_t * 10)()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1),ctypes.byref(counters),ctypes.sizeof(counters)):
+                delays["peak_working_set_mib"] = round(counters[8//ctypes.sizeof(ctypes.c_size_t)]/1048576,2)
+        delays["peak_queue_rows_sampled"] = peak_queue
         partial = progress.with_suffix(".tmp")
         partial.write_text(json.dumps({"status": status, "elapsed_seconds": round(clock() - started, 2),
                                        "expected_frames": total, "parsed_frames": worker.frames,
@@ -118,9 +157,16 @@ def run(seconds, directory):
         partial.replace(progress)
 
     def heartbeat():
-        nonlocal last_tick, last_progress, sequence_index
+        nonlocal last_tick, last_progress, sequence_index, peak_queue
+        peak_queue = max(peak_queue,recorder.pending.qsize())
         now = clock()
         gap = (now - last_tick) * 1000
+        if gap > 100:
+            with (directory/"ui-gaps.jsonl").open("a",encoding="utf8") as stream:
+                print(json.dumps(dict(elapsed=round(now-started,3),gap_ms=round(gap,2),
+                                      frames=worker.frames,rows=recorder.rows,
+                                      queued=recorder.pending.qsize(),phase=sequence_index)),file=stream)
+        gaps.append(gap)
         delays["max_ms"] = round(max(delays["max_ms"], gap), 2)
         for limit in (100, 500, 1000):
             if gap > limit:
@@ -154,7 +200,13 @@ def run(seconds, directory):
     with patch("infinilog.serial.Serial", return_value=virtual):
         recorder.start()
         worker.start()
-        result = app.exec()
+        watcher = threading.Thread(target=watch_ui, daemon=True)
+        watcher.start()
+        try:
+            result = app.exec()
+        finally:
+            finished.set()
+            watcher.join(1)
         timer.stop()
         elapsed = clock() - started
         if window.worker is worker:
@@ -187,6 +239,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=14400)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--mixed", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.seconds <= 14400:
         parser.error("Seconds must be 1–14400 to keep sequence numbers exact as float32")
@@ -198,7 +251,7 @@ if __name__ == "__main__":
         if not keep_awake(0x80000001):
             raise SystemExit("Could not request the temporary system wake lock")
     try:
-        raise SystemExit(run(args.seconds, args.output))
+        raise SystemExit(run(args.seconds, args.output, args.mixed))
     finally:
         if keep_awake is not None:
             keep_awake(0x80000000)
