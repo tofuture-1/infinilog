@@ -6,13 +6,78 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from localization import tr
 
 
+class ModeTabs(QtWidgets.QTabBar):
+    """Keep the native tab hit boxes and slide only the connected surface."""
+    def __init__(self):
+        super().__init__()
+        self.setMouseTracking(True)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Expanding)
+        self.position = 0.
+        self.slide = QtCore.QVariantAnimation(self)
+        self.slide.setDuration(155)
+        self.slide.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self.slide.valueChanged.connect(self._move_surface)
+        self.currentChanged.connect(self._select)
+
+    def _move_surface(self, value):
+        self.position = float(value)
+        self.update()
+
+    def _select(self, index):
+        self.slide.stop()
+        if not self.isVisible() or not self.style().styleHint(QtWidgets.QStyle.StyleHint.SH_Widget_Animate):
+            self._move_surface(index)
+            return
+        self.slide.setStartValue(self.position)
+        self.slide.setEndValue(float(index))
+        self.slide.start()
+
+    def paintEvent(self, event):
+        if self.count() != 2:
+            return super().paintEvent(event)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        accent = QtGui.QColor(self.property("accent") or "#779FDF")
+        surface = QtGui.QColor(self.property("surface") or "#111925")
+        ink = QtGui.QColor(self.property("ink") or "#c5cee0")
+        a, b = self.tabRect(0), self.tabRect(1)
+        left = a.x() + (b.x()-a.x()) * self.position
+        width = a.width() + (b.width()-a.width()) * self.position
+        rect = QtCore.QRectF(left, 4, width, self.height()+7)
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(surface)
+        p.drawRoundedRect(rect, 8, 8)
+        p.setBrush(accent)
+        p.drawRoundedRect(QtCore.QRectF(left+10, 4, width-20, 2), 1, 1)
+        hover = self.tabAt(self.mapFromGlobal(QtGui.QCursor.pos())) if self.underMouse() else -1
+        font = p.font()
+        font.setWeight(QtGui.QFont.Weight.DemiBold)
+        p.setFont(font)
+        for i in range(2):
+            label = self.tabRect(i)
+            label.setTop(0)
+            label.setBottom(self.height()-1)
+            p.setPen(accent if i in (self.currentIndex(), hover) else ink)
+            p.drawText(label, QtCore.Qt.AlignmentFlag.AlignCenter, self.tabText(i))
+        p.end()
+
+
+class AppIcon(QtWidgets.QLabel):
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        self.window().windowIcon().paint(painter, (self.width()-28)//2, (self.height()-28)//2, 28, 28)
+        painter.end()
+
+
 class Symbol(QtWidgets.QToolButton):
     def __init__(self, kind, label, callback):
         super().__init__()
         self.kind = kind
         self.setAccessibleName(label)
         self.setToolTip(label)
-        self.setFixedSize(32,30)
+        self.setFixedSize(32 if kind=="lock" else 38, 30)
+        if kind != "lock":
+            self.setObjectName("captionControl")
         self.setCheckable(kind in ("pin","lock"))
         self.clicked.connect(callback)
 
@@ -20,7 +85,7 @@ class Symbol(QtWidgets.QToolButton):
         super().paintEvent(event)
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        p.translate(self.rect().center())
+        p.translate(self.width()/2, self.height()/2)
         pen = QtGui.QPen(self.palette().buttonText().color(),1.5)
         pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
@@ -38,13 +103,13 @@ class Symbol(QtWidgets.QToolButton):
                 [(-5,-6),(5,-6),(3,-5),(3,0),(6,3),(-6,3),(-3,0),(-3,-5),(-5,-6)]]))
             p.drawLine(0,3,0,8)
         elif self.kind=="min":
-            p.drawLine(-6,3,6,3)
+            p.drawLine(-6,0,6,0)
         elif self.kind=="max":
             if self.window().isMaximized():
                 p.drawRect(-6,-3,9,9)
                 p.drawPolyline(QtGui.QPolygon([QtCore.QPoint(x,y) for x,y in [(-3,-4),(-3,-6),(6,-6),(6,3),(4,3)]]))
             else:
-                p.drawRect(-5,-5,11,11)
+                p.drawRect(-5,-5,10,10)
         else:
             p.drawLine(-5,-5,5,5)
             p.drawLine(-5,5,5,-5)
@@ -61,7 +126,7 @@ class WindowChrome:
             # Change Z-order without hiding, activating or recreating the Qt window.
             ptr = ctypes.c_void_p
             if ctypes.windll.user32.SetWindowPos(ptr(int(self.winId())), ptr(-1 if enabled else -2),
-                                                 0, 0, 0, 0, 0x0013):
+                                                 0, 0, 0, 0, 0x0213):
                 return
         state = self.windowState()
         self.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint,enabled)
@@ -70,11 +135,19 @@ class WindowChrome:
 
     def _install_header(self, central, header):
         self.title_strip = QtWidgets.QWidget()
+        self.title_strip.setObjectName("titleStrip")
         self.title_strip.setLayout(header)
-        icon = QtWidgets.QLabel()
+        self.workbench_tabs.setDrawBase(False)
+        self.workbench_tabs.setExpanding(False)
+        self.fps_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.fps_label.setMinimumWidth(65)
+        self.fps_label.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.update_btn.setObjectName("versionButton")
+        self.channel_panel_btn.setObjectName("channelsButton")
+        icon = AppIcon()
         icon.setFixedWidth(38)
         icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        icon.setPixmap(self.windowIcon().pixmap(22,22))
+        icon.setMinimumHeight(30)
         icon.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         icon.customContextMenuRequested.connect(lambda _: self._system_menu())
         header.insertWidget(0,icon)
@@ -134,21 +207,25 @@ class WindowChrome:
             if msg.message == 0xa5 and msg.wParam == 2:
                 self._system_menu()
                 return True,0
-            if msg.message in (0x84,0xa1,0xa2):
+            if msg.message == 0xa3 and msg.wParam == 2:  # WM_NCLBUTTONDBLCLK on HTCAPTION
+                self._maximize_restore()
+                return True, 0
+            if msg.message == 0x84:  # WM_NCHITTEST
                 point = self.mapFromGlobal(QtGui.QCursor.pos())
-                x,y = point.x(),point.y()
-                if msg.message==0x84 and not self.isMaximized():
-                    col = 0 if x<5 else 2 if x>=self.width()-5 else 1
-                    row = 0 if y<5 else 2 if y>=self.height()-5 else 1
-                    if (col,row)!=(1,1):
-                        return True, ((13,12,14),(10,1,11),(16,15,17))[row][col]
-                child = self.childAt(point)
-                if child is self.maximize_button:
-                    if msg.message==0x84:
-                        return True,9
-                    if msg.message==0xa2:
-                        self._maximize_restore()
-                    return True,0
-                if msg.message==0x84 and child is self.title_strip:
-                    return True,2
+                hit = self._title_hit(point)
+                if hit is not None:
+                    return True, hit
         return super().nativeEvent(event_type,message)
+
+    def _title_hit(self, point):
+        child = self.childAt(point)
+        # Client buttons need both Qt press and release events, including at the top edge.
+        if isinstance(child, QtWidgets.QAbstractButton) and self.title_strip.isAncestorOf(child):
+            return 1  # HTCLIENT
+        x, y = point.x(), point.y()
+        if not self.isMaximized():
+            col = 0 if x < 5 else 2 if x >= self.width()-5 else 1
+            row = 0 if y < 5 else 2 if y >= self.height()-5 else 1
+            if (col, row) != (1, 1):
+                return ((13, 12, 14), (10, 1, 11), (16, 15, 17))[row][col]
+        return 2 if child is self.title_strip else None

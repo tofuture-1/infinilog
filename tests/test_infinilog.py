@@ -421,6 +421,9 @@ class WindowTests(unittest.TestCase):
         panel = window.panels[0]
         panel.select_channels([0, 1])
         self.app.processEvents()
+        self.assertFalse(panel.bar_center.isVisible())
+        panel.menu_actions[1].defaultWidget().findChildren(QtWidgets.QCheckBox)[1].click()
+        self.app.processEvents()
         self.assertTrue(panel.bar_center.isVisible())
         self.assertLess(panel.time_scale.geometry().right(), panel.bar_center.geometry().left())
         self.assertLess(panel.bar_center.geometry().right(), panel.time_slider.geometry().left())

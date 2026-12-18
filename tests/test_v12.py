@@ -129,7 +129,11 @@ class V12Tests(unittest.TestCase):
         first, second = window.panels[:2]
         axis = first.plot.getAxis("left")
         self.assertEqual(axis.tickStrings([0.001, 0.002], 1, 0.001), ["0.001", "0.002"])
-        self.assertIn("e-", axis.tickStrings([1e-8], 1, 1e-8)[0])
+        for axis in (axis, first.plot.getAxis("bottom"), window.can_panel.plot.getAxis("left")):
+            self.assertEqual(axis.tickStrings([1e-8, 2e-8], 1, 1e-8), ["0.00000001", "0.00000002"])
+            self.assertEqual(axis.tickStrings([-5e5, -0., 1e6, 1.5e6], 1, 5e5),
+                             ["-500000", "0", "1000000", "1500000"])
+            self.assertEqual(axis.tickStrings([1e-14, 1e8], 1, 0), ["0.00000000000001", "100000000"])
         mime = QtCore.QMimeData()
         mime.setData(PANEL_MIME, b"1")
 
@@ -230,9 +234,44 @@ class V12Tests(unittest.TestCase):
         page._handle_message({"frames": frames, "dropped": 0})
         page._refresh()
         self.assertEqual(page.total, 2)
-        self.assertEqual(page.table.item(0, 2).text(), "FD")
+        self.assertEqual(page.model.index(1,4).data(),"FD BRS")
+        self.assertEqual(page.model.index(1,7).data(),64)
+        for i in range(100003):
+            page.add_frame(frames[(i+1)%2])
+        page._refresh()
+        self.assertEqual(page.model.rowCount(),100000)
+        self.assertEqual(page.model.index(0,0).data(),6)
+        self.assertEqual(page.model.index(99999,0).data(),100005)
+        self.assertEqual(page.model.index(999,0).data(QtCore.Qt.ItemDataRole.TextAlignmentRole),QtCore.Qt.AlignmentFlag.AlignCenter)
         self.assertEqual(len(bytes.fromhex(page.frames[-1]["data"])), 64)
         self.assertGreater(frame_seconds(page.frames[-1], 1000000, 5000000), 0)
+
+        from can_panel import export_csv
+        import tempfile
+        page.set_filter(4, "FD BRS")
+        page.set_filter(7, 64)
+        self.assertEqual(page.model.rowCount(), 50000)
+        page.set_filter(5, 0)
+        self.assertEqual(page.model.rowCount(), 0)
+        page.set_filter(5, 0x123)
+        page.add_frame(frames[0])
+        page.add_frame(frames[0])
+        page._refresh()
+        self.assertEqual(page.model.rows[0]["seq"], 9)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frames.csv"
+            export_csv(path, page.model.labels, page.model.rows[:3])
+            with path.open(encoding="utf-8-sig", newline="") as f:
+                lines = list(csv.reader(f))
+            self.assertEqual(len(lines), 4)
+            self.assertEqual(lines[1][0:1] + lines[1][4:6], ["9", "FD BRS", "0x123"])
+        page.set_filter(None)
+        page.pages.setCurrentIndex(1)
+        page._refresh()
+        self.assertTrue(len(page.curve.getData()[0]))
+        page._clear()
+        page._refresh()
+        self.assertEqual(page.model.rowCount(), 0)
 
     def test_workbench_terminal_and_filter(self):
         from types import SimpleNamespace
@@ -321,7 +360,10 @@ class V12Tests(unittest.TestCase):
         first.select_channels([0, 2])
         from PySide6.QtWidgets import QCheckBox
         line, bars = first.menu_actions[2].defaultWidget().findChildren(QCheckBox)
-        self.assertTrue(line.isChecked() and bars.isChecked())
+        self.assertTrue(line.isChecked())
+        self.assertFalse(bars.isChecked())
+        first.menu_actions[0].defaultWidget().findChildren(QCheckBox)[1].click()
+        bars.click()
         line.click()
         self.assertFalse(first.fit_btn.icon().isNull())
         self.assertFalse(first.max_btn.icon().isNull())
@@ -454,7 +496,45 @@ class V12Tests(unittest.TestCase):
         self.assertIn("Example", window.ai_analysis.toPlainText())
         self.assertGreaterEqual(window.ai_list.count(), 3)
 
+    def test_concurrent_serial_can(self):
+        w=self.window
+        w._toggle_ai()
+        api=w.read_api
+        self.assertIsNotNone(api)
+        root=api.url.rsplit("/",1)[0]
+        def read(path):
+            request=Request(root+path,headers={"Authorization":"Bearer "+api.token})
+            with build_opener(ProxyHandler({})).open(request,timeout=3) as r:
+                return json.load(r)
+        page=w.can_panel
+        page._handle_message({"devices":1})
+        page._handle_message({"opened":[1000000,5000000,True]})
+        from scripts.soak_capture import VirtualSerial, SerialWorker
+        from PySide6.QtTest import QTest
+        worker = SerialWorker(w.buffer, "virtual", 921600, "JustFloat", sample_rate=1000)
+        w.worker = worker
+        w._wire_source(worker)
+        with patch("infinilog.serial.Serial", return_value=VirtualSerial(30000)):
+            worker.start()
+            try:
+                for i in range(4):
+                    previous = worker.frames
+                    w.workbench_tabs.setCurrentIndex(i % 2)
+                    page.add_frame(decode_frame(Frame()))
+                    page._refresh()
+                    QTest.qWait(180)
+                    self.assertGreater(worker.frames, previous)
+                    self.assertEqual(read("/can/status")["total"], i+1)
+                    self.assertEqual(read("/can/frames?limit=1")["frames"][0]["seq"], i+1)
+                    self.assertTrue(read("/samples?limit=1")["rows"])
+            finally:
+                worker.stop()
+                worker.wait(3000)
+                w.worker = None
+        self.assertEqual(read("/can/statistics")["ids"][0]["count"],4)
+        self.assertEqual(len(read("/can/frames?after=2&id=0")["frames"]),2)
+        w._poll_ai()
+        w._update_ai_preview()
 
 if __name__ == "__main__":
     unittest.main()
-

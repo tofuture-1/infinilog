@@ -239,6 +239,7 @@ class Component(QtWidgets.QFrame):
         self.readout.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         if self.kind in ("imu","accel"):
             self.view = SpatialView()
+            self.view.planar = self.options.get("planar", False)
             self.view.setToolTip(tr("左键旋转 · 中键平移 · 滚轮缩放 · 双击复位",
                                     "Left: rotate · Middle: pan · Wheel: zoom · Double-click: reset"))
             if self.kind == "accel":
@@ -337,6 +338,8 @@ class Component(QtWidgets.QFrame):
             return field
 
         slots = []
+        if self.kind in ("imu", "accel"):
+            add("planar", tr("二维 XY 方向及轨迹", "2D XY direction and trail"), False)
         if self.kind == "imu":
             mode = add("mode", tr("输入", "Input"), "wxyz", [(x,x) for x in ("wxyz","xyzw","Euler","Fusion")])
             add("degrees", tr("角度用度（关闭为弧度）", "Degrees (off = radians)"), True)
@@ -433,6 +436,7 @@ class Component(QtWidgets.QFrame):
                 self.main.protocol_combo.currentData(), self.main.channel_count]
 
     def _zero(self):
+        self.view.trail.clear()
         self.zero = self.view.matrix.T @ self.zero
         self.stamp = None
 
@@ -442,6 +446,7 @@ class Component(QtWidgets.QFrame):
         self.state = (None, np.eye(3))
         self.future = None
         if self.view:
+            self.view.planar = self.options.get("planar", False)
             self.view.trail.clear()
             self.view.matrix = np.eye(3)
             self.view.vector = np.zeros(3) if self.kind == "accel" else None
@@ -642,6 +647,8 @@ class Component(QtWidgets.QFrame):
                 else:
                     matrix = quaternion(np.roll(v,1) if mode == "xyzw" else v)
                 self.view.matrix = self.zero @ matrix
+                if self.view.planar:
+                    self.view.trail = self.view.trail[-59:] + [self.view.matrix[:, 0].copy()]
                 r,p,y = np.degrees(angles(self.view.matrix))
                 self.readout.setText(f"Roll {r:.1f}°   Pitch {p:.1f}°   Yaw {y:.1f}°")
             self.view.update()
@@ -659,7 +666,7 @@ def validate_options(kind, opts):
         value = opts.get(name, 0)
         if type(value) not in (float,int) or abs(value)>1e9 or not math.isfinite(value):
             raise ValueError("Invalid numeric value")
-    for key in ("hex","degrees","remove","g"):
+    for key in ("hex","degrees","remove","g","planar"):
         if key in opts and type(opts[key]) is not bool:
             raise ValueError("Invalid option")
     modes = {"imu": ("wxyz","xyzw","Euler","Fusion"), "button": ("hold","toggle","click")}

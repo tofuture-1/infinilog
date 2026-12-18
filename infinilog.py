@@ -70,14 +70,15 @@ try:
     from localization import tr, set_language, is_english
     from serial_commands import CommandPresets, LINE_ENDINGS, encode_payload, validate_presets
     from serial_read_api import CommandGrant, SampleReadServer
+    from decimal_axis import DecimalAxis, decimal_text
     from can_panel import CanPanel
     from config_migration import SCHEMA_VERSION, read_settings, write_settings
     import card_layout as tree
     from workspace_widgets import plot_action_icon
     from components import Component, library, validate_options, KINDS
     from workspace_layout import LayoutMixin
-    from titlebar import WindowChrome, Symbol
-    from app_update import cleanup_installed, GITEE, find_update, cached_package, defer_update, VERSION, latest_release, stage_update, launch_installer
+    from titlebar import WindowChrome, Symbol, ModeTabs
+    from app_update import retained_versions, prepare_rollback, cleanup_installed, GITEE, find_update, cached_package, defer_update, VERSION, latest_release, stage_update, launch_installer
 except ImportError as exc:  # pragma: no cover
     if sys.stderr is None:
         raise
@@ -145,20 +146,6 @@ def write_config(path: str, data: dict) -> None:
 # ----------------------------------------------------------------------------
 # 右侧通道行
 # ----------------------------------------------------------------------------
-class DecimalAxis(pg.AxisItem):
-    def tickStrings(self, values, scale, spacing):
-        if not spacing or not math.isfinite(spacing):
-            return [f"{value:g}" for value in values]
-        digits = max(0, min(12, math.ceil(-math.log10(abs(spacing))) + 1))
-        return [
-            f"{value:.{min(12, max(2, digits + math.floor(math.log10(abs(value)))))}e}"
-            if value and (abs(value) < 1e-4 or abs(value) >= 1e5)
-            else (f"{value:.{digits}f}".rstrip("0").rstrip(".") if digits and abs(value) >= 0.5 * 10**-digits
-                  else f"{value:.0f}")
-            for value in values
-        ]
-
-
 class PlotNumberEdit(QtWidgets.QDoubleSpinBox):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -189,6 +176,26 @@ class PanelGrip(QtWidgets.QToolButton):
             self.setDown(False)
         else:
             super().mouseMoveEvent(event)
+
+
+def terminal_lines(batches):
+    """Join fragmented serial text before decoding, including split CRLF and UTF-8."""
+    pending = bytearray()
+    start = source = None
+    for ts, direction, chunk in batches:
+        if pending and source != direction:
+            yield start, source, bytes(pending)
+            pending.clear()
+        pieces = chunk.split(b"\n")
+        for i, piece in enumerate(pieces):
+            if not pending:
+                start, source = ts, direction
+            pending.extend(piece)
+            if i < len(pieces)-1:
+                yield start, source, bytes(pending).rstrip(b"\r")
+                pending.clear()
+    if pending:
+        yield start, source, bytes(pending).rstrip(b"\r")
 
 
 class ChannelRow(QtWidgets.QWidget):
@@ -235,9 +242,9 @@ class ChannelRow(QtWidgets.QWidget):
         self.edit.editingFinished.connect(self._commit_name_edit)
 
         self.value = QtWidgets.QLabel("—")
-        self.value.setFixedWidth(68)
+        self.value.setMinimumWidth(96)
         self.value.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-        self.value.setStyleSheet("color:#9fb3c8; font-family:Consolas,monospace;")
+        self.value.setStyleSheet("font-family:Consolas,monospace;")
 
         self.check = QtWidgets.QCheckBox()
         self.check.setObjectName("rowCheck")
@@ -255,10 +262,6 @@ class ChannelRow(QtWidgets.QWidget):
             f"QToolButton#channelSwatch {{ background: {color}; border: 0; border-radius: 0; "
             "padding: 0; min-width: 11px; max-width: 11px; min-height: 11px; max-height: 11px; }"
         )
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.value.setVisible(event.size().width() >= 155)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == QtCore.Qt.MouseButton.LeftButton and self.edit.geometry().contains(event.position().toPoint()):
@@ -340,6 +343,10 @@ class ChannelRow(QtWidgets.QWidget):
         text = "—" if v is None or not math.isfinite(v) else f"{v:.4f}"
         if self.value.text() != text:
             self.value.setText(text)
+            self.value.setToolTip(text)
+            width = self.value.fontMetrics().horizontalAdvance(text) + 8
+            if width > self.value.minimumWidth():
+                self.value.setMinimumWidth(width)
 
 
 # ----------------------------------------------------------------------------
@@ -359,8 +366,6 @@ class ChinesePlotWidget(pg.PlotWidget):
     def __init__(self, parent=None):
         axes = {name: DecimalAxis(orientation=name) for name in ("bottom", "left", "top")}
         super().__init__(parent=parent, axisItems=axes)
-        for axis in axes.values():
-            axis.enableAutoSIPrefix(False)
         self._grid_on = True
 
     def _axis_at(self, scene_pos) -> str:
@@ -506,7 +511,7 @@ class PlotPanel(FrostedCard):
     ):
         super().__init__(parent)
         self.line_channels = {int(x) for x in channels}
-        self.bar_channels = set(self.line_channels)
+        self.bar_channels = set()
         self._bar_render_key = None
         self.channel_names: list[str] = []
         self.channel_colors: list[str] = []
@@ -1049,7 +1054,7 @@ class PlotPanel(FrostedCard):
             if pts:
                 text = f"X = {x:.3f} s"
                 for name, _, value in pts:
-                    text += f"\n{name}  {value:.4g}"
+                    text += f"\n{name}  {decimal_text(value)}"
                 self.snap_dot.setData([q[1] for q in pts], [q[2] for q in pts])
                 self.snap_dot.setVisible(True)
             else:
@@ -1068,12 +1073,12 @@ class PlotPanel(FrostedCard):
         snap = self._nearest_point(scene_pos) if self.snap_enabled else None
         if snap is not None:
             x, y, name, value = snap
-            text = f"{name}\n{tr('时间')} {x:.3f} s   {tr('数值')} {value:.4g}"
+            text = f"{name}\n{tr('时间')} {x:.3f} s   {tr('数值')} {decimal_text(value)}"
             self.snap_dot.setData([x], [y])
             self.snap_dot.setVisible(True)
         else:
             x, y = float(p.x()), float(p.y())
-            text = f"{tr('时间')} {x:.3f} s   {tr('数值')} {y:.4g}"
+            text = f"{tr('时间')} {x:.3f} s   {tr('数值')} {decimal_text(y)}"
             self.snap_dot.setVisible(False)
             self.snap_dot.setData([], [])
         self.cross_v.setPos(x)
@@ -1170,7 +1175,7 @@ class PlotPanel(FrostedCard):
             label = self.bar_labels[n]
             value = float(values[channel])
             label.setColor(self.channel_colors[channel])
-            label.setText(f"{value:.6g}" if math.isfinite(value) else "—")
+            label.setText(decimal_text(value))
             label.setPos(x, max(center, value) if math.isfinite(value) else center)
             label.show()
             if math.isfinite(value):
@@ -1334,7 +1339,7 @@ class PlotPanel(FrostedCard):
         selected = {int(i) for i in indices if 0 <= int(i) < MAX_CHANNELS}
         added = selected - self.channel_indices
         self.line_channels = (self.line_channels & selected) | added
-        self.bar_channels = (self.bar_channels & selected) | added
+        self.bar_channels.intersection_update(selected)
         self._rebuild_menu()
         self._rebuild_curves()
         self._update_bar_controls()
@@ -1458,7 +1463,7 @@ class PlotPanel(FrostedCard):
         for slot, idx in enumerate(indices):
             item = self.readout_items[idx]
             value = float(data[rows[idx], -1])
-            label = f"{value:.4g}" if math.isfinite(value) else "—"
+            label = decimal_text(value)
             item.setText(f"{self.channel_names[idx]} {label}")
             item.setPos(x, y1 - spacing * (slot + 0.5))
             item.show()
@@ -1601,7 +1606,7 @@ GUIDE = (
      "顶部在波形工作台 INFINILOG 和 CAN 工作台 INFINICAN 间切换。「工作区工具」可同步当前页的时间轴、全部跟随、导出缓冲 CSV，以及保存或载入通道和工作区模板。「布局预设」新建单图、双图或四宫格。「回放 CSV」可独立选通道、暂停、调速和跳转时间。",
      "Switch between INFINILOG and INFINICAN at the top. Workspace tools synchronizes the current tab, follows live in all plots, exports buffered CSV, and saves or loads templates. Layouts creates single, dual or four-plot pages. Replay CSV supports channel selection, pause, speed and seek."),
     ("plots", "波形、柱形与时间导航", "Plots, bars and time navigation",
-     "点 + 新建工作区或图卡，双击工作区页签重命名。拖动图卡标题栏的拖柄可交换位置。下方输入时间窗长度，拖动滑条回看历史。重新开启跟随会保留时间窗宽度。在「通道」菜单分别勾选曲线和柱形，可同时显示曲线和视窗右端读数；上方为通道名，下方仍是时间。中线可设置柱形基准。右键波形可选择时间段并导出。",
+     "点 + 新建工作区或图卡，双击工作区页签重命名。拖动图卡标题栏的拖柄可交换位置。下方输入时间窗长度，拖动滑条回看历史。重新开启跟随会保留时间窗宽度。默认只画曲线。坐标使用普通十进制。在「通道」菜单分别勾选曲线和柱形，可同时显示曲线和视窗右端读数；上方为通道名，下方仍是时间。中线可设置柱形基准。右键波形可选择时间段并导出。",
      "Use + for new workspaces and plots, double-click a tab to rename it, and drag plot grips to swap positions. Type a time span and drag the navigator to inspect history. Follow preserves span. The Channel menu selects lines and bars independently; bars show the right-edge sample; Baseline sets the bar origin. Right-click a plot to select and export a time range."),
     ("channels", "通道数据", "Channel data",
      "从右侧拖动通道名或数值到某张图，双击名称可编辑。点击小色块换色，勾选框控制全局显示。窄窗口用顶部「通道」打开右栏。清空采样会保留各图卡的通道选择。",
@@ -1625,8 +1630,8 @@ GUIDE = (
      "底部 AI 活动可查看读取区间、命令参数、结果和分析摘要，也能复制 JSON。分析包含时间范围时，点「定位波形」查看对应区间并添加异常标记。",
      "AI activity shows read ranges, commands and analysis. Use Locate waveform to jump to a reported interval and mark anomalies."),
     ("can", "CAN 分析", "CAN analysis",
-     "在 INFINICAN 刷新设备、选择适配器并开始分析。可查看 CAN 或 CAN FD 的 ID、DLC、载荷和估算负载。默认沿用设备速率。设备被其他程序占用时，先释放再刷新。",
-     "Refresh devices in INFINICAN, select the adapter and start capture. Inspect IDs, DLC, payload and estimated load. The default is the adapter's current bitrate. Release the adapter from other tools before refreshing."),
+     "在 INFINICAN 刷新设备、选择适配器并开始分析。串口可同时接收。点击带 ▿ 的列名组合筛选，导出 CSV 可选当前筛选或全部缓存（最近 10 万帧）。总线负载页显示最近 60 秒估算值。",
+     "Refresh devices in INFINICAN, select the adapter and start capture. Serial capture continues. Filter via ▿ headers and export filtered or buffered frames (last 100,000). Bus load shows 60 seconds of estimates."),
     ("settings", "使用说明与重看引导", "Help and replaying this guide",
      "左下角设置可调整语言、主题、刷新率、吸附和快捷键。点左下角「?」打开使用说明，再点窗口底部「重新体验新手引导」。端口不可用时检查占用，崩溃后可在程序目录找 infinilog_crash.log。",
      "Use the lower-left settings for language, themes, refresh, snap and shortcuts. Help reopens this guide. Check port ownership if unavailable. Look for infinilog_crash.log beside the executable after a crash."),
@@ -1656,7 +1661,7 @@ HELP_TOPICS = GUIDE + (
      "将组件拖到图卡边缘，预览区域表示新卡的位置。拖动已有图卡左上角把手到另一张卡中央可交换位置，拖到边缘重新分屏。双击页签可改名，拖动页签可排序。锁只固定当前页布局，其他页仍可编辑。误操作后先解锁，在工作区工具的布局预设里撤销。恢复默认布局会跳过锁定页。",
      "Drop at an edge to split or drag a grip to the center to swap. Double-click tabs to rename and drag to reorder. Unlock the page before undoing a layout change in Layouts. Reset skips locked pages."),
     ("imu","姿态与加速度","Attitude and acceleration",
-     "点击组件右上角三个点绑定输入，按通道序号匹配。姿态可选 wxyz、xyzw、欧拉角或六轴融合。欧拉角依次为横滚、俯仰、航向。融合依次绑定 Ax、Ay、Az、Gx、Gy、Gz，角速率单位要与设备一致。六轴航向会漂移。加速度去重力需要额外的 wxyz 四元数，已去重力的数据请关闭该选项。左键旋转、中键平移、滚轮缩放、双击恢复取景。姿态归零只改变显示参考系。",
+     "点击组件右上角三个点绑定输入，按通道序号匹配。姿态可选 wxyz、xyzw、欧拉角或六轴融合。欧拉角依次为横滚、俯仰、航向。融合依次绑定 Ax、Ay、Az、Gx、Gy、Gz，角速率单位要与设备一致。六轴航向会漂移。加速度去重力需要额外的 wxyz 四元数，已去重力的数据请关闭该选项。左键旋转、中键平移、滚轮缩放、双击恢复取景。姿态归零只改变显示参考系。勾选「二维 XY 方向及轨迹」查看投影方向及最近 60 次更新的端点轨迹，并非位置轨迹。",
      "Use the three dots to bind by channel index. Select wxyz, xyzw, roll/pitch/yaw or fusion with Ax Ay Az Gx Gy Gz. Check gyro units. Yaw may drift. Gravity removal requires wxyz and raw acceleration. Left drag rotates, middle drag pans, wheel zooms and double-click resets the camera. Zero changes the reference orientation."),
     ("control","按钮与滑条发送","Button and slider output",
      "先配置命令和行尾，检查目标设备后勾选启用控制。按钮支持单击、按住或切换，后两种需填写松开或关闭命令。滑条例子 SET {value} 会插入目标数值。频率为 0 时松手发送，连续发送上限为 20 Hz。已发送仅表示串口写入成功，实际状态请查看反馈通道。切页、失焦或重连后请重新核对授权。断线时松开命令可能无法送达。",
@@ -1665,8 +1670,8 @@ HELP_TOPICS = GUIDE + (
      "需要完整数据时，开始采集后立即录制 CSV，停止录制后等待文件写完。未录制时可从工作区工具的 CSV 数据中导出当前缓冲，已被覆盖的帧无法导出。回放文件首列为 time_s，按时间递增排列。打开回放前先在工作区配置显示组件，回放时可选只读副本，通道列序应与绑定一致。停止接收会丢弃期间的新帧，冻结画面仍会采集。",
      "Record CSV for complete sessions. Export buffered CSV only includes retained samples. Replay expects time_s first in timestamp order. Configure a display card before replay and match its channel order. Freezing keeps capture running. Stopping reception discards incoming frames."),
     ("updates","更新、备份与回退","Updates and backups",
-     "点击顶栏版本号检查更新。设置下载源可选自动、GitHub 或 Gitee。自动模式只切换到版本与摘要匹配的镜像。主站无法校验时可从打开下载源进入发行页，核对可信摘要后把 ZIP 和同名 .sha256 放在一起，从本地 ZIP 更新。仅接受更高版本。更新前停止录制并导出完整配置。旧版回退可恢复配置旁的 .v2.bak 或 .v1.bak，1.3 波形模板不含组件和布局比例。",
-     "Open the version menu to check updates or choose Auto, GitHub or Gitee. Auto requires matching version and checksum. For offline updates verify the ZIP and keep its .sha256 alongside it. Only newer versions are accepted. Finish recording and export settings first. Restore .v2.bak or .v1.bak for rollback. Legacy plot templates omit components and split ratios."),
+     "点击顶栏版本号检查更新。设置下载源可选自动、GitHub 或 Gitee。手动选源只查询对应平台。自动模式并行查询两个平台，优先选择可校验的最新版本，同版本摘要冲突时停止。离线时可从打开下载源进入发行页，核对可信摘要后把 ZIP 和同名 .sha256 放在一起，从本地 ZIP 更新。仅接受更高版本。更新前停止录制并导出完整配置。旧版回退可恢复配置旁的 .v2.bak 或 .v1.bak，1.3 波形模板不含组件和布局比例。",
+     "Open the version menu to check updates or choose Auto, GitHub or Gitee. Manual sources work independently. Auto chooses the newest available version and stops on conflicting checksums for the same version. For offline updates verify the ZIP and keep its .sha256 alongside it. Only newer versions are accepted. Finish recording and export settings first. Restore .v2.bak or .v1.bak for rollback. Legacy plot templates omit components and split ratios."),
 )
 
 
@@ -1944,11 +1949,25 @@ class SettingsDialog(QtWidgets.QDialog):
         self.theme_combo.addItem(tr("经典"), "classic")
         self.theme_combo.setCurrentIndex(self.theme_combo.findData(main.theme))
         form.addRow(tr("主题"), self.theme_combo)
+        skins = QtWidgets.QHBoxLayout()
+        for importing, label in [(True, tr("导入皮肤", "Import skin")), (False, tr("导出皮肤", "Export skin"))]:
+            button = QtWidgets.QPushButton(label)
+            button.clicked.connect(lambda _, mode=importing: self._skin_file(mode))
+            skins.addWidget(button)
+        form.addRow(skins)
         self.update_source = QtWidgets.QComboBox()
         for key, label in (("auto",tr("自动","Auto")),("github","GitHub"),("gitee","Gitee")):
             self.update_source.addItem(label,key)
         self.update_source.setCurrentIndex(self.update_source.findData(main.update_source))
         form.addRow(tr("更新下载源","Update download source"),self.update_source)
+        self.keep_version = QtWidgets.QCheckBox(tr("更新时保留当前版本供回退", "Keep current version for rollback"))
+        self.keep_version.setChecked(main.keep_version)
+        form.addRow(self.keep_version)
+        if _FROZEN and sys.platform == "win32":
+            for version, folder in retained_versions(_HERE):
+                restore = QtWidgets.QPushButton(tr("回退到 ", "Restore ") + version)
+                restore.clicked.connect(lambda _, path=folder: self._rollback(path))
+                form.addRow(restore)
         self.system_caption = QtWidgets.QCheckBox()
         self.system_caption.setChecked(not main.integrated)
         form.addRow(tr("系统标题栏（重启生效）","System title bar (restart)"),self.system_caption)
@@ -2073,6 +2092,47 @@ class SettingsDialog(QtWidgets.QDialog):
         row.addWidget(cancel_btn)
         lay.addLayout(row)
 
+    def _rollback(self, folder):
+        self.reject()
+        self.main._run_update_task(lambda: prepare_rollback(_HERE, folder),
+                                   lambda update: self.main._install_update(update, rollback=True),
+                                   tr("正在准备回退…", "Preparing rollback…"))
+
+    def _skin_file(self, importing):
+        dialog = QtWidgets.QFileDialog
+        keys = ("accent", "surface", "edge", "plot")
+        try:
+            if importing:
+                name, _ = dialog.getOpenFileName(self, tr("导入皮肤", "Import skin"), "", "JSON (*.json)")
+                if not name:
+                    return
+                path = Path(name)
+                if path.stat().st_size > 8192:
+                    raise ValueError("Maximum 8 KiB")
+                data = json.loads(path.read_text("utf-8-sig"))
+                colors = tuple(data[k] for k in keys)
+                if not all(isinstance(c, str) and re.fullmatch("#[0-9a-fA-F]{6}", c) for c in colors):
+                    raise ValueError("Expected #RRGGBB")
+                folder = SKIN_FOLDER
+                folder.mkdir(exist_ok=True)
+                dest = folder / (path.stem + ".json")
+                if dest.resolve() != path.resolve():
+                    with dest.open("x", encoding="utf8") as stream:
+                        json.dump(dict(zip(keys, colors)), stream, indent=2)
+                key = "user-" + path.stem
+                SKINS[key] = colors
+                if self.theme_combo.findData(key) < 0:
+                    self.theme_combo.addItem(path.stem, key)
+                self.theme_combo.setCurrentIndex(self.theme_combo.findData(key))
+                self.main._apply_style(key)
+            else:
+                key = self.theme_combo.currentData()
+                name, _ = dialog.getSaveFileName(self, tr("导出皮肤", "Export skin"), key+".json", "JSON (*.json)")
+                if name:
+                    Path(name).write_text(json.dumps(dict(zip(keys, SKINS[key])), indent=2), "utf8")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QtWidgets.QMessageBox.warning(self, tr("主题"), str(exc))
+
     def _apply(self) -> None:
         m = self.main
         keys = {key: field.keySequence().toString(QtGui.QKeySequence.SequenceFormat.PortableText)
@@ -2093,6 +2153,7 @@ class SettingsDialog(QtWidgets.QDialog):
             m.can_panel.discover()
 
         m.language = self.language_combo.currentData()
+        m.keep_version = self.keep_version.isChecked()
         m._select_source(self.update_source.currentData())
         m.qsettings.setValue("integrated", not self.system_caption.isChecked())
         m.theme = self.theme_combo.currentData()
@@ -2144,7 +2205,8 @@ def load_skins(folder):
             continue
 
 
-load_skins(Path(_HERE) / "skins")
+SKIN_FOLDER = Path(_HERE) / "skins"
+load_skins(SKIN_FOLDER)
 
 
 class UpdateTask(QtCore.QThread):
@@ -2319,6 +2381,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.integrated = sys.platform == "win32" and self.qsettings.value("integrated",True,type=bool)
         if self.integrated:
             self.setWindowFlag(QtCore.Qt.WindowType.FramelessWindowHint, True)
+        self.keep_version = self.cfg.get("keep_version") is True
         self.update_source = self.cfg.get("update_source","auto")
         if self.update_source not in ("auto","github","gitee"):
             self.update_source = "auto"
@@ -2356,8 +2419,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         shell.addWidget(workbench, 1)
 
         header = QtWidgets.QHBoxLayout()
-        header.setContentsMargins(4, 2, 4, 4)
-        header.setSpacing(6)
+        header.setContentsMargins(4, 0, 2, 0)
+        header.setSpacing(2)
         self.settings_btn = ActivityButton("settings", tr("设置"))
         self.settings_btn.clicked.connect(self._show_settings)
         self.help_btn = ActivityButton("help", tr("使用说明"))
@@ -2365,7 +2428,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.record_btn = QtWidgets.QPushButton(tr("开始录制 CSV"))
         self.record_btn.setToolTip(tr("录制收到的波形帧，结束后自动生成 CSV 文件"))
         self.record_btn.clicked.connect(self._toggle_recording)
-        self.workbench_tabs = QtWidgets.QTabBar()
+        self.workbench_tabs = ModeTabs()
+        self.workbench_tabs.setMinimumHeight(34)
         self.workbench_tabs.setObjectName("modeTabs")
         self.workbench_tabs.addTab("INFINILOG")
         self.workbench_tabs.addTab("INFINICAN")
@@ -2415,17 +2479,17 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.release_links = links = update_menu.addMenu(tr("打开下载源", "Open release page"))
         for name, url in (("GitHub","https://github.com/tofuture-1/infinilog/releases"), ("Gitee",GITEE)):
             links.addAction(name, lambda checked=False, link=url: QtGui.QDesktopServices.openUrl(QtCore.QUrl(link)))
-        update_menu.addSeparator()
         self.update_btn.setMenu(update_menu)
         self.update_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
         if _FROZEN and sys.platform == "win32":
-            update_menu.addAction(tr("从本地 ZIP 更新", "Install local ZIP"), self._local_update)
+            advanced = update_menu.addMenu(tr("更多更新选项", "More update options"))
+            advanced.addAction(tr("从本地 ZIP 更新", "Install local ZIP"), self._local_update)
             self.install_action = update_menu.addAction(tr("安装并重启", "Install and restart"), self._resume_update)
             self.cached_archive = cached_package(_HERE)
             self.install_action.setVisible(bool(self.cached_archive))
             if self.cached_archive:
                 self.update_btn.setText(tr("待安装", "Install"))
-            self.auto_check = update_menu.addAction(tr("启动时检查更新", "Check on startup"))
+            self.auto_check = advanced.addAction(tr("启动时检查更新", "Check on startup"))
             self.auto_check.setCheckable(True)
             self.auto_check.setChecked(self.qsettings.value("checkUpdates", True, type=bool))
             self.auto_check.toggled.connect(lambda enabled: self.qsettings.setValue("checkUpdates", enabled))
@@ -2463,6 +2527,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if isinstance(rates, list) and len(rates) == 2 and all(type(value) is int and 10000 <= value <= 8000000 for value in rates):
             self.can_panel.rate_override = tuple(rates)
         self.can_panel.settings.clicked.connect(lambda: SettingsDialog(self, section_name="can").exec())
+        self.can_panel.apply_skin(SKINS[self.theme])
         self.center_pages.addWidget(self.can_panel)
         self.right_sidebar = self._build_channel_panel()
         self.sidebar = QtWidgets.QStackedWidget()
@@ -2473,7 +2538,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         top_split.setStretchFactor(0, 0)
         top_split.setStretchFactor(1, 1)
         top_split.setStretchFactor(2, 0)
-        top_split.setSizes([275, 950, 245])
+        self.top_split = top_split
+        right = self.cfg.get("channel_width", 295)
+        self.channel_width = max(190, min(950, right)) if type(right) is int else 295
+        top_split.setSizes([275, max(300, self.width()-320-self.channel_width), self.channel_width])
+        top_split.splitterMoved.connect(self._remember_channel_width)
 
         main_split.addWidget(top_split)
         self.bottom_tabs = self._build_bottom_tabs()
@@ -2536,6 +2605,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.workbench_tabs.setTabText(0,"LOG" if compact else "INFINILOG")
             self.workbench_tabs.setTabText(1,"CAN" if compact else "INFINICAN")
             self.channel_panel_btn.setText("◫" if compact else tr("通道"))
+
+    def _remember_channel_width(self, position, index):
+        if self.right_sidebar.isVisible():
+            self.channel_width = self.right_sidebar.width()
+            self._schedule_save()
 
     def _toggle_channel_sidebar(self, visible):
         self.channel_panel_override = visible
@@ -2924,7 +2998,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             saved = cfg.get(key)
             if isinstance(saved, list):
                 return {i for i in saved if type(i) is int and 0 <= i < MAX_CHANNELS}
-            return set() if cfg.get("view_mode") == legacy_disabled else set(channels)
+            return set() if cfg.get("view_mode", "line") == legacy_disabled else set(channels)
 
         panel.line_channels = restored("line_channels", "bar")
         panel.bar_channels = restored("bar_channels", "line")
@@ -3578,7 +3652,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
 
         head = QtWidgets.QHBoxLayout()
         self.channel_count_label = QtWidgets.QLabel(tr("通道数 {}", "{} channels").format(self.channel_count))
-        self.channel_count_label.setStyleSheet("font-weight:600; color:#e6edf3;")
+        self.channel_count_label.setStyleSheet("font-weight:600;")
         self.reset_names_btn = QtWidgets.QPushButton(tr("重置名称"))
         self.reset_names_btn.setToolTip(tr("把所有通道名恢复为 通道1、通道2 ..."))
         self.reset_names_btn.clicked.connect(self._reset_names)
@@ -3646,7 +3720,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         rbar.addWidget(self.raw_mode)
 
         self.raw_ts = QtWidgets.QCheckBox(tr("时间戳"))
-        self.raw_ts.setToolTip(tr("显示每批数据的接收时间。", "Show the receive timestamp for each batch."))
+        self.raw_ts.setToolTip(tr("文本按行显示首批接收时间，精确到毫秒。", "Text lines show the first received chunk time in milliseconds."))
         rbar.addWidget(self.raw_ts)
 
         self.raw_pause_btn = QtWidgets.QPushButton(tr("停止接收"))
@@ -3796,11 +3870,14 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.ai_copy_request.setEnabled(False)
         self.ai_copy_request.clicked.connect(self._copy_ai_request)
         self.ai_copy_raw = QtWidgets.QPushButton(tr("复制原始数据请求", "Copy raw request"))
+        self.ai_copy_can = QtWidgets.QPushButton(tr("复制 CAN 帧请求","Copy CAN request"))
+        self.ai_copy_can.setEnabled(False)
+        self.ai_copy_can.clicked.connect(lambda: self._copy_ai_request(can=True))
         self.ai_copy_raw.setEnabled(False)
         self.ai_copy_raw.clicked.connect(lambda: self._copy_ai_request(raw=True))
         self.ai_status = QtWidgets.QLabel(tr("本地接口已停止"))
         self.ai_status.setWordWrap(True)
-        for control in (self.ai_toggle, self.ai_copy_request, self.ai_copy_raw, self.ai_status):
+        for control in (self.ai_toggle, self.ai_copy_request, self.ai_copy_raw, self.ai_copy_can, self.ai_status):
             tools.addWidget(control)
         tools.addStretch()
         layout.addLayout(tools)
@@ -3880,12 +3957,13 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.ai_toggle.setText(tr("启动本地接口"))
             self.ai_copy_request.setEnabled(False)
             self.ai_copy_raw.setEnabled(False)
+            self.ai_copy_can.setEnabled(False)
             self.ai_allow_send.setEnabled(False)
             self.ai_control.setChecked(False)
             self.ai_control.setEnabled(False)
             return
         try:
-            self.read_api = SampleReadServer(self.buffer.snapshot_range, self.channel_names[:self.channel_count])
+            self.read_api = SampleReadServer(self.buffer.snapshot_range, self.channel_names[:self.channel_count], self.can_panel.read_can)
         except OSError as exc:
             QtWidgets.QMessageBox.warning(self, tr("接口启动失败"), str(exc))
             return
@@ -3894,6 +3972,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.ai_toggle.setText(tr("停止本地接口"))
         self.ai_copy_request.setEnabled(True)
         self.ai_copy_raw.setEnabled(True)
+        self.ai_copy_can.setEnabled(True)
         self.ai_control.setEnabled(True)
         self.ai_allow_send.setEnabled(isinstance(self.worker, SerialWorker))
 
@@ -3944,10 +4023,12 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                    f"""-H "X-Reader: AI" -H "Content-Type: application/json" --data-binary '@-' "{url}" """).rstrip()
         QtWidgets.QApplication.clipboard().setText(command)
 
-    def _copy_ai_request(self, raw=False):
+    def _copy_ai_request(self, raw=False, can=False):
         api = self.read_api
         if api is not None:
             url = api.url.replace("/samples", "/raw?limit=4096") if raw else api.url + "?limit=200"
+            if can:
+                url = api.url.replace("/samples","/can/frames?limit=200")
             command = f'curl.exe --noproxy 127.0.0.1 -H "Authorization: Bearer {api.token}" -H "X-Reader: AI" "{url}"'
             QtWidgets.QApplication.clipboard().setText(command)
 
@@ -4114,7 +4195,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 rows = event.payload.get("rows", [])
                 at = time.strftime("%H:%M:%S", time.localtime(event.received_at))
                 span = f" · {rows[0][0]:.3f}–{rows[-1][0]:.3f} s" if rows else ""
-                if "control" in event.payload:
+                if event.payload.get("source")=="can":
+                    amount = event.payload["endpoint"] + " · " + str(len(event.payload.get("frames",[])) if "frames" in event.payload else event.payload["total"])
+                elif "control" in event.payload:
                     action = event.payload["control"]
                     amount = f'{action["tool"]} · {action["status"]}'
                 elif "command" in event.payload:
@@ -4149,6 +4232,23 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         channels, rows = payload.get("channels", []), payload.get("rows", [])
         self.ai_show_range.setEnabled(bool(rows))
         self.ai_copy_rows.setEnabled(bool(payload))
+        if payload.get("source")=="can":
+            if "frames" in payload:
+                labels = [tr("序号","No."),tr("时间","Time"),"ID","HEX"]
+                data = [(r["seq"],r["time"],hex(r["id"]),r["data"]) for r in payload["frames"]]
+            elif "ids" in payload:
+                labels = ["ID",tr("扩展","Extended"),tr("帧数","Frames"),""]
+                data = [(hex(r["id"]),r["extended"],r["count"],"") for r in payload["ids"]]
+            else:
+                labels = [tr("设备","Device"),tr("帧数","Frames"),"fps",tr("负载","Load")]
+                data = [(payload.get("device",""),payload["total"],payload.get("fps",0),f'{payload.get("load",0):.1%}')]
+            self.ai_preview.clearContents()
+            self.ai_preview.setHorizontalHeaderLabels(labels)
+            self.ai_preview.setRowCount(len(data))
+            for i,row in enumerate(data):
+                for j,value in enumerate(row):
+                    self.ai_preview.setItem(i,j,QtWidgets.QTableWidgetItem(str(value)))
+            return
         if "control" in payload:
             action = payload["control"]
             self.ai_preview.clearContents()
@@ -4240,6 +4340,10 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         accent, surface, edge, _ = SKINS[theme]
         base = "classic" if theme == "classic" else "studio"
         light = QtGui.QColor(surface).lightness() > 150
+        self.workbench_tabs.setProperty("surface", surface)
+        self.workbench_tabs.setProperty("accent", accent)
+        self.workbench_tabs.setProperty("ink", "#354563" if light else "#c5cee0")
+        self.workbench_tabs.update()
         self.workbench.setProperty("surface", surface)
         self.workbench.setProperty("dots", edge)
         self.workbench.update()
@@ -4259,9 +4363,34 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 stylesheet += (Path(skin_dir) / "light.qss").read_text(encoding="utf8")
             QtCore.QDir.setSearchPaths("skinassets", [skin_dir])
             stylesheet += """
-            QComboBox, QSpinBox, QDoubleSpinBox { padding-right: 20px; }
+            QWidget#titleStrip { background: @title; border: none; }
+            QWidget#titleStrip QLabel, QWidget#titleStrip QTabBar#modeTabs,
+            QWidget#titleStrip QToolButton {
+                background: transparent; color: @headerInk; border: none; margin: 0;
+            }
+            QWidget#titleStrip QTabBar#modeTabs::tab {
+                background: transparent; color: @headerInk; border: none; border-radius: 0;
+                border-bottom: 2px solid transparent; padding: 5px 13px 3px; font-weight: 600;
+            }
+            QWidget#titleStrip QToolButton { padding: 4px 9px; border-radius: 5px; }
+            QWidget#titleStrip QToolButton#versionButton { padding-right: 18px; }
+            QWidget#titleStrip QToolButton#versionButton::menu-indicator {
+                image: url(skinassets:down.svg); subcontrol-origin: padding;
+                subcontrol-position: center right; width: 10px; height: 6px; right: 4px;
+            }
+            QWidget#titleStrip QToolButton#captionControl { padding: 0; }
+            QWidget#titleStrip QToolButton:checked { color: #779FDF; }
+            QWidget#titleStrip QToolButton:hover {
+                background: @edge;
+            }
+            QWidget#titleStrip QToolButton:pressed { background: @edge; color: #779FDF; }
+            QWidget#panelCard QToolButton#plotAction, QWidget#panelCard QPushButton, QWidget#panelCard QLineEdit {
+                background: @surface; border: 1px solid @edge; }
+            QWidget#panelCard QPushButton:hover, QWidget#panelCard QToolButton#plotAction:hover { border-color: #779FDF; }
+            QCheckBox#rowCheck { padding: 0; margin: 0; border: none; min-width: 18px; }
+            QComboBox, QSpinBox, QDoubleSpinBox { padding-right: 24px; }
             QSpinBox::up-button, QDoubleSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::down-button {
-                subcontrol-origin: padding; width: 18px; border: none; background: transparent;
+                subcontrol-origin: padding; right: 3px; width: 18px; border: none; background: transparent;
             }
             QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-position: top right; }
             QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-position: bottom right; }
@@ -4271,7 +4400,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 padding: 3px; outline: 0; selection-background-color: transparent; }
             QComboBox QAbstractItemView::item { padding: 4px 6px; border-radius: 5px; }
             QComboBox QAbstractItemView::item:selected { background: #779FDF; color: @selectedInk; }
-            QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right;
+            QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; right: 3px;
                 width: 18px; border: none; background: transparent; }
             QComboBox::down-arrow { image: url(skinassets:down.svg); width: 10px; height: 6px; }
             QMenu::item { padding: 5px 22px; }
@@ -4279,7 +4408,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 border: 1px solid #8093ab; background: transparent; image: none; }
             QMenu::indicator:checked { background: #779FDF; border-color: #779FDF; }
             """
-            self.setStyleSheet(stylesheet.replace("@selectedInk","#101925" if QtGui.QColor(accent).lightness()>145 else "white").replace("#779FDF", accent).replace("@surface", surface).replace("@edge", edge))
+            self.setStyleSheet(stylesheet.replace("@title", QtGui.QColor(surface).darker(108 if light else 150).name()).replace("@headerInk", "#354563" if light else "#c5cee0").replace("#202c3c", QtGui.QColor(surface).lighter(115).name()).replace("@selectedInk","#101925" if QtGui.QColor(accent).lightness()>145 else "white").replace("#779FDF", accent).replace("@surface", surface).replace("@edge", edge))
         for combo in self.findChildren(QtWidgets.QComboBox):
             if not combo.property("styledOptions"):
                 combo.setItemDelegate(QtWidgets.QStyledItemDelegate(combo))
@@ -4293,6 +4422,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 card.view.apply_skin(SKINS[theme])
         for panel in self._all_panels():
             panel.apply_theme(theme)
+        self.can_panel.apply_skin(SKINS[theme])
 
     # -------------------------------------------------------------- sources
     def _refresh_ports(self) -> None:
@@ -4857,10 +4987,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             if not remaining:
                 break
         parts = []
-        for ts, direction, chunk in reversed(selected):
+        batches = reversed(selected)
+        for ts, direction, chunk in (batches if mode == "HEX" else terminal_lines(batches)):
             prefix = f"[{direction}] "
             if timestamps:
-                prefix = time.strftime("[%H:%M:%S]", time.localtime(ts)) + " " + prefix
+                prefix = time.strftime("[%H:%M:%S", time.localtime(ts)) + f".{int(ts*1000)%1000:03d}] " + prefix
             if mode == "HEX":
                 lines = [chunk[i:i + 16].hex(" ").upper() for i in range(0, len(chunk), 16)]
                 parts.append(prefix + ("\n" + " " * len(prefix)).join(lines))
@@ -5304,6 +5435,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             "shortcuts": self.shortcut_keys,
             "marker_modifier": self.marker_modifier,
             "theme": self.theme,
+            "keep_version": self.keep_version,
+            "channel_width": self.channel_width,
             "update_source": self.update_source,
             "language": self.language,
             "ui_zoom": self.ui_zoom,
@@ -5537,7 +5670,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
     def _offer_download(self, release):
         title = tr("检查更新", "Check for updates")
         if release is None:
-            QtWidgets.QMessageBox.information(self, title, tr("暂无更新版本。", "No newer release found."))
+            source = {"auto": "GitHub + Gitee", "github": "GitHub", "gitee": "Gitee"}[self.update_source]
+            QtWidgets.QMessageBox.information(self, title, tr(
+                "当前版本 v{} · {}\n未发现更高版本。", "Current v{} · {}\nNo newer version found.").format(VERSION, source))
             return
         if not _FROZEN or sys.platform != "win32":
             QtWidgets.QMessageBox.information(self, title, tr("可用版本 {} · 请在 Windows 便携版中安装", "Available {} · Install from the Windows portable app").format(release.version))
@@ -5578,45 +5713,57 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         elif self.pending_update:
             self._install_update(self.pending_update)
 
-    def _install_update(self, update):
-        if self.cached_archive:
-            marker = Path(_HERE) / ".infinilog-pending"
-            if cached_package(_HERE) == self.cached_archive:
+    def _install_update(self, update, rollback=False):
+        if rollback:
+            stage, version = update
+            title = tr("回退版本", "Rollback")
+            answer = QtWidgets.QMessageBox.question(self, title, tr(
+                "回退到 {} 并重启？保留当前配置和历史，旧版可能无法识别新增设置。",
+                "Restore {} and restart? Current data is retained but older versions may ignore newer settings.").format(version))
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                shutil.rmtree(stage, ignore_errors=True)
+                return
+        else:
+            if self.cached_archive:
+                marker = Path(_HERE) / ".infinilog-pending"
+                if cached_package(_HERE) == self.cached_archive:
+                    try:
+                        marker.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    else:
+                        shutil.rmtree(self.cached_archive.parent, ignore_errors=True)
+                self.cached_archive = None
+            if self.pending_update and self.pending_update != update:
+                shutil.rmtree(self.pending_update[0], ignore_errors=True)
+            self.pending_update = None
+            self.install_action.setVisible(False)
+            self.update_btn.setText(f"v{VERSION}")
+            stage, version = update
+            title = tr("安装更新", "Install update")
+            answer = QtWidgets.QMessageBox.question(
+                self, title,
+                tr("安装 {} 并重启？当前配置和波形历史会先保存。",
+                   "Install {} and restart? Settings and waveform history will be saved first.").format(version),
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
                 try:
-                    marker.unlink(missing_ok=True)
+                    defer_update(stage)
+                    self.cached_archive = stage / "package.zip"
+                    shutil.rmtree(stage / "payload", ignore_errors=True)
                 except OSError:
-                    pass
-                else:
-                    shutil.rmtree(self.cached_archive.parent, ignore_errors=True)
-            self.cached_archive = None
-        if self.pending_update and self.pending_update != update:
-            shutil.rmtree(self.pending_update[0], ignore_errors=True)
-        self.pending_update = None
-        self.install_action.setVisible(False)
-        self.update_btn.setText(f"v{VERSION}")
-        stage, version = update
-        title = tr("安装更新", "Install update")
-        answer = QtWidgets.QMessageBox.question(
-            self, title,
-            tr("安装 {} 并重启？当前配置和波形历史会先保存。",
-               "Install {} and restart? Settings and waveform history will be saved first.").format(version),
-        )
-        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-            try:
-                defer_update(stage)
-                self.cached_archive = stage / "package.zip"
-                shutil.rmtree(stage / "payload", ignore_errors=True)
-            except OSError:
-                self.pending_update = update
-            self.install_action.setVisible(True)
-            self.update_btn.setText(f"↑ {version}")
-            self.statusBar().showMessage(tr("可从版本菜单继续安装", "Resume installation from the version menu"), 8000)
-            return
+                    self.pending_update = update
+                self.install_action.setVisible(True)
+                self.update_btn.setText(f"↑ {version}")
+                self.statusBar().showMessage(tr("可从版本菜单继续安装", "Resume installation from the version menu"), 8000)
+                return
         try:
             if not self._begin_close(updating=True):
                 raise OSError(tr("保存配置或历史失败，已停止安装。", "Settings or history could not be saved. Update cancelled."))
             (stage / "package.zip").unlink(missing_ok=True)
             (stage / "package.zip.sha256").unlink(missing_ok=True)
+            if self.keep_version and not rollback:
+                (stage / "retain").write_text(VERSION, encoding="ascii")
             launch_installer(Path(_HERE), stage, self.config_path)
         except OSError as exc:
             self._closing = False
@@ -5684,7 +5831,7 @@ def main() -> int:
     )
     try:
         fault_stream = open(CRASH_LOG, "a", encoding="utf-8")
-        fault_stream.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] INFINILOG {VERSION} session\n")
+        fault_stream.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] INFINILOG {VERSION} session pid={os.getpid()} Qt={QtCore.qVersion()}\n")
         fault_stream.flush()
         faulthandler.enable(fault_stream, all_threads=True)
     except OSError:
@@ -5718,10 +5865,11 @@ def main() -> int:
         if previous != VERSION and (previous or upgraded) and win.tutorial_seen:
             notice = QtWidgets.QMessageBox(win)
             notice.setWindowTitle(tr("更新完成", "Update complete"))
+            notice.layout().addItem(QtWidgets.QSpacerItem(380, 1), notice.layout().rowCount(), 0, 1, notice.layout().columnCount())
             notice.setText(f"INFINILOG {VERSION}")
             notice.setInformativeText(tr(
-                "左侧新增组件，可与波形分屏。页签旁可锁定布局。设置中可选择 GitHub 或 Gitee 下载更新。",
-                "Combine components and plots, lock workspace layouts, and select GitHub or Gitee in Settings."))
+                "串口和 CAN 可同时接收。CAN 支持筛选、负载曲线与 CSV 导出。姿态和加速度组件新增二维视图。",
+                "Concurrent serial and CAN capture, frame filters, load trends, CSV export and 2D motion views."))
             notice.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
             notice.show()
     if not (args.demo or args.screenshot or args.port or win.tutorial_seen):
@@ -5760,6 +5908,11 @@ def main() -> int:
             win.show()
             win._install_shortcuts()
             result = app.exec()
+        if fault_stream is not None:
+            try:
+                fault_stream.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] pid={os.getpid()} Qt exit={result}\n")
+            except OSError:
+                pass
         return result
     finally:
         if fault_stream is not None:

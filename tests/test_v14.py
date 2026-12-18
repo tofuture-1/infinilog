@@ -55,22 +55,54 @@ class ModelTests(unittest.TestCase):
         np.testing.assert_allclose(state[1],rotation(0,0,np.pi/2),atol=1e-10)
         np.testing.assert_allclose(fuse([2],data,state,True,1)[1],np.eye(3))
 
-    def test_mirror_policy(self):
-        master = updates.Release("v1.4.0","https://github.com/x","f"*64)
+    def test_gitee_is_independent(self):
         def mirror(url):
-            f = BytesIO(digest.encode())
-            f.geturl = lambda: url.replace("/latest","/tag/v1.4.0")
+            self.assertTrue(url.startswith(updates.GITEE + "/"))
+            f = BytesIO(b"e"*64)
+            f.geturl = lambda: url.replace("/latest","/tag/v1.4.1")
             return f
-        with patch.object(updates,"latest_release",return_value=master),patch.object(updates,"_request",mirror):
-            digest = "e"*64
-            self.assertEqual(updates.find_update("auto","1.3.8"),master)
-            with self.assertRaises(ValueError):
-                updates.find_update("gitee","1.3.8")
-            digest = master.digest
-            self.assertEqual(updates.find_update("gitee","1.3.8").source,"Gitee")
-            self.assertEqual(len(updates.find_update("auto","1.3.8").alternatives),1)
+        with patch.object(updates,"latest_release",side_effect=AssertionError), patch.object(updates,"_request",mirror):
+            result = updates.find_update("gitee","1.4.0")
+            self.assertEqual((result.version, result.source, result.digest), ("v1.4.1", "Gitee", "e"*64))
+            self.assertIsNone(updates.find_update("gitee","1.4.1"))
         with self.assertRaises(ValueError):
             updates.check_host("https://gitee.com.invalid/file","gitee")
+
+    def test_github_is_independent(self):
+        with patch.object(updates,"latest_gitee",side_effect=AssertionError), patch.object(updates,"latest_release",return_value=None):
+            self.assertIsNone(updates.find_update("github","1.4.0"))
+
+    def test_auto_source_order_and_failure(self):
+        gh = updates.Release("v1.4.1","https://github.com/x","a"*64)
+        ge = updates.Release("v1.4.2","https://gitee.com/x","b"*64,source="Gitee")
+        with patch.object(updates,"latest_release",return_value=gh) as github, patch.object(updates,"latest_gitee",return_value=ge) as gitee:
+            self.assertEqual(updates.find_update("auto","1.4.0"), ge)
+            github.return_value = None
+            self.assertEqual(updates.find_update("auto","1.4.0"), ge)
+            github.side_effect = OSError("offline")
+            self.assertEqual(updates.find_update("auto","1.4.0"), ge)
+            gitee.return_value = None
+            with self.assertRaisesRegex(ValueError, "GitHub"):
+                updates.find_update("auto","1.4.0")
+            gitee.side_effect = ValueError("bad digest")
+            with self.assertRaisesRegex(ValueError, "Gitee"):
+                updates.find_update("auto","1.4.0")
+            github.side_effect = None
+            github.return_value = gh
+            self.assertEqual(updates.find_update("auto","1.4.0"), gh)
+            gitee.side_effect = None
+            github.return_value = None
+            self.assertIsNone(updates.find_update("auto","1.4.0"))
+
+    def test_auto_source_conflict(self):
+        gh = updates.Release("v1.4.1","https://github.com/x","a"*64)
+        ge = updates.Release("1.4.1","https://gitee.com/x","b"*64,source="Gitee")
+        with patch.object(updates,"latest_release",return_value=gh), patch.object(updates,"latest_gitee",return_value=ge) as gitee:
+            with self.assertRaisesRegex(ValueError,"SHA-256"):
+                updates.find_update("auto","1.4.0")
+            gitee.return_value = updates.Release(ge.version,ge.archive,gh.digest,source="Gitee")
+            result = updates.find_update("auto","1.4.0")
+            self.assertEqual({result.archive,*result.alternatives},{gh.archive,ge.archive})
 
     def test_restart_download(self):
         case = test_app_update.AppUpdateTests()
@@ -279,6 +311,80 @@ class WorkspaceTests(unittest.TestCase):
                 if kind=="accel":
                     self.assertTrue(any(image.pixelColor(x,y).name()=="#ffd476"
                                         for x in range(5,image.width()-5) for y in range(5,image.height()-5)))
+
+    def test_planar_and_text_frames(self):
+        w = self.w
+        for kind in ("imu", "accel"):
+            card = w._add_component(kind)
+            card.options["planar"] = True
+            card.reset()
+            view = card.view
+            self.assertTrue(view.planar)
+            view.trail = [np.array([.5, .1, 0]), np.array([.5, .8, 0])]
+            self.assertFalse(view.grab().isNull())
+            self.assertTrue(card.to_dict()["options"]["planar"])
+        w.raw_ts.setChecked(True)
+        w.raw_mode.setCurrentIndex(w.raw_mode.findData("ASCII"))
+        w.raw_segments.extend([(1.125, b"D,1,"), (1.25, b"2\r"), (1.5, b"\nD,3,4\r\n")])
+        w._update_raw_view()
+        lines = w.raw_edit.toPlainText().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].endswith(".125] [RX] D,1,2"))
+        self.assertTrue(lines[1].endswith(".500] [RX] D,3,4"))
+
+    def test_theme_exchange(self):
+        import infinilog as app
+        target = self.root / "example.json"
+        with patch.object(app, "SKIN_FOLDER", self.root / "skins"), patch.dict(app.SKINS):
+            dialog = app.SettingsDialog(self.w)
+            dialog.theme_combo.setCurrentIndex(dialog.theme_combo.findData("jade"))
+            with patch.object(app.QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(target), "")):
+                dialog._skin_file(False)
+            with patch.object(app.QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(target), "")):
+                dialog._skin_file(True)
+            self.assertEqual(app.SKINS["user-example"], app.SKINS["jade"])
+            self.assertEqual(dialog.theme_combo.currentData(), "user-example")
+            dialog.reject()
+
+    def test_title_controls(self):
+        from PySide6 import QtCore, QtTest
+        from titlebar import Symbol
+        w = self.w
+        w.showNormal()
+        w.resize(1300, 800)
+        QtTest.QTest.qWait(50)
+        tabs = w.workbench_tabs
+        self.assertEqual(tabs.geometry().bottom(), w.title_strip.rect().bottom())
+        with patch.object(w.can_panel, "discover"):
+            for index in (1, 0, 1, 0):
+                tabs.setCurrentIndex(index)
+                QtTest.QTest.qWait(35)
+                self.assertEqual(w.center_pages.currentIndex(), index)
+            QtTest.QTest.qWait(300)
+            self.assertAlmostEqual(tabs.position, 0)
+        controls = {b.kind: b for b in w.title_strip.findChildren(Symbol)}
+        if w.integrated:
+            for name in ("min", "max", "close", "pin"):
+                button = controls[name]
+                center = button.mapTo(w, button.rect().center())
+                self.assertEqual(w._title_hit(center), 1)
+                self.assertLessEqual(abs(center.y()-w.title_strip.rect().center().y()), 1)
+            self.assertEqual(w._title_hit(w.title_strip.rect().center()), 2)
+            for expected in (True, False):
+                QtTest.QTest.mouseClick(controls["max"], QtCore.Qt.MouseButton.LeftButton)
+                QtTest.QTest.qWait(30)
+                self.assertEqual(w.isMaximized(), expected)
+            import ctypes
+            from ctypes.wintypes import MSG
+            msg = MSG()
+            msg.message, msg.wParam = 0xa3, 2
+            for expected in (True, False):
+                self.assertEqual(w.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg)), (True, 0))
+                self.assertEqual(w.isMaximized(), expected)
+        panel = w.panels[0]
+        for expected in (panel, None):
+            panel.max_btn.click()
+            self.assertIs(w.workspaces[w.current_workspace]["maximized"], expected)
 
     def test_update_ui(self):
         import threading

@@ -25,6 +25,24 @@ class AppUpdateTests(unittest.TestCase):
         (self.installed / "infinilog_config.json").write_bytes(b'{"theme":"classic"}')
         (self.installed / "custom_history.npz").write_bytes(b"history")
 
+    def test_retained_rollback_payload(self):
+        from app_update import retained_versions, prepare_rollback, cleanup_installed
+        root = self.installed
+        stage = root / ".infinilog-update-abcdefgh"
+        old = stage / "previous"
+        (old / "_internal").mkdir(parents=True)
+        (old / "_internal/version.txt").write_text("1.4.0")
+        (old / "INFINILOG.exe").write_bytes(b"MZtest")
+        self.assertFalse(retained_versions(root))
+        (stage / "retain").write_text("1.4.0")
+        self.assertEqual(retained_versions(root), [("1.4.0", old)])
+        self.assertFalse(cleanup_installed(root))
+        payload, version = prepare_rollback(root, old)
+        self.assertEqual(version, "1.4.0")
+        self.assertEqual((payload / "payload/INFINILOG.exe").read_bytes(), b"MZtest")
+        self.assertTrue((old / "INFINILOG.exe").is_file())
+        self.assertEqual((root / "custom_history.npz").read_bytes(), b"history")
+
     def test_cleanup_only_completed_older_versions(self):
         from app_update import cleanup_installed
         root = self.installed

@@ -64,6 +64,7 @@ class SpatialView(QtWidgets.QWidget):
         self.matrix = np.eye(3)
         self.vector = None
         self.trail = []
+        self.planar = False
         self.apply_skin(("#779FDF","#111925","#30415a","#0e151f"))
         self.reset_camera()
 
@@ -113,10 +114,40 @@ class SpatialView(QtWidgets.QWidget):
         self.scale = min(4, max(.25, self.scale * (1.12 if event.angleDelta().y() > 0 else 1/1.12)))
         self.update()
 
+    def _draw_xy(self, painter):
+        center = QtCore.QPointF(self.width()/2, self.height()/2) + self.pan
+        radius = max(10, min(self.width(), self.height())/2 - 19) * self.scale
+        v = self.matrix[:, 0] if self.vector is None else self.vector
+        extent = max(1., *(math.hypot(*a[:2]) for a in [v, *self.trail]))
+
+        def point(a):
+            return center + QtCore.QPointF(a[0], -a[1]) * (radius / extent)
+
+        painter.setPen(QtGui.QPen(self.grid_color, 1))
+        for ratio in (.5, 1.):
+            painter.drawEllipse(center, radius*ratio, radius*ratio)
+        for delta in (QtCore.QPointF(radius, 0), QtCore.QPointF(0, radius)):
+            painter.drawLine(center-delta, center+delta)
+        painter.setPen(self.outline)
+        painter.drawText(center + QtCore.QPointF(radius+2, 4), "X")
+        painter.drawText(center - QtCore.QPointF(4, radius+3), "Y")
+        if len(self.trail) > 1:
+            painter.setPen(QtGui.QPen(self.outline, 1.5))
+            painter.drawPolyline(QtGui.QPolygonF([point(a) for a in self.trail]))
+        painter.setPen(QtGui.QPen(self.accent, 3))
+        painter.drawLine(center, point(v))
+        painter.drawEllipse(point(v), 3, 3)
+        label = "—" if math.hypot(*v[:2]) < 1e-8 else f"{math.degrees(math.atan2(v[1], v[0])):.1f}°"
+        painter.drawText(6, painter.fontMetrics().height(), label)
+
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(), self.background)
+        if self.planar:
+            self._draw_xy(painter)
+            painter.end()
+            return
         view = rotation(self.camera[0], 0, self.camera[1])
         # Fit the projected geometry, including axis labels and the acceleration trail.
         board = self.vector is None

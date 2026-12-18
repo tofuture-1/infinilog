@@ -121,56 +121,63 @@ def latest_release(current=VERSION):
 GITEE = "https://gitee.com/ChaosAndAbyss/infinilog-chaos/releases"
 
 
+def latest_gitee(current=VERSION):
+    with _request(GITEE + "/latest") as page:
+        final = page.geturl()
+    tag = final.rsplit("/", 1)[-1]
+    if final != GITEE + "/tag/" + tag:
+        raise ValueError("Unexpected Gitee redirect")
+    if version_tuple(tag) <= version_tuple(current):
+        return None
+    base = GITEE + "/download/" + tag + "/"
+    with _request(base + SUM_NAME) as response:
+        check_host(response.geturl(), "gitee")
+        digest = _digest(response.read(1024).decode("ascii"))
+    return Release(tag, base + PACKAGE, digest, source="Gitee")
+
+
 def find_update(source="auto", current=VERSION):
-    """GitHub authenticates version and checksum. A mirror may only supply those bytes."""
-    from concurrent.futures import ThreadPoolExecutor
-    import time
-
-    def timed(operation):
-        started = time.monotonic()
-        result = operation()
-        return result, time.monotonic() - started
-
-    def mirror():
-        with _request(GITEE + "/latest") as page:
-            final = page.geturl()
-        tag = final.rsplit("/", 1)[-1]
-        if final != GITEE + "/tag/" + tag:
-            raise ValueError("Unexpected Gitee redirect")
-        if version_tuple(tag) <= version_tuple(current):
-            return None
-        base = GITEE + "/download/" + tag + "/"
-        with _request(base + SUM_NAME) as response:
-            check_host(response.geturl(), "gitee")
-            digest = _digest(response.read(1024).decode("ascii"))
-        return Release(tag, base + PACKAGE, digest, source="Gitee")
+    """Manual sources are independent. Auto compares only verified candidates."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from dataclasses import replace
 
     if source == "github":
         return latest_release(current)
-    pool = ThreadPoolExecutor(max_workers=1)
+    if source == "gitee":
+        return latest_gitee(current)
+    if source != "auto":
+        raise ValueError("Unknown update source")
+    pool = ThreadPoolExecutor(max_workers=2)
+    tasks = {pool.submit(latest_release, current): "GitHub",
+             pool.submit(latest_gitee, current): "Gitee"}
+    candidates, failures = [], []
     try:
-        second = pool.submit(timed, mirror)
         try:
-            primary, github_time = timed(lambda: latest_release(current))
-        except (OSError, ValueError, HTTPException) as exc:
-            raise ValueError(f"GitHub checksum unavailable. Manual download: {GITEE}/latest · {exc}") from exc
-        if primary is None:
-            return None
-        try:
-            other, mirror_time = second.result(timeout=4 if source == "auto" else 25)
-            if (other is None or version_tuple(other.version) != version_tuple(primary.version)
-                    or other.digest != primary.digest):
-                raise ValueError("Gitee version or SHA-256 mismatch")
-        except (OSError, ValueError, HTTPException) as exc:
-            if source == "gitee":
-                raise ValueError(f"Gitee unavailable: {exc}") from exc
-            return primary
-        if source == "gitee" or mirror_time < github_time:
-            return Release(primary.version, other.archive, primary.digest, primary.notes,
-                           (primary.archive,) if source == "auto" else (), "Gitee")
-        return Release(primary.version, primary.archive, primary.digest, primary.notes, (other.archive,))
+            for task in as_completed(tuple(tasks), timeout=25):
+                name = tasks.pop(task)
+                try:
+                    release = task.result()
+                    if release is not None:
+                        candidates.append(release)
+                except (OSError, ValueError, HTTPException, KeyError, TypeError, EOFError) as exc:
+                    failures.append(f"{name}: {exc}")
+        except TimeoutError:
+            failures.extend(f"{name}: timeout" for name in tasks.values())
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+
+    if not candidates:
+        if failures:
+            raise ValueError(" / ".join(failures))
+        return None
+    candidates.sort(key=lambda item: version_tuple(item.version), reverse=True)
+    best = candidates[0]
+    if len(candidates) == 1 or version_tuple(best.version) != version_tuple(candidates[1].version):
+        return best
+    other = candidates[1]
+    if best.digest != other.digest:
+        raise ValueError(f"{best.version} GitHub / Gitee SHA-256 不一致，已停止更新 (checksum mismatch)")
+    return replace(best, notes=best.notes or other.notes, alternatives=(other.archive,))
 
 
 def check_host(address, provider):
@@ -309,6 +316,44 @@ def _extract(bundle, payload):
         EXE, "_internal/version.txt", "_internal/themes/studio.qss", "_internal/themes/classic.qss"
     )):
         raise ValueError("Update does not contain a complete portable build")
+
+
+def retained_versions(root, current=VERSION):
+    root = Path(root).resolve()
+    versions = []
+    for marker in root.glob(".infinilog-update-*/retain"):
+        stage = marker.parent
+        if not re.fullmatch(r"\.infinilog-update-[a-z0-9_]{8}", stage.name):
+            continue
+        old = stage / "previous"
+        try:
+            if any(p.is_symlink() or p.is_junction() for p in
+                   (stage, marker, old, old / EXE, old / "_internal", old / "_internal/version.txt")):
+                continue
+            version = (old / "_internal/version.txt").read_text("ascii").strip()
+            if (marker.read_text("ascii") == version and (old / EXE).is_file()
+                    and version_tuple(version) < version_tuple(current)):
+                versions.append((version, old))
+        except (OSError, ValueError):
+            continue
+    return sorted(versions, key=lambda entry: version_tuple(entry[0]), reverse=True)
+
+
+def prepare_rollback(root, old):
+    if not any(path == old for _, path in retained_versions(root)):
+        raise ValueError("Invalid rollback source")
+    if any(p.is_symlink() or p.is_junction() for p in old.rglob("*")):
+        raise ValueError("Linked rollback files are not supported")
+    stage = Path(tempfile.mkdtemp(dir=root, prefix=".infinilog-update-"))
+    try:
+        payload = stage / "payload"
+        payload.mkdir()
+        shutil.copy2(old / EXE, payload / EXE)
+        shutil.copytree(old / "_internal", payload / "_internal")
+        return stage, (payload / "_internal/version.txt").read_text("ascii").strip()
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 def launch_installer(installation, stage, config_path):

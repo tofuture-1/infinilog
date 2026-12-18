@@ -67,7 +67,7 @@ class SampleReadServer:
                              "range_s": "optional [start, end] in buffer seconds",
                              "anomalies_s": "optional timestamps inside range_s, max 32"},
     }
-    def __init__(self, snapshot, names):
+    def __init__(self, snapshot, names, can_reader=None):
         self.snapshot = snapshot
         self.names = tuple(names)
         self.events = deque(maxlen=16)
@@ -109,7 +109,7 @@ class SampleReadServer:
                 try:
                     url = urlsplit(self.path)
                     if url.path == "/tools":
-                        self.respond_json(200, {"control_enabled": bridge.control_enabled, "tools": bridge.TOOLS})
+                        self.respond_json(200, {"control_enabled": bridge.control_enabled, "tools": bridge.TOOLS, "read_endpoints": ["/samples","/raw"] + (["/can/status","/can/frames","/can/statistics"] if can_reader else [])})
                         return
                     if url.path == "/commands":
                         grant = bridge.command_grant
@@ -126,6 +126,11 @@ class SampleReadServer:
                         with bridge.event_lock:
                             result = bridge.command_results.get(ticket_id)
                         self.respond_json(200 if result else 404, result or {"error": "Unknown or expired command id"})
+                        return
+                    if can_reader and url.path in ("/can/status","/can/frames","/can/statistics"):
+                        payload = can_reader(url.path,parse_qs(url.query,max_num_fields=8))
+                        self.respond_json(200,payload)
+                        bridge.note_read(SampleRead(self.headers.get("X-Reader","Local client")[:80],payload,time.time()))
                         return
                     if url.path not in ("/samples", "/raw"):
                         self.send_error(404)
