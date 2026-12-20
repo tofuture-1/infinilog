@@ -1,5 +1,13 @@
 # 发版与升级
 
+## 1.5.0 起的发布约定
+
+- Windows x64 的稳定更新使用目录式便携 ZIP。源码仓库只提交源码、脚本、文档、主题和示例。发布附件固定为 INFINILOG-portable.zip 与 INFINILOG-portable.zip.sha256。安装器暂不作为更新源。
+- 构建机安装 64 位 Python、Rust stable MSVC（至少 1.73）、Visual Studio C++ Build Tools 和 Windows SDK。用户不需要安装 Rust。构建脚本编译原生库，编译失败时停止发包。
+- 每个稳定版本只构建一次，GitHub 与 Gitee 使用完全相同的附件和版本标签。已发布的修复使用新补丁版本。保留上一版发行附件。测试包不标记为 latest。
+- 旧客户端在线升级只交换 EXE 与 _internal，内置解码示例随运行库更新。根目录说明书和可编辑示例需要从新 ZIP 或源码仓库获取。
+- 发布前运行 unittest discover、协议测试及便携包离屏启动检查。双站发布后分别核对 latest、校验值和完整下载，再用独立旧版目录验证配置及历史。
+
 ## 维护者发版
 
 1. 在 `version.txt` 填新版本号，例如 `1.2.1`，提交并推送这一版源码。Git 源码分支包含源码、通用脚本、测试、示例、主题和文档。构建输出、私有配置和采集数据均由 `.gitignore` 排除。
@@ -26,3 +34,14 @@
 - **从无更新入口的旧版迁移**：退出旧版，解压新版到另一个目录，再复制旧版的配置 JSON、`*_history.npz` 和 `*_history.bak.npz`。有自定义配置时，启动新版继续指定原来的 `--config` 路径。
 
 更新只交换 EXE 和 `_internal/`。安装过程中保留回滚副本。新版正常启动 10 秒后在后台清理已成功更新的旧程序目录，包括 1.3 系列留下的备份。待安装包和失败现场保留。手动回退请从旧版发行页重新下载对应版本。
+
+## 单独发布扩展
+
+沿用主程序两个仓库，均在 chaos 分支提供 extensions 目录。GitHub 使用 https://raw.githubusercontent.com/tofuture-1/infinilog/chaos/extensions/catalog.json ，Gitee 使用 https://gitee.com/ChaosAndAbyss/infinilog-chaos/raw/chaos/extensions/catalog.json 。先确认两个仓库匿名可读且分支名一致，不能返回登录页或重定向。无需单独建 Release，主程序仍通过 Release 升级。
+
+1. 编辑 extensions/<id>.json 和 catalog.json 的元数据，已有扩展必须提高三段版本。api 为 1，kind 为 theme 或 decoder。新在线条目不设 bundled。主题含 accent、surface、edge、plot 四色及可选 radius 0–14、padding 0–8。
+2. 在项目根运行 python scripts/pack_extensions.py。脚本校验规则、重算摘要并在 build/extensions 生成可选离线 .ilog 文件。不要手工改换行。新增内置包还要同步构建脚本的数据文件列表。
+3. 将目录与数据同一提交推送到两站 chaos 分支。自动源合并各 ID 的最新版本，同版本不同摘要时拒绝刷新。下载后逐文件校验 SHA-256，配置旁 .extensions 存储已安装版本。校验依赖受信仓库及 HTTPS，当前没有独立签名。不要用该格式分发代码。
+4. 在完整便携包分别选择 GitHub、Gitee，检查扩展更新，安装 Lagoon、启用、重启、卸载，再使用离线包重新安装。升级回退测试需在测试环境提供更高版本。若只上传主程序 ZIP，在线目录不会生效。
+
+见 [2.0 发布门槛](ROADMAP.md)。

@@ -65,7 +65,7 @@ try:
         FireWaterParser, RawParser, make_parser, ChannelBuffer, BaseSource, SerialWorker, DemoWorker,
     )
     from recording import CsvExport, recover_recordings
-    from plot_sampling import peak_samples
+    from plot_sampling import peak_samples, engine_name
     from csv_replay import ReplayDialog
     from localization import tr, set_language, is_english
     from serial_commands import CommandPresets, LINE_ENDINGS, encode_payload, validate_presets
@@ -1630,7 +1630,7 @@ GUIDE = (
      "底部 AI 活动可查看读取区间、命令参数、结果和分析摘要，也能复制 JSON。分析包含时间范围时，点「定位波形」查看对应区间并添加异常标记。",
      "AI activity shows read ranges, commands and analysis. Use Locate waveform to jump to a reported interval and mark anomalies."),
     ("can", "CAN 分析", "CAN analysis",
-     "在 INFINICAN 刷新设备、选择适配器并开始分析。串口可同时接收。点击带 ▿ 的列名组合筛选，导出 CSV 可选当前筛选或全部缓存（最近 10 万帧）。总线负载页显示最近 60 秒估算值。",
+     "在 INFINICAN 刷新设备、选择适配器并开始分析。串口可同时接收。点击带 ▿ 的列名组合筛选，导出 CSV 可选当前筛选或全部缓存（最近 10 万帧）。总线负载页显示最近 60 秒估算值。点选帧暂停查看，后台继续接收。ID 聚合页可加载 JSON 解码插件，双击返回对应报文。",
      "Refresh devices in INFINICAN, select the adapter and start capture. Serial capture continues. Filter via ▿ headers and export filtered or buffered frames (last 100,000). Bus load shows 60 seconds of estimates."),
     ("settings", "使用说明与重看引导", "Help and replaying this guide",
      "左下角设置可调整语言、主题、刷新率、吸附和快捷键。点左下角「?」打开使用说明，再点窗口底部「重新体验新手引导」。端口不可用时检查占用，崩溃后可在程序目录找 infinilog_crash.log。",
@@ -1936,6 +1936,7 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow(tr("语言（重启生效）"), self.language_combo)
         self.theme_combo = QtWidgets.QComboBox()
         self.theme_combo.addItem(tr("工作台"), "studio")
+        self.theme_combo.addItem(tr("石墨", "Graphite"), "graphite")
         self.theme_combo.addItem(tr("青玉", "Jade"), "jade")
         self.theme_combo.addItem(tr("鸢尾", "Iris"), "iris")
         self.theme_combo.addItem(tr("晨光", "Daylight"), "daylight")
@@ -2185,6 +2186,7 @@ class SettingsDialog(QtWidgets.QDialog):
 # Accent, workbench, card edge and plot background.
 SKINS = {
     "studio": ("#779FDF", "#111925", "#30415a", "#0e151f"),
+    "graphite": ("#8cb9ef", "#202328", "#393f48", "#16191d"),
     "jade": ("#64c9b5", "#101d20", "#284743", "#0c171a"),
     "iris": ("#b29bf5", "#191725", "#403857", "#14121e"),
     "daylight": ("#315fa4", "#ebf1f8", "#c4d2e4", "#ffffff"),
@@ -2225,6 +2227,48 @@ class UpdateTask(QtCore.QThread):
             self.completed.emit(None, str(exc))
         else:
             self.completed.emit(result, None)
+
+
+def message_panel(parent, title, heading, body="", confirm=None, details=""):
+    dialog = QtWidgets.QDialog(parent)
+    dialog.setWindowTitle(title)
+    dialog.setMinimumWidth(min(480, parent.screen().availableGeometry().width() - 32))
+    layout = QtWidgets.QVBoxLayout(dialog)
+    layout.setContentsMargins(22, 18, 22, 18)
+    layout.setSpacing(14)
+    for text in (heading, body):
+        if not text:
+            continue
+        label = QtWidgets.QLabel()
+        label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setText(text)
+        if text == heading:
+            font = parent.font()
+            font.setBold(True)
+            label.setFont(font)
+        layout.addWidget(label)
+    if details:
+        notes = QtWidgets.QPlainTextEdit()
+        notes.setReadOnly(True)
+        notes.setPlainText(details)
+        notes.setMaximumHeight(180)
+        layout.addWidget(notes)
+    row = QtWidgets.QHBoxLayout()
+    row.addStretch()
+    if confirm:
+        cancel = QtWidgets.QPushButton(tr("取消", "Cancel"))
+        cancel.setDefault(True)
+        cancel.clicked.connect(dialog.reject)
+        row.addWidget(cancel)
+    ok = QtWidgets.QPushButton(confirm or tr("知道了", "OK"))
+    ok.setObjectName("primary")
+    ok.setMinimumWidth(100)
+    ok.clicked.connect(dialog.accept)
+    row.addWidget(ok)
+    layout.addLayout(row)
+    dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+    return dialog
 
 
 class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
@@ -2276,6 +2320,10 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.refresh_rate = self.cfg.get("refresh_rate", 25)
         if not isinstance(self.refresh_rate, int) or not 10 <= self.refresh_rate <= 60:
             self.refresh_rate = 25
+        from extension_store import Store
+        self.extensions = Store(Path(self.config_path).parent / ".extensions")
+        self.extension_themes = {}
+        self.load_extension_themes()
         self.theme = self.cfg.get("theme", "studio")
         if self.theme not in SKINS:
             self.theme = "studio"
@@ -2386,6 +2434,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if self.update_source not in ("auto","github","gitee"):
             self.update_source = "auto"
         self._build_ui()
+        decoder = self.cfg.get("active_decoder")
+        if isinstance(decoder, str) and self.extensions.installed.get(decoder, {}).get("kind") == "decoder":
+            self.enable_extension(decoder, True, save=False)
         self._apply_style()
         self._refresh_ports()
         self._apply_config()
@@ -2494,6 +2545,13 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.auto_check.setChecked(self.qsettings.value("checkUpdates", True, type=bool))
             self.auto_check.toggled.connect(lambda enabled: self.qsettings.setValue("checkUpdates", enabled))
         header.addStretch(1)
+        self.appearance_btn = view = QtWidgets.QToolButton()
+        view.setText(tr("外观", "View"))
+        menu = QtWidgets.QMenu(view)
+        view.setMenu(menu)
+        view.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu.aboutToShow.connect(lambda: self._view_actions(menu))
+        header.addWidget(view)
         header.addWidget(self.update_btn)
         self.channel_panel_btn = QtWidgets.QToolButton()
         self.channel_panel_btn.setText(tr("通道"))
@@ -2555,8 +2613,13 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.ai_btn = ActivityButton("ai", tr("AI 设置", "AI settings"))
         self.components_btn = ActivityButton("components",tr("组件","Components"))
         self.sidebar.addWidget(library(self))
+        from extension_panel import ExtensionPanel
+        self.plugins_btn = ActivityButton("extensions", tr("扩展", "Extensions"))
+        self.extension_panel = ExtensionPanel(self)
+        self.sidebar.addWidget(self._scroll_bottom_page(self.extension_panel))
+        self.sidebar.currentChanged.connect(lambda index: self.extension_panel.refresh() if index == 5 else None)
         self.sidebar_actions = QtWidgets.QButtonGroup(self)
-        for index, button in enumerate((self.connection_btn, self.commands_btn, self.markers_btn, self.ai_btn,self.components_btn)):
+        for index, button in enumerate((self.connection_btn, self.commands_btn, self.markers_btn, self.ai_btn,self.components_btn,self.plugins_btn)):
             button.setCheckable(True)
             self.sidebar_actions.addButton(button, index)
             rail.addWidget(button)
@@ -2600,8 +2663,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         super().resizeEvent(event)
         self._update_channel_sidebar()
         if hasattr(self, "fps_label"):
-            self.fps_label.setVisible(self.width() >= 830 * self.ui_zoom / 100)
-            compact = self.width() < 650 * self.ui_zoom / 100
+            self.fps_label.setVisible(self.width() >= 970 * self.ui_zoom / 100)
+            compact = self.width() < 820 * self.ui_zoom / 100
+            self.appearance_btn.setText("⋯" if compact else tr("外观", "View"))
             self.workbench_tabs.setTabText(0,"LOG" if compact else "INFINILOG")
             self.workbench_tabs.setTabText(1,"CAN" if compact else "INFINICAN")
             self.channel_panel_btn.setText("◫" if compact else tr("通道"))
@@ -3454,6 +3518,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             job = self.csv_job
             times = tuple(self.draw_ms) or (0,)
             metrics = [
+                (tr("降采样核心", "Sampling engine"), engine_name()),
                 (tr("绘图均值 / 峰值", "Draw mean / peak"), f"{sum(times)/len(times):.1f} / {max(times):.1f} ms"),
                 (tr("接收帧", "Received frames"), getattr(worker, "frames", 0)),
                 (tr("暂停丢弃帧", "Paused drops"), getattr(worker, "dropped_frames", 0)),
@@ -3528,7 +3593,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             return
         self._add_marker_at(t)
 
-    def _add_marker_at(self, t: float, *, prompt=True) -> None:
+    def _add_marker_at(self, t: float, *, prompt=True, label="") -> None:
         try:
             t = float(t)
         except (TypeError, ValueError):
@@ -3536,7 +3601,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if not math.isfinite(t):
             return
         default = tr("标记 {}", "Marker {}").format(len(self.markers) + 1)
-        text = default
+        text = label or default
         if prompt:
             text, ok = QtWidgets.QInputDialog.getText(self, tr("添加标记"),
                 tr("标记名称（可留空）", "Marker name (optional)"), QtWidgets.QLineEdit.EchoMode.Normal, default)
@@ -3756,6 +3821,30 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             "font-family: Consolas, 'Cascadia Mono', monospace; font-size: 9pt;"
         )
         rv.addWidget(self.raw_edit, 1)
+        self.terminal_search = QtWidgets.QLineEdit()
+        self.terminal_search.setPlaceholderText(tr("查找 · Enter 下一处 · Esc 退出", "Find · Enter next · Esc close"))
+        self.terminal_search.setClearButtonEnabled(True)
+        self.terminal_search.hide()
+        self.find_bar = QtWidgets.QWidget()
+        search_row = QtWidgets.QHBoxLayout(self.find_bar)
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.addWidget(self.terminal_search, 1)
+        resume = QtWidgets.QPushButton(tr("退出查找并回到最新", "Close and follow latest"))
+        resume.clicked.connect(self._close_find)
+        search_row.addWidget(resume)
+        self.find_bar.hide()
+        rv.addWidget(self.find_bar)
+        search = QtWidgets.QToolButton()
+        search.setText(tr("查找", "Find"))
+        search.setToolTip("Ctrl+F")
+        rbar.insertWidget(rbar.count()-1, search)
+        search.clicked.connect(self._open_find)
+        self.terminal_search.returnPressed.connect(self._find_next)
+        for target in (self.raw_edit, self.terminal_search):
+            QtGui.QShortcut(QtGui.QKeySequence("Ctrl+F"), target, self._open_find,
+                            context=QtCore.Qt.ShortcutContext.WidgetShortcut)
+        QtGui.QShortcut(QtGui.QKeySequence("Escape"), self.terminal_search, self._close_find,
+                        context=QtCore.Qt.ShortcutContext.WidgetShortcut)
 
         send = QtWidgets.QWidget()
         sv = QtWidgets.QVBoxLayout(send)
@@ -3866,18 +3955,31 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         tools = QtWidgets.QVBoxLayout()
         self.ai_toggle = QtWidgets.QPushButton(tr("启动本地接口"))
         self.ai_toggle.clicked.connect(self._toggle_ai)
-        self.ai_copy_request = QtWidgets.QPushButton(tr("复制请求命令"))
+        self.ai_copy_request = QtWidgets.QPushButton(tr("复制 AI 接入命令", "Copy AI connection command"))
         self.ai_copy_request.setEnabled(False)
-        self.ai_copy_request.clicked.connect(self._copy_ai_request)
-        self.ai_copy_raw = QtWidgets.QPushButton(tr("复制原始数据请求", "Copy raw request"))
-        self.ai_copy_can = QtWidgets.QPushButton(tr("复制 CAN 帧请求","Copy CAN request"))
+        self.ai_copy_request.setObjectName("primary")
+        self.ai_copy_request.setToolTip(tr("一次读取最近 50 条采样、CAN 摘要和工具权限", "Read 50 samples, CAN summary and tool permissions"))
+        self.ai_copy_request.clicked.connect(lambda: self._copy_ai_request(context=True))
+        self.ai_more = more = QtWidgets.QPushButton(tr("MCP、离线导出与更多请求", "MCP, export and requests"))
+        more.setEnabled(False)
+        requests = QtWidgets.QMenu(more)
+        more.setMenu(requests)
+        requests.addAction(tr("复制 MCP 配置（含令牌）", "Copy MCP config (includes token)"), self._copy_mcp)
+        requests.addAction(tr("导出 AI 指南与快照", "Export guide and snapshot"), self._export_ai_bundle)
+        requests.addSeparator()
+        requests.addAction(tr("串口采样", "Serial samples"), lambda: self._copy_ai_request())
+        self.ai_copy_raw = requests.addAction(tr("复制原始数据请求", "Copy raw request"))
+        self.ai_copy_can = requests.addAction(tr("复制 CAN 帧请求","Copy CAN request"))
         self.ai_copy_can.setEnabled(False)
-        self.ai_copy_can.clicked.connect(lambda: self._copy_ai_request(can=True))
+        self.ai_summary = requests.addAction(tr("复制 CAN 诊断请求", "Copy CAN summary request"))
+        self.ai_summary.setEnabled(False)
+        self.ai_summary.triggered.connect(lambda: self._copy_ai_request(summary=True))
+        self.ai_copy_can.triggered.connect(lambda: self._copy_ai_request(can=True))
         self.ai_copy_raw.setEnabled(False)
-        self.ai_copy_raw.clicked.connect(lambda: self._copy_ai_request(raw=True))
+        self.ai_copy_raw.triggered.connect(lambda: self._copy_ai_request(raw=True))
         self.ai_status = QtWidgets.QLabel(tr("本地接口已停止"))
         self.ai_status.setWordWrap(True)
-        for control in (self.ai_toggle, self.ai_copy_request, self.ai_copy_raw, self.ai_copy_can, self.ai_status):
+        for control in (self.ai_toggle, self.ai_copy_request, more, self.ai_status):
             tools.addWidget(control)
         tools.addStretch()
         layout.addLayout(tools)
@@ -3888,21 +3990,21 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                                          "Applies to this connection only. Editing presets or disconnecting revokes it."))
         self.ai_allow_send.setEnabled(False)
         self.ai_allow_send.toggled.connect(self._allow_ai_sends)
-        self.ai_copy_send = QtWidgets.QPushButton(tr("复制发送示例", "Copy send example"))
+        self.ai_copy_send = requests.addAction(tr("复制发送示例", "Copy send example"))
         self.ai_copy_send.setEnabled(False)
-        self.ai_copy_send.clicked.connect(self._copy_ai_send)
+        self.ai_copy_send.triggered.connect(self._copy_ai_send)
         send_tools.addWidget(self.ai_allow_send)
-        send_tools.addWidget(self.ai_copy_send)
         send_tools.addStretch()
         layout.addLayout(send_tools)
         control_row = QtWidgets.QVBoxLayout()
-        self.ai_control = QtWidgets.QCheckBox(tr("允许 AI 接管配置", "Allow AI configuration control"))
+        self.ai_control = QtWidgets.QCheckBox(tr("允许 AI 控制配置和采集", "Allow configuration and capture"))
+        self.ai_control.setToolTip(tr("可修改工作区、切换设备、录制和重启 CAN。发送预设需另外授权。",
+                                     "Allows workspace changes, recording and CAN restarts. Sending needs a separate grant."))
         self.ai_control.setEnabled(False)
         self.ai_control.toggled.connect(self._set_ai_control)
         control_row.addWidget(self.ai_control)
-        copy_tools = QtWidgets.QPushButton(tr("复制工具接口请求", "Copy tools request"))
-        copy_tools.clicked.connect(self._copy_ai_tools)
-        control_row.addWidget(copy_tools)
+        copy_tools = requests.addAction(tr("复制工具接口请求", "Copy tools request"))
+        copy_tools.triggered.connect(self._copy_ai_tools)
         control_row.addStretch()
         layout.addLayout(control_row)
         layout.addStretch(1)
@@ -3955,9 +4057,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.read_api = None
             self.ai_status.setText(tr("本地接口已停止"))
             self.ai_toggle.setText(tr("启动本地接口"))
+            self.ai_more.setEnabled(False)
             self.ai_copy_request.setEnabled(False)
             self.ai_copy_raw.setEnabled(False)
             self.ai_copy_can.setEnabled(False)
+            self.ai_summary.setEnabled(False)
             self.ai_allow_send.setEnabled(False)
             self.ai_control.setChecked(False)
             self.ai_control.setEnabled(False)
@@ -3970,9 +4074,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.ai_status.setText(self.read_api.url)
         self.read_api.raw_segments = tuple(self.raw_segments)
         self.ai_toggle.setText(tr("停止本地接口"))
+        self.ai_more.setEnabled(True)
         self.ai_copy_request.setEnabled(True)
         self.ai_copy_raw.setEnabled(True)
         self.ai_copy_can.setEnabled(True)
+        self.ai_summary.setEnabled(True)
         self.ai_control.setEnabled(True)
         self.ai_allow_send.setEnabled(isinstance(self.worker, SerialWorker))
 
@@ -4023,10 +4129,36 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                    f"""-H "X-Reader: AI" -H "Content-Type: application/json" --data-binary '@-' "{url}" """).rstrip()
         QtWidgets.QApplication.clipboard().setText(command)
 
-    def _copy_ai_request(self, raw=False, can=False):
+    def _copy_mcp(self):
+        api = self.read_api
+        if api is None:
+            return
+        config = {"mcpServers": {"infinilog": {
+            "command": "python" if _FROZEN else sys.executable,
+            "args": [str(Path(__file__).resolve().with_name("ai_stdio.py"))],
+            "env": {"INFINILOG_PORT": str(api.server.server_port), "INFINILOG_TOKEN": api.token}}}}
+        QtWidgets.QApplication.clipboard().setText(json.dumps(config, ensure_ascii=False, indent=2))
+
+    def _export_ai_bundle(self):
+        from ai_catalog import guide
+        import zipfile
+        name, _ = QtWidgets.QFileDialog.getSaveFileName(self, "AI", "INFINILOG-AI.zip", "ZIP (*.zip)")
+        if name and self.read_api:
+            try:
+                with zipfile.ZipFile(name, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr("SKILL.md", guide(self.read_api.TOOLS))
+                    archive.writestr("context.json", json.dumps(self.read_api.read_context(), ensure_ascii=False, indent=2))
+            except (OSError, ValueError) as exc:
+                message_panel(self, "AI", str(exc)).open()
+
+    def _copy_ai_request(self, raw=False, can=False, summary=False, context=False):
         api = self.read_api
         if api is not None:
             url = api.url.replace("/samples", "/raw?limit=4096") if raw else api.url + "?limit=200"
+            if context:
+                url = api.url.replace("/samples", "/context")
+            if summary:
+                url = api.url.replace("/samples","/can/summary")
             if can:
                 url = api.url.replace("/samples","/can/frames?limit=200")
             command = f'curl.exe --noproxy 127.0.0.1 -H "Authorization: Bearer {api.token}" -H "X-Reader: AI" "{url}"'
@@ -4081,8 +4213,124 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                            if self.port_combo.itemData(i)]},
             "display": {"theme": self.theme, "window_s": self.window_spin.value(), "sync_x": self.sync_x},
         }
+        if tool == "navigate":
+            page = args["page"]
+            side = ["connection", "commands", "markers", "ai", "components", "extensions"]
+            can = ["frames", "load", "summary"]
+            if page in side:
+                self.sidebar_actions.button(side.index(page)).click()
+                self.sidebar.show()
+            elif page in can:
+                self.workbench_tabs.setCurrentIndex(1)
+                self.can_panel.pages.setCurrentIndex(can.index(page))
+            elif page == "log":
+                self.workbench_tabs.setCurrentIndex(0)
+            else:
+                raise ValueError("Unknown page")
+            return {"page": page}
+        if tool == "add_component":
+            side = args.get("side", "right")
+            if side not in ("left", "right", "top", "bottom"):
+                raise ValueError("Invalid side")
+            card = self._add_component(args["kind"], side=side)
+            if card is None:
+                raise ValueError("Check kind, LOG tab, layout lock and card count")
+            return {"id": card.card_id, "kind": args["kind"]}
+        if tool == "set_plot":
+            plots = [p for p in self._active_ws()["panels"] if isinstance(p, PlotPanel)]
+            plot = plots[integer(args["index"], 0, len(plots)-1)]
+            flags = ("auto_y", "follow", "readout", "crosshair")
+            if any(type(args[k]) is not bool for k in flags if k in args):
+                raise ValueError("Expected boolean flags")
+            if "range_s" in args:
+                a, b = args["range_s"]
+                if not all(type(x) in (int, float) and math.isfinite(x) and abs(x)<1e12 for x in (a,b)) or b-a<1e-6 or args.get("follow"):
+                    raise ValueError("Invalid range or conflicting follow")
+                plot.follow.setChecked(False)
+                plot.set_time_view(a, b)
+            for key in flags:
+                if key in args:
+                    getattr(plot, key).setChecked(args[key])
+            return {key: getattr(plot, key).isChecked() for key in flags}
+        if tool == "start_demo":
+            if self.worker is not None:
+                raise ValueError("Disconnect first")
+            self._start_demo()
+            return state()
+        if tool == "set_view":
+            index = integer(args.get("workspace", self.current_workspace), 0, len(self.workspaces)-1)
+            if any(type(args[k]) is not bool for k in ("freeze", "snap", "follow_all") if k in args):
+                raise ValueError("Expected boolean")
+            if args.get("language", self.language) not in ("zh", "en"):
+                raise ValueError("Unknown language")
+            self.workspace_tabs.setCurrentIndex(index)
+            if "language" in args:
+                self._choose_language(args["language"])
+            if "freeze" in args:
+                self.pause_btn.setChecked(args["freeze"])
+            if "snap" in args:
+                self.snap_cb.setChecked(args["snap"])
+            if args.get("follow_all"):
+                self._follow_all()
+            elif "follow_all" in args:
+                for panel in self._all_panels():
+                    panel.follow.setChecked(False)
+            return {"workspace": index, "freeze": self.pause_btn.isChecked(), "snap": self.snap_cb.isChecked()}
+        if tool == "add_marker":
+            t, label = args["time_s"], args.get("label", "")
+            if type(t) not in (int, float) or not math.isfinite(t) or not isinstance(label, str) or len(label)>40:
+                raise ValueError("Invalid marker")
+            self._add_marker_at(t, prompt=False, label=label)
+            return {"time_s": t, "count": len(self.markers)}
+        if tool == "set_extension":
+            key, enabled = args["id"], args["enabled"]
+            if key not in self.extensions.installed or type(enabled) is not bool:
+                raise ValueError("Unknown extension or invalid flag")
+            if self.extension_active(key) != enabled:
+                self.enable_extension(key, enabled)
+            self.extension_panel.refresh()
+            return {"id": key, "active": self.extension_active(key)}
+        if tool == "can_capture":
+            c, action = self.can_panel, args["action"]
+            if action == "discover" and not c.operation:
+                c.discover()
+            elif action == "stop":
+                c.stop()
+            elif action == "start":
+                if c.operation or (c.total and args.get("clear_previous") is not True):
+                    raise ValueError("Busy or retained frames; inspect status and explicitly authorize clear_previous")
+                index = integer(args["index"], 0, c.devices.count()-1)
+                if c.devices.itemData(index) is None:
+                    raise ValueError("No device")
+                c.devices.setCurrentIndex(index)
+                c._toggle()
+            elif action != "status":
+                raise ValueError("Unknown action or busy")
+            return {"devices": [c.devices.itemText(i) for i in range(c.devices.count())],
+                    "operation": c.operation, "connected": c.opened, "frames": c.total}
+        if tool == "record_csv":
+            action = args["action"]
+            if action == "start":
+                if self.worker is None or self.csv_job:
+                    raise ValueError("Connect a source and finish any pending export first")
+                folder = Path(self.config_path).parent / "AI-recordings"
+                folder.mkdir(exist_ok=True)
+                self._begin_csv(str(folder / f"capture-{time.time_ns()}.csv"), self.worker)
+                self.ai_recording = self.csv_job
+            elif action == "stop":
+                if not self.csv_job or self.csv_job is not getattr(self, "ai_recording", None):
+                    raise ValueError("No AI recording")
+                self._finish_recording()
+            elif action != "status":
+                raise ValueError("Unknown action")
+            job = getattr(self, "ai_recording", None)
+            return {"running": bool(job and job.is_alive()), "path": job.path if job else None,
+                    "rows": job.rows if job else 0, "error": str(job.error or "") if job else ""}
         if tool == "get_state":
-            return {**state(), "channels": self._template_payload("channels"),
+            return {**state(), "themes": list(SKINS), "workspace": self.current_workspace,
+                    "freeze": self.pause_btn.isChecked(), "snap": self.snap_cb.isChecked(),
+                    "extensions": [dict(id=k, kind=v["kind"], version=v["version"], active=self.extension_active(k))
+                                   for k, v in self.extensions.installed.items()], "channels": self._template_payload("channels"),
                     "workspaces": self._template_payload("workspaces"), "commands": self.command_presets.presets}
         if tool == "refresh_ports":
             self._refresh_ports()
@@ -4195,7 +4443,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 rows = event.payload.get("rows", [])
                 at = time.strftime("%H:%M:%S", time.localtime(event.received_at))
                 span = f" · {rows[0][0]:.3f}–{rows[-1][0]:.3f} s" if rows else ""
-                if event.payload.get("source")=="can":
+                if event.payload.get("source") == "context":
+                    amount = f'/context · {len(rows)} + CAN {(event.payload.get("can") or {}).get("total", 0)}'
+                elif event.payload.get("source")=="can":
                     amount = event.payload["endpoint"] + " · " + str(len(event.payload.get("frames",[])) if "frames" in event.payload else event.payload["total"])
                 elif "control" in event.payload:
                     action = event.payload["control"]
@@ -4236,6 +4486,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             if "frames" in payload:
                 labels = [tr("序号","No."),tr("时间","Time"),"ID","HEX"]
                 data = [(r["seq"],r["time"],hex(r["id"]),r["data"]) for r in payload["frames"]]
+            elif "groups" in payload:
+                labels = ["ID",tr("累计","Count"),tr("间隔 ms","Delta ms"),tr("解码 / 原文","Decoded / raw")]
+                data = [(hex(r["id"]),r["count"],r["delta_ms"],
+                         " · ".join(f"{s['name']} {s['value']:g}{s['unit']}" for s in r["signals"]) or r["data"])
+                        for r in payload["groups"]]
             elif "ids" in payload:
                 labels = ["ID",tr("扩展","Extended"),tr("帧数","Frames"),""]
                 data = [(hex(r["id"]),r["extended"],r["count"],"") for r in payload["ids"]]
@@ -4408,6 +4663,16 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 border: 1px solid #8093ab; background: transparent; image: none; }
             QMenu::indicator:checked { background: #779FDF; border-color: #779FDF; }
             """
+            if theme.startswith("ext-"):
+                spec = self.extension_themes[theme[4:]]
+                radius, pad = spec.get("radius", 4), spec.get("padding", 4)
+                stylesheet += f"""
+                    QPushButton, QLineEdit, QComboBox, QAbstractSpinBox {{
+                        border-radius: {radius}px; padding-top: {pad}px; padding-bottom: {pad}px;
+                    }}
+                    QListWidget::item {{ border-radius: {radius}px; padding: {pad}px; }}
+                    QListWidget::item:selected {{ background: {edge}; border-left: 3px solid {accent}; }}
+                """
             self.setStyleSheet(stylesheet.replace("@title", QtGui.QColor(surface).darker(108 if light else 150).name()).replace("@headerInk", "#354563" if light else "#c5cee0").replace("#202c3c", QtGui.QColor(surface).lighter(115).name()).replace("@selectedInk","#101925" if QtGui.QColor(accent).lightness()>145 else "white").replace("#779FDF", accent).replace("@surface", surface).replace("@edge", edge))
         for combo in self.findChildren(QtWidgets.QComboBox):
             if not combo.property("styledOptions"):
@@ -4676,13 +4941,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
     def _ack_clear(self, title: str, text: str, ok_text: str) -> bool:
         if self.buffer.count <= 0 and self.raw_total <= 0:
             return True
-        box = QtWidgets.QMessageBox(self)
-        box.setWindowTitle(title)
-        box.setText(text)
-        yes = box.addButton(ok_text, QtWidgets.QMessageBox.ButtonRole.AcceptRole)
-        box.addButton(tr("取消"), QtWidgets.QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        return box.clickedButton() is yes
+        return bool(message_panel(self, title, text, confirm=ok_text).exec())
 
     def _start_demo(self) -> None:
         self._stop_source()
@@ -4965,7 +5224,29 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.raw_edit.clear()
         self.raw_info.setText("0 B")
 
+    def _open_find(self):
+        self.find_bar.show()
+        self.terminal_search.show()
+        self.terminal_search.setFocus()
+        self.terminal_search.selectAll()
+
+    def _close_find(self):
+        self.terminal_search.hide()
+        self.find_bar.hide()
+        self.raw_edit.setFocus()
+        self._update_raw_view()
+        self.raw_edit.verticalScrollBar().setValue(self.raw_edit.verticalScrollBar().maximum())
+
+    def _find_next(self):
+        query = self.terminal_search.text()
+        if query and not self.raw_edit.find(query):
+            self.raw_edit.moveCursor(QtGui.QTextCursor.MoveOperation.Start)
+            if not self.raw_edit.find(query):
+                self.statusBar().showMessage(tr("未找到匹配内容", "No match"), 2000)
+
     def _update_raw_view(self) -> None:
+        if not self.terminal_search.isHidden():
+            return
         if not self.raw_segments and not self.terminal_tx:
             return
         mode = self.raw_mode.currentData()
@@ -5077,12 +5358,15 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             return
         path = self._csv_path(tr("选择录制结束后保存的 CSV 文件"))
         if path and w is self.worker and self.csv_job is None:
-            job = CsvExport(path, tuple(self.channel_names), recovery_dir=Path(self.config_path).parent / ".recordings")
-            self.csv_job = job
-            job.start()
-            w.recorder = job
-            self._update_csv_button()
-            self.statusBar().showMessage(tr("正在录制波形"), 4000)
+            self._begin_csv(path, w)
+
+    def _begin_csv(self, path, w):
+        job = CsvExport(path, tuple(self.channel_names), recovery_dir=Path(self.config_path).parent / ".recordings")
+        self.csv_job = job
+        job.start()
+        w.recorder = job
+        self._update_csv_button()
+        self.statusBar().showMessage(tr("正在录制波形"), 4000)
 
     def _finish_recording(self) -> None:
         job = self.csv_job
@@ -5435,6 +5719,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             "shortcuts": self.shortcut_keys,
             "marker_modifier": self.marker_modifier,
             "theme": self.theme,
+            "active_decoder": next((k for k, item in self.extensions.installed.items()
+                                    if item["kind"] == "decoder" and self.extension_active(k)), None),
             "keep_version": self.keep_version,
             "channel_width": self.channel_width,
             "update_source": self.update_source,
@@ -5568,7 +5854,69 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.update_source = key
         self._schedule_save()
 
-    def _run_update_task(self, operation, callback, status, quiet=False, detail=None):
+    def _view_actions(self, menu):
+        menu.clear()
+
+        def apply(key):
+            if self.theme != "daylight":
+                self.qsettings.setValue("lastDark", self.theme)
+            self.theme = key if key in SKINS else "studio"
+            self._apply_style()
+            self._schedule_save()
+
+        menu.addAction(tr("切换明暗", "Toggle light / dark"), lambda: apply(
+            self.qsettings.value("lastDark", "studio") if self.theme == "daylight" else "daylight"))
+        for name, colors in SKINS.items():
+            tile = QtGui.QPixmap(16, 16)
+            tile.fill(QtGui.QColor(colors[0]))
+            action = menu.addAction(QtGui.QIcon(tile), name)
+            action.setCheckable(True)
+            action.setChecked(name == self.theme)
+            action.triggered.connect(lambda checked, key=name: apply(key))
+        menu.addSeparator()
+        lang = menu.addMenu(tr("语言 · 重启生效", "Language · next launch"))
+        for key, caption in (("zh", "简体中文"), ("en", "English")):
+            action = lang.addAction(caption)
+            action.setCheckable(True)
+            action.setChecked(self.language == key)
+            action.triggered.connect(lambda checked, code=key: self._choose_language(code))
+
+    def _choose_language(self, code):
+        self.language = code
+        self._schedule_save()
+        self.statusBar().showMessage(tr("语言将在下次启动时切换", "Language changes on next launch"), 5000)
+
+    def load_extension_themes(self):
+        from extension_store import verify
+        for key in self.extension_themes:
+            SKINS.pop("ext-" + key, None)
+        self.extension_themes.clear()
+        for key, item in self.extensions.installed.items():
+            if item["kind"] == "theme":
+                data = verify(item, self.extensions.payload(item))
+                SKINS["ext-" + key] = tuple(data[k] for k in ("accent", "surface", "edge", "plot"))
+                self.extension_themes[key] = data
+
+    def extension_active(self, key):
+        if not key:
+            return False
+        if self.theme == "ext-" + key:
+            return True
+        item = self.extensions.installed.get(key)
+        return bool(item and item["kind"] == "decoder" and
+                    getattr(self.can_panel, "decoder_path", None) == self.extensions.payload(item))
+
+    def enable_extension(self, key, enabled, save=True):
+        if (enabled and self.extensions.installed[key]["kind"] == "theme") or (
+                not enabled and self.theme == "ext-" + key):
+            self.theme = "ext-" + key if enabled else "studio"
+            self._apply_style()
+        else:
+            self.can_panel._set_decoder(self.extensions.payload(self.extensions.installed[key]) if enabled else None)
+        if save:
+            self._schedule_save()
+
+    def _run_update_task(self, operation, callback, status, quiet=False, detail=None, plugin=False):
         if self.update_task:
             return
         original_caption = self.update_btn.text()
@@ -5576,8 +5924,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.update_dialog = None
         if not quiet:
             dialog = self.update_dialog = QtWidgets.QDialog(self)
-            dialog.setWindowTitle(tr("版本更新", "Software update"))
-            dialog.setMinimumWidth(350)
+            dialog.setWindowTitle(tr("插件", "Plugins") if plugin else tr("版本更新", "Software update"))
+            dialog.setMinimumWidth(460)
             column = QtWidgets.QVBoxLayout(dialog)
             self.update_heading = QtWidgets.QLabel(status)
             self.update_detail = QtWidgets.QLabel(detail or {"auto":tr("自动选择下载源","Automatic source"),"github":"GitHub","gitee":"Gitee"}[self.update_source])
@@ -5609,7 +5957,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.statusBar().clearMessage()
             if error is not None:
                 if not quiet:
-                    QtWidgets.QMessageBox.warning(self, tr("更新失败", "Update failed"), error)
+                    message_panel(self, tr("插件", "Plugins") if plugin else tr("版本更新", "Software update"), tr("更新失败", "Update failed"), str(error)).open()
             else:
                 callback(result)
 
@@ -5671,21 +6019,16 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         title = tr("检查更新", "Check for updates")
         if release is None:
             source = {"auto": "GitHub + Gitee", "github": "GitHub", "gitee": "Gitee"}[self.update_source]
-            QtWidgets.QMessageBox.information(self, title, tr(
-                "当前版本 v{} · {}\n未发现更高版本。", "Current v{} · {}\nNo newer version found.").format(VERSION, source))
+            message_panel(self, title, tr(
+                "当前版本 v{} · {}\n未发现更高版本。", "Current v{} · {}\nNo newer version found.").format(VERSION, source)).open()
             return
         if not _FROZEN or sys.platform != "win32":
-            QtWidgets.QMessageBox.information(self, title, tr("可用版本 {} · 请在 Windows 便携版中安装", "Available {} · Install from the Windows portable app").format(release.version))
+            message_panel(self, title, tr("可用版本 {} · 请在 Windows 便携版中安装", "Available {} · Install from the Windows portable app").format(release.version)).open()
             return
-        dialog = QtWidgets.QMessageBox(self)
-        dialog.setWindowTitle(title + " · " + release.source)
-        dialog.setTextFormat(QtCore.Qt.TextFormat.PlainText)
-        dialog.setText(tr("发现版本 {}，下载并校验？", "Download and verify {}?").format(release.version))
-        if release.notes:
-            dialog.setInformativeText(release.notes[:350])
-            dialog.setDetailedText(release.notes)
-        dialog.setStandardButtons(QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No)
-        if dialog.exec() == QtWidgets.QMessageBox.StandardButton.Yes:
+        dialog = message_panel(self, title, f"INFINILOG {release.version} · {release.source}",
+                               tr("下载并校验更新包？", "Download and verify the update?"),
+                               tr("下载", "Download"), release.notes)
+        if dialog.exec():
             self._prepare_update(release=release)
 
     def _local_update(self):
@@ -5717,10 +6060,10 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if rollback:
             stage, version = update
             title = tr("回退版本", "Rollback")
-            answer = QtWidgets.QMessageBox.question(self, title, tr(
+            answer = message_panel(self, title, tr(
                 "回退到 {} 并重启？保留当前配置和历史，旧版可能无法识别新增设置。",
-                "Restore {} and restart? Current data is retained but older versions may ignore newer settings.").format(version))
-            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                "Restore {} and restart? Current data is retained but older versions may ignore newer settings.").format(version), confirm=title).exec()
+            if not answer:
                 shutil.rmtree(stage, ignore_errors=True)
                 return
         else:
@@ -5741,12 +6084,13 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.update_btn.setText(f"v{VERSION}")
             stage, version = update
             title = tr("安装更新", "Install update")
-            answer = QtWidgets.QMessageBox.question(
+            answer = message_panel(
                 self, title,
                 tr("安装 {} 并重启？当前配置和波形历史会先保存。",
                    "Install {} and restart? Settings and waveform history will be saved first.").format(version),
-            )
-            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                confirm=title,
+            ).exec()
+            if not answer:
                 try:
                     defer_update(stage)
                     self.cached_archive = stage / "package.zip"
@@ -5769,7 +6113,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self._closing = False
             self.timer.start()
             shutil.rmtree(stage, ignore_errors=True)
-            QtWidgets.QMessageBox.warning(self, title, str(exc))
+            message_panel(self, title, str(exc)).open()
             return
         self.close()
 
@@ -5863,14 +6207,9 @@ def main() -> int:
         win.qsettings.setValue("lastSeenVersion", VERSION)
         upgraded = (Path(_HERE) / "infinilog_update.log").is_file() or any(Path(_HERE).glob(".infinilog-update-*/previous/INFINILOG.exe"))
         if previous != VERSION and (previous or upgraded) and win.tutorial_seen:
-            notice = QtWidgets.QMessageBox(win)
-            notice.setWindowTitle(tr("更新完成", "Update complete"))
-            notice.layout().addItem(QtWidgets.QSpacerItem(380, 1), notice.layout().rowCount(), 0, 1, notice.layout().columnCount())
-            notice.setText(f"INFINILOG {VERSION}")
-            notice.setInformativeText(tr(
-                "串口和 CAN 可同时接收。CAN 支持筛选、负载曲线与 CSV 导出。姿态和加速度组件新增二维视图。",
-                "Concurrent serial and CAN capture, frame filters, load trends, CSV export and 2D motion views."))
-            notice.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+            notice = message_panel(win, tr("更新完成", "Update complete"), f"INFINILOG {VERSION}", tr(
+                "在左栏「扩展」中启用达妙解码，在「外观」中切换皮肤和语言。AI 接入命令可同时读取串口采样与 CAN 摘要。",
+                "Use Extensions for DM decoding and View for themes and language. One AI request reads serial samples and CAN summaries."))
             notice.show()
     if not (args.demo or args.screenshot or args.port or win.tutorial_seen):
         QtCore.QTimer.singleShot(0, win._show_tutorial)

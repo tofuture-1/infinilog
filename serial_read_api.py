@@ -53,13 +53,25 @@ class _LoopbackServer(ThreadingHTTPServer):
 class SampleReadServer:
     TOOLS = {
         "get_state": {},
+        "navigate": {"page": "log|frames|load|summary|connection|commands|markers|ai|components|extensions"},
+        "set_view": {"freeze": "boolean", "snap": "boolean", "follow_all": "boolean",
+                     "workspace": "zero-based index", "language": "zh|en (next launch)"},
+        "add_marker": {"time_s": "finite seconds", "label": "up to 40 characters"},
+        "set_extension": {"id": "installed ID from get_state", "enabled": "boolean"},
+        "record_csv": {"action": "start|stop|status; writes in AI-recordings, never accepts paths"},
+        "can_capture": {"action": "discover|start|stop|status", "index": "zero-based device",
+                        "clear_previous": "true required to start with retained frames"},
+        "start_demo": {},
+        "add_component": {"kind": "plot|value|imu|accel|button|slider", "side": "left|right|top|bottom"},
+        "set_plot": {"index": "zero-based plot in active workspace", "auto_y": "boolean", "follow": "boolean",
+                     "readout": "boolean", "crosshair": "boolean", "range_s": "[start, end] disables follow"},
         "refresh_ports": {},
         "disconnect": {},
         "set_serial": {"port": "listed port", "baud": "positive integer", "protocol": "JustFloat|FireWater|RawData",
                        "sample_rate": "integer Hz, zero for receive clock", "reconnect": "boolean",
                        "data_bits": "5|6|7|8", "parity": "N|E|O|M|S", "stop_bits": "1|1.5|2",
                        "flow": "none|rtscts|xonxoff|dsrdtr"},
-        "set_display": {"theme": "studio|jade|iris|daylight|classic", "window_s": "seconds", "sync_x": "boolean"},
+        "set_display": {"theme": "installed theme ID from get_state", "window_s": "seconds", "sync_x": "boolean"},
         "set_channels": {"template": "channels template v1"},
         "set_workspaces": {"template": "workspaces template v1"},
         "set_presets": {"commands": "same JSON list as Commands → Export"},
@@ -68,6 +80,7 @@ class SampleReadServer:
                              "anomalies_s": "optional timestamps inside range_s, max 32"},
     }
     def __init__(self, snapshot, names, can_reader=None):
+        self.can_reader = can_reader
         self.snapshot = snapshot
         self.names = tuple(names)
         self.events = deque(maxlen=16)
@@ -77,6 +90,13 @@ class SampleReadServer:
         self.command_grant = None
         self.control_grant = None
         self.control_queue = Queue(maxsize=16)
+        from ai_catalog import SnapshotBus
+        self.bus = SnapshotBus()
+        self.bus.register("serial", lambda: self.read({"limit": ["50"]}))
+        self.endpoints = ["/context", "/samples", "/raw"]
+        if can_reader:
+            self.bus.register("can", lambda: can_reader("/can/summary", {}))
+            self.endpoints.extend(["/can/status", "/can/frames", "/can/statistics", "/can/summary"])
         bridge = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -108,8 +128,28 @@ class SampleReadServer:
                     return
                 try:
                     url = urlsplit(self.path)
+                    if url.path == "/context":
+                        payload = bridge.read_context()
+                        self.respond_json(200, payload)
+                        bridge.note_read(SampleRead(self.headers.get("X-Reader", "Local client")[:80], payload, time.time()))
+                        return
                     if url.path == "/tools":
-                        self.respond_json(200, {"control_enabled": bridge.control_enabled, "tools": bridge.TOOLS, "read_endpoints": ["/samples","/raw"] + (["/can/status","/can/frames","/can/statistics"] if can_reader else [])})
+                        self.respond_json(200, {"control_enabled": bridge.control_enabled, "tools": bridge.TOOLS,
+                                                "read_endpoints": bridge.endpoints, "schema": "/openapi.json", "guide": "/llms.txt"})
+                        return
+                    if url.path == "/openapi.json":
+                        from ai_catalog import schema
+                        self.respond_json(200, schema(bridge))
+                        return
+                    if url.path == "/llms.txt":
+                        from ai_catalog import guide
+                        data = guide(bridge.TOOLS).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(data)
                         return
                     if url.path == "/commands":
                         grant = bridge.command_grant
@@ -127,7 +167,7 @@ class SampleReadServer:
                             result = bridge.command_results.get(ticket_id)
                         self.respond_json(200 if result else 404, result or {"error": "Unknown or expired command id"})
                         return
-                    if can_reader and url.path in ("/can/status","/can/frames","/can/statistics"):
+                    if can_reader and url.path in ("/can/status","/can/frames","/can/statistics","/can/summary"):
                         payload = can_reader(url.path,parse_qs(url.query,max_num_fields=8))
                         self.respond_json(200,payload)
                         bridge.note_read(SampleRead(self.headers.get("X-Reader","Local client")[:80],payload,time.time()))
@@ -162,6 +202,7 @@ class SampleReadServer:
                         self.send_error(413)
                         return
                     command = json.loads(self.rfile.read(length))
+                    json.dumps(command, allow_nan=False)
                     reader = self.headers.get("X-Reader", "Local client")[:80]
                     if self.path == "/control":
                         status, payload = bridge.enqueue_control(command, reader)
@@ -171,7 +212,7 @@ class SampleReadServer:
                             or not isinstance(command.get("name"), str)
                             or not isinstance(command.get("group", ""), str)):
                         raise ValueError("Expected a group and preset name")
-                except (ValueError, UnicodeError, TimeoutError):
+                except (ValueError, UnicodeError, TimeoutError, RecursionError):
                     self.send_error(400, "Expected a JSON object with group and name")
                     return
                 reader = self.headers.get("X-Reader", "Local client")[:80]
@@ -222,7 +263,8 @@ class SampleReadServer:
             if grant is self.control_grant:
                 try:
                     result = apply(tool, args)
-                except (ValueError, TypeError, KeyError, OSError) as exc:
+                    json.dumps(result, allow_nan=False)
+                except (ValueError, TypeError, KeyError, OSError, OverflowError, IndexError, RecursionError, AttributeError) as exc:
                     report.update(status="failed", error=str(exc))
                 else:
                     report.update(status="done", result=result)
@@ -231,6 +273,15 @@ class SampleReadServer:
                 if len(self.command_results) > 64:
                     del self.command_results[next(iter(self.command_results))]
                 self.events.append(SampleRead(reader, {"control": report}, time.time()))
+
+    def read_context(self):
+        snapshot = self.bus.read()
+        result = snapshot["sources"].pop("serial")
+        result.update(source="context", tools=self.TOOLS, control_enabled=self.control_enabled,
+                      captured_at=snapshot["captured_at"], can=snapshot["sources"].pop("can", None),
+                      sources=snapshot["sources"], endpoints=self.endpoints, schema="/openapi.json", guide="/llms.txt",
+                      send_enabled=bool(self.command_grant and self.command_grant.active()))
+        return result
 
     def read(self, query):
         limit = int(query.get("limit", ["200"])[0])

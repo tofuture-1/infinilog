@@ -1,6 +1,28 @@
 """Peak-preserving display sampling independent of Qt."""
 import math
+import ctypes
+import sys
+from pathlib import Path
 import numpy as np
+
+
+def _load_core():
+    root = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parent / "build"
+    try:
+        fn = ctypes.CDLL(str(root / "infinilog_core.dll")).peaks_v1
+        size = ctypes.c_size_t
+        fn.argtypes = [ctypes.c_void_p, size, size, size, ctypes.c_void_p, size]
+        fn.restype = ctypes.c_bool
+        return fn
+    except (OSError, AttributeError):
+        return None
+
+
+_native = _load_core()
+
+
+def engine_name():
+    return "Rust + NumPy" if _native else "NumPy"
 
 
 def peak_samples(ts: np.ndarray, data: np.ndarray, max_points: int):
@@ -10,6 +32,12 @@ def peak_samples(ts: np.ndarray, data: np.ndarray, max_points: int):
     has_gaps = not np.isfinite(data).all()
     points_per_bucket = 3 if has_gaps else 2
     step = math.ceil((ts.size - 2) / ((max_points - 2) // points_per_bucket))
+    if (_native and not has_gaps and data.dtype == np.float32 and data.flags.c_contiguous
+            and data.flags.aligned and data.shape[1] == ts.size and step <= 32):
+        width = 2 + 2 * ((ts.size - 3) // step + 1)
+        idx = np.empty((data.shape[0], width), dtype=np.uintp)
+        if _native(data.ctypes.data, data.shape[0], ts.size, step, idx.ctypes.data, idx.size):
+            return ts[idx], np.take_along_axis(data, idx, axis=1)
     offsets = np.arange(1, ts.size - 1, step)
     padded = np.empty((data.shape[0], offsets.size * step), dtype=data.dtype)
     padded[:, :ts.size - 2] = data[:, 1:-1]

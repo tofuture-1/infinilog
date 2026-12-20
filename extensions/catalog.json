@@ -1,0 +1,31 @@
+[
+  {
+    "id": "midnight",
+    "version": "1.0.0",
+    "api": 1,
+    "kind": "theme",
+    "name": "Midnight",
+    "description": "Rounded controls and soft blue highlights",
+    "sha256": "8a719dac60371afe55bc2140dccadde93a48a7f3468caf73b2170db808386e41",
+    "bundled": true
+  },
+  {
+    "id": "dm-feedback",
+    "version": "1.0.0",
+    "api": 1,
+    "kind": "decoder",
+    "name": "DM Feedback",
+    "description": "CAN ID 0 \u00b7 motor feedback",
+    "sha256": "395ea69e816f8d2564d606ad872b370f0924ad8d12e0588e48b22ccfd04f1785",
+    "bundled": true
+  },
+  {
+    "id": "lagoon",
+    "name": "Lagoon",
+    "version": "1.0.0",
+    "kind": "theme",
+    "api": 1,
+    "description": "Compact teal theme",
+    "sha256": "ea73b18f505cd8789cc4929873212695c525a28b38eb3a7ce25d373909d6deea"
+  }
+]

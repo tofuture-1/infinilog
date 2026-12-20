@@ -23,6 +23,50 @@ class V12Tests(unittest.TestCase):
         self.window, self.app = context.window, context.app
         self.directory = Path(context.tmp.name)
 
+    def test_ai_view_and_extensions(self):
+        w = self.window
+        apply = w._apply_ai_control
+        apply("navigate", {"page": "extensions"})
+        self.assertEqual(w.sidebar.currentIndex(), 5)
+        apply("set_extension", {"id": "midnight", "enabled": True})
+        self.assertEqual(w.theme, "ext-midnight")
+        apply("set_extension", {"id": "dm-feedback", "enabled": True})
+        self.assertTrue(w.can_panel.decoder)
+        self.assertTrue(all(x["active"] for x in apply("get_state", {})["extensions"]))
+        apply("set_view", {"freeze": True, "snap": True, "follow_all": False})
+        self.assertTrue(w.pause_btn.isChecked())
+        self.assertTrue(apply("set_plot", {"index": 0, "auto_y": True})["auto_y"])
+        self.assertEqual(apply("add_component", {"kind": "value"})["kind"], "value")
+        apply("add_marker", {"time_s": 1, "label": "peak"})
+        self.assertEqual(w.markers[-1]["label"], "peak")
+        w.can_panel.total = 4
+        with self.assertRaises(ValueError):
+            apply("can_capture", {"action": "start", "index": 0})
+        self.assertEqual(w.can_panel.total, 4)
+        apply("start_demo", {})
+        path = Path(apply("record_csv", {"action": "start"})["path"])
+        import time
+        time.sleep(.15)
+        apply("record_csv", {"action": "stop"})
+        w.ai_recording.join(3)
+        self.assertTrue(path.exists())
+        self.assertGreater(w.ai_recording.rows, 0)
+        apply("disconnect", {})
+
+    def test_quick_actions(self):
+        w = self.window
+        for width in (1100, 620):
+            w.resize(width, 640)
+            self.app.processEvents()
+            menu = w.appearance_btn.menu()
+            w._view_actions(menu)
+            self.assertTrue(menu.actions())
+            w.plugins_btn.click()
+            self.assertEqual(w.sidebar.currentIndex(), 5)
+            self.assertGreaterEqual(w.extension_panel.items.count(), 2)
+            next(a for a in menu.actions() if a.text() == "jade").trigger()
+            self.assertEqual(w.theme, "jade")
+
     def test_distinct_views_read_only_their_own_channels(self):
         w = self.window
         w._preset(2, "Two views")
@@ -496,6 +540,54 @@ class V12Tests(unittest.TestCase):
         self.assertIn("Example", window.ai_analysis.toPlainText())
         self.assertGreaterEqual(window.ai_list.count(), 3)
 
+    def test_inspection_without_stopping_capture(self):
+        w = self.window
+        page = w.can_panel
+        with patch.object(page, "discover"):
+            w.workbench_tabs.setCurrentIndex(1)
+        frame = decode_frame(Frame())
+        page.add_frame(frame)
+        page._refresh()
+        page._inspect(page.model.index(0, 0))
+        page.add_frame(frame)
+        page._refresh()
+        self.assertEqual(page.model.rowCount(), 1)
+        self.assertEqual(page.read_can("/can/status", {})["total"], 2)
+        self.assertIn("#1", page.detail.toPlainText())
+        page._latest()
+        self.assertEqual(page.model.rowCount(), 2)
+        w.raw_mode.setCurrentIndex(w.raw_mode.findData("ASCII"))
+        w.raw_segments.append((1., b"hello"))
+        w._update_raw_view()
+        w._open_find()
+        w.terminal_search.setText("hello")
+        w._find_next()
+        self.assertEqual(w.raw_edit.textCursor().selectedText(), "hello")
+        w.raw_segments.append((2., b" world"))
+        w._update_raw_view()
+        self.assertNotIn("world", w.raw_edit.toPlainText())
+        w._close_find()
+        self.assertIn("world", w.raw_edit.toPlainText())
+
+    def test_can_plugin_and_summary(self):
+        w = self.window
+        page = w.can_panel
+        with patch.object(page, "discover"):
+            w.workbench_tabs.setCurrentIndex(1)
+        page.pages.setCurrentIndex(2)
+        page._dm_example()
+        for i in range(2):
+            page.add_frame(dict(decode_frame(Frame()), ts=10+i*.1, data="01 90 52 7F F8 00 19 15"))
+        page._refresh()
+        group = page.read_can("/can/summary", {})["groups"][0]
+        self.assertEqual(group["delta_ms"], 100)
+        self.assertEqual([s["value"] for s in group["signals"]], [0,1,36946,2047,2048,25,21])
+        self.assertEqual(page.signal_table.rowCount(), 7)
+        page._focus_group(0,0)
+        self.assertEqual(page.model.filters, {3:False, 5:0})
+        page._clear()
+        self.assertFalse(page.read_can("/can/summary", {})["groups"])
+
     def test_concurrent_serial_can(self):
         w=self.window
         w._toggle_ai()
@@ -532,6 +624,18 @@ class V12Tests(unittest.TestCase):
                 worker.wait(3000)
                 w.worker = None
         self.assertEqual(read("/can/statistics")["ids"][0]["count"],4)
+        self.assertIn("/control", read("/openapi.json")["paths"])
+        import os, ai_stdio
+        with patch.dict(os.environ, INFINILOG_PORT=str(api.server.server_port), INFINILOG_TOKEN=api.token):
+            tools = list(ai_stdio.tools())
+            self.assertIn("read_context", {x["name"] for x in tools})
+            self.assertEqual(ai_stdio.invoke("read_context", {})["can"]["total"], 4)
+            self.assertTrue(ai_stdio.handle("tools/call", {"name": "disconnect"})["isError"])
+        context = read("/context")
+        self.assertEqual(context["can"]["groups"][0]["count"], 4)
+        self.assertIn("rows", context)
+        self.assertIn("tools", context)
+        self.assertEqual(read("/can/summary")["groups"][0]["count"], 4)
         self.assertEqual(len(read("/can/frames?after=2&id=0")["frames"]),2)
         w._poll_ai()
         w._update_ai_preview()

@@ -51,3 +51,10 @@ dist/
 
 .recordings/
 .infinilog-pending
+
+/skins/*.json
+
+/plugins/installed/
+
+/.extensions/
+/AI-recordings/

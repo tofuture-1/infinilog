@@ -13,6 +13,7 @@ import time
 
 from PySide6 import QtCore, QtWidgets, QtGui
 from localization import tr
+from can_signals import decode, load_decoder
 from decimal_axis import DecimalAxis
 from dm_can_native import WIRE_PREFIX, find_library
 
@@ -128,6 +129,7 @@ class CanPanel(QtWidgets.QWidget):
         buttons.addWidget(self.install)
         buttons.addWidget(self.settings)
         self.toggle = QtWidgets.QPushButton(tr("开始分析", "Start capture"))
+        self.toggle.setObjectName("primary")
         self.toggle.clicked.connect(self._toggle)
         buttons.addWidget(self.toggle)
         clear = QtWidgets.QPushButton(tr("清空"))
@@ -139,6 +141,8 @@ class CanPanel(QtWidgets.QWidget):
         layout.addWidget(self.status)
         self.stats = QtWidgets.QLabel()
         self.stats.setWordWrap(True)
+        self.stats.setObjectName("busStats")
+        self.stats.setMargin(6)
         tools = QtWidgets.QHBoxLayout()
         tools.addWidget(self.stats, 1)
         self.reset_filter = QtWidgets.QPushButton(tr("清除筛选", "Reset filters"))
@@ -168,6 +172,24 @@ class CanPanel(QtWidgets.QWidget):
         self.table.setWordWrap(False)
         self.pages = QtWidgets.QTabWidget()
         self.pages.addTab(self.table, tr("帧列表", "Frames"))
+        toolbar = QtWidgets.QWidget()
+        actions = QtWidgets.QHBoxLayout(toolbar)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.freeze = QtWidgets.QPushButton(tr("暂停显示", "Pause view"))
+        self.freeze.setCheckable(True)
+        self.freeze.toggled.connect(self._freeze_table)
+        actions.addWidget(self.freeze)
+        latest = QtWidgets.QPushButton(tr("回到最新", "Latest"))
+        latest.clicked.connect(self._latest)
+        actions.addWidget(latest)
+        self.pages.setCornerWidget(toolbar)
+        self.pages.currentChanged.connect(lambda index: toolbar.setVisible(index == 0))
+        self.table.clicked.connect(self._inspect)
+        self.detail = QtWidgets.QPlainTextEdit()
+        self.detail.setReadOnly(True)
+        self.detail.setMaximumHeight(104)
+        self.detail.hide()
+        self.pages.currentChanged.connect(lambda index: self.detail.setVisible(index == 0 and self.freeze.isChecked() and bool(self.detail.toPlainText())))
         self.plot = pg.PlotWidget(axisItems={k: DecimalAxis(k) for k in ("left", "bottom")})
         self.plot.setMenuEnabled(False)
         self.plot.hideButtons()
@@ -178,7 +200,53 @@ class CanPanel(QtWidgets.QWidget):
         self.plot.setMouseEnabled(x=False, y=False)
         self.curve = self.plot.plot()
         self.pages.addTab(self.plot, tr("总线负载 · 60 s", "Bus load · 60 s"))
+        overview = QtWidgets.QWidget()
+        column = QtWidgets.QVBoxLayout(overview)
+        column.setContentsMargins(6, 6, 6, 6)
+        row = QtWidgets.QHBoxLayout()
+        self.decoder = []
+        self.decoder_name = QtWidgets.QLabel(tr("原始数据", "Raw data"))
+        self.decoder_name.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.decoder_name.setMinimumWidth(35)
+        self.decoder_name.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        row.addWidget(self.decoder_name, 1)
+        for caption, action in [(tr("达妙反馈示例", "DM example"), self._dm_example),
+                                (tr("加载解码插件", "Load decoder"), self._load_plugin),
+                                (tr("停用", "Disable"), lambda: self._set_decoder(None))]:
+            button = QtWidgets.QPushButton(caption)
+            button.clicked.connect(action)
+            row.addWidget(button)
+        column.addLayout(row)
+        self.overview = QtWidgets.QTableWidget(0, 7)
+        self.overview.setHorizontalHeaderLabels(["ID", tr("格式","Format"), tr("累计","Count"),
+            tr("间隔 ms","Delta ms"), tr("最新序号","Seq"), tr("数据","Payload"), tr("信号","Signals")])
+        self.overview.verticalHeader().hide()
+        self.overview.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.overview.horizontalHeader().setStretchLastSection(True)
+        self.overview.setColumnWidth(5, 220)
+        self.overview.cellDoubleClicked.connect(self._focus_group)
+        self.overview.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.overview.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.overview.currentCellChanged.connect(lambda *_: self._show_signals())
+        self.signal_table = QtWidgets.QTableWidget(0, 3)
+        self.signal_table.setHorizontalHeaderLabels([tr("解码信号","Signal"),tr("数值","Value"),tr("单位","Unit")])
+        self.signal_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.signal_table.verticalHeader().hide()
+        self.signal_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.signal_table.hide()
+        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        split.addWidget(self.overview)
+        split.addWidget(self.signal_table)
+        split.setSizes([240, 260])
+        column.addWidget(split, 1)
+        column.addWidget(QtWidgets.QLabel(tr("全总线 · 双击 ID 查看时间流 · 间隔按主机接收时间计算",
+            "All IDs · Double-click to filter frames · Host receive intervals")))
+        self.pages.addTab(overview, tr("ID 聚合", "ID summary"))
+        self.latest_by_id = {}
+        self.summary = ()
+        self.pages.currentChanged.connect(lambda index: self._render_groups() if index == 2 else None)
         layout.addWidget(self.pages, 1)
+        layout.addWidget(self.detail)
         self.history = deque(maxlen=300)
         self.frames = deque(maxlen=CAPACITY)
         self.filtered = deque()
@@ -200,6 +268,15 @@ class CanPanel(QtWidgets.QWidget):
             f"QTableView {{background:{background};color:{ink};gridline-color:{edge};"
             f"selection-background-color:{accent};selection-color:#101820;}}"
             f"QHeaderView::section {{background:{surface};color:{ink};padding:4px;border:1px solid {edge};}}")
+        self.overview.setStyleSheet(self.table.styleSheet())
+        self.signal_table.setStyleSheet(self.table.styleSheet())
+        self.stats.setStyleSheet(f"QLabel#busStats {{ background:{background}; color:{ink}; border-left:3px solid {accent}; border-radius:4px; }}")
+        self.pages.tabBar().setDrawBase(False)
+        self.pages.tabBar().setStyleSheet(
+            f"QTabBar::tab {{ background:transparent; color:{ink}; padding:7px 10px; border-bottom:2px solid transparent; }}"
+            f"QTabBar::tab:selected {{ background:{background}; color:{accent}; border-bottom-color:{accent}; }}")
+        self.detail.setStyleSheet(f"background:{background};color:{ink};font-family:Consolas,monospace;")
+        self.freeze.setStyleSheet(f"QPushButton:checked {{border:1px solid {accent};color:{accent};}}")
         self.plot.setBackground(background)
         self.curve.setPen(pg.mkPen(accent, width=2))
         for name in ("left", "bottom"):
@@ -207,6 +284,106 @@ class CanPanel(QtWidgets.QWidget):
             axis.setTextPen(ink)
             axis.setPen(ink)
             axis.label.setDefaultTextColor(QtGui.QColor(ink))
+
+    def _dm_example(self):
+        import sys
+        root = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+        self._set_decoder(root / "examples" / "dm_feedback.json")
+
+    def _load_plugin(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "CAN JSON", "", "JSON (*.json)")
+        if path:
+            self._set_decoder(Path(path))
+
+    def _set_decoder(self, path):
+        try:
+            self.decoder = load_decoder(path) if path else []
+        except (ValueError, OSError, RecursionError) as exc:
+            QtWidgets.QMessageBox.warning(self, "CAN JSON", str(exc))
+            return
+        self.decoder_path = path
+        self.decoder_name.setText(path.name if path else tr("原始数据", "Raw data"))
+        self._refresh()
+
+    def _focus_group(self, index, column):
+        item = self.overview.item(index, 0)
+        if item:
+            ident, extended = item.data(QtCore.Qt.ItemDataRole.UserRole)
+            self.set_filter(None)
+            self.set_filter(5, ident)
+            self.set_filter(3, extended)
+            self.pages.setCurrentIndex(0)
+            self._latest()
+
+    def _show_signals(self):
+        i = self.overview.currentRow()
+        signals = self.summary[i]["signals"] if 0 <= i < len(self.summary) else []
+        self.signal_table.setVisible(bool(signals))
+        self.signal_table.setRowCount(len(signals))
+        for index, signal in enumerate(signals):
+            for col, value in enumerate((signal["name"], signal["value"], signal["unit"])):
+                cell = self.signal_table.item(index, col)
+                if cell is None:
+                    cell = QtWidgets.QTableWidgetItem()
+                    cell.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                    self.signal_table.setItem(index, col, cell)
+                if cell.text() != str(value):
+                    cell.setText(str(value))
+
+    def _render_groups(self):
+        if not self.overview.isVisible():
+            return
+        old = self.overview.item(self.overview.currentRow(), 0)
+        selected = old.data(QtCore.Qt.ItemDataRole.UserRole) if old else None
+        target = None
+        self.overview.setRowCount(len(self.summary))
+        for i, group in enumerate(self.summary):
+            if selected == (group["id"], group["extended"]) or (selected is None and target is None and group["signals"]):
+                target = i
+            signals = " · ".join(f"{s['name']} {s['value']:g}{s['unit']}" for s in group["signals"])
+            values = (hex(group["id"]), display_value(3, group["extended"]), group["count"],
+                      group["delta_ms"], group["seq"], group["data"], signals)
+            for j, value in enumerate(values):
+                item = self.overview.item(i, j)
+                if item is None:
+                    item = QtWidgets.QTableWidgetItem()
+                    item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                    self.overview.setItem(i, j, item)
+                text = str(value) if value is not None else "—"
+                if item.text() != text:
+                    item.setText(text)
+                    item.setToolTip(text)
+                if not j:
+                    item.setData(QtCore.Qt.ItemDataRole.UserRole,(group["id"], group["extended"]))
+
+        if target is not None and self.overview.currentRow() != target:
+            self.overview.setCurrentCell(target, 0)
+        self._show_signals()
+
+    def _inspect(self, index):
+        if not index.isValid():
+            return
+        row = self.model.rows[index.row()]
+        self.freeze.setChecked(True)
+        payload = row["data"].split()
+        lines = [f'#{row["seq"]}   {row["time"]}   ID 0x{row["id"]:X}   {row["bus"]}   '
+                 f'CH {row["channel"]}   DLC {row["dlc"]}   {row["length"]} B   '
+                 f'{display_value(6, row["direction"])}']
+        lines.extend(f"{i:02X}   " + " ".join(payload[i:i+16]) for i in range(0, len(payload), 16))
+        lines.extend(f"{s['name']}   {s['value']:g} {s['unit']}" for s in decode(row, self.decoder))
+        self.detail.setPlainText("\n".join(lines))
+        self.detail.show()
+
+    def _freeze_table(self, paused):
+        self.freeze.setText(tr("继续显示", "Resume view") if paused else tr("暂停显示", "Pause view"))
+        if not paused:
+            self.detail.clear()
+            self.detail.hide()
+            self._refresh()
+
+    def _latest(self):
+        self.freeze.setChecked(False)
+        self.table.scrollToBottom()
 
     def filter_menu(self, col):
         if col not in FIELDS:
@@ -241,6 +418,7 @@ class CanPanel(QtWidgets.QWidget):
         return True
 
     def set_filter(self, col, value=None):
+        self.freeze.setChecked(False)
         filters = self.model.filters
         if col is None:
             filters.clear()
@@ -387,6 +565,7 @@ class CanPanel(QtWidgets.QWidget):
             self._finished(1, None)
 
     def _clear(self):
+        self.freeze.setChecked(False)
         self.snapshot = ({"connected": self.opened, "total": 0}, (), ())
         self.frames.clear()
         self.filtered.clear()
@@ -394,6 +573,8 @@ class CanPanel(QtWidgets.QWidget):
         self.curve.clear()
         self.load.clear()
         self.ids.clear()
+        self.latest_by_id.clear()
+        self.summary = ()
         self.total = 0
         self.dirty = True
 
@@ -410,7 +591,13 @@ class CanPanel(QtWidgets.QWidget):
                 self.filtered.popleft()
             if self.matches(row):
                 self.filtered.append(row)
-        self.ids[(row["id"], row["extended"])] += 1
+        key = row["id"], row["extended"]
+        self.ids[key] += 1
+        previous = self.latest_by_id.get(key)
+        delta = round((row["ts"]-previous[0]["ts"])*1000, 3) if previous else None
+        if not previous and len(self.latest_by_id) >= 512:
+            self.latest_by_id.pop(next(iter(self.latest_by_id)))
+        self.latest_by_id[key] = (row, delta)
         now = row["ts"]
         self.load.append((now, frame_seconds(row, self.nominal, self.data_rate, row["brs"])))
         self._trim_load(now)
@@ -437,7 +624,13 @@ class CanPanel(QtWidgets.QWidget):
             self.plot.setYRange(0, max(0.01, max(y for _, y in points)*1.12), padding=0)
         frames = tuple(self.frames) if self.snapshot[0]["total"] != self.total else self.snapshot[1]
         status["oldest_seq"] = frames[0]["seq"] if frames else None
-        self.snapshot = (status, frames, tuple(self.ids.items()))
+        self.summary = tuple(dict(id=k[0], extended=k[1], count=self.ids[k], seq=r["seq"],
+                                  delta_ms=delta, data=r["data"], signals=decode(r, self.decoder))
+                             for k, (r, delta) in sorted(self.latest_by_id.items()))
+        self._render_groups()
+        status["decoder"] = self.decoder_name.text() if self.decoder else None
+        status["groups_limited"] = len(self.ids) > 512
+        self.snapshot = (status, frames, tuple(self.ids.items()), self.summary)
         if not self.isVisible():
             return
         self.stats.setText(tr("总帧 {} · ID {} · {} 帧/秒 · 估算负载 {:.3%}",
@@ -445,7 +638,7 @@ class CanPanel(QtWidgets.QWidget):
                                   self.total, len(self.ids), len(self.load), busy)
                            + (f" · {tr('丢帧', 'Dropped')} {self.dropped}"
                               if self.dropped else ""))
-        if not self.dirty:
+        if self.freeze.isChecked() or not self.dirty:
             return
         self.dirty = False
         bar = self.table.verticalScrollBar()
@@ -463,9 +656,12 @@ class CanPanel(QtWidgets.QWidget):
             bar.setValue(bisect_left(self.model.rows, anchor, key=lambda r: r["seq"]))
 
     def read_can(self, path, query):
-        status, frames, counts = self.snapshot
+        snapshot = self.snapshot
+        status, frames, counts = snapshot[:3]
         result = dict(status,source="can",endpoint=path)
-        if path == "/can/statistics":
+        if path == "/can/summary":
+            result["groups"] = snapshot[3] if len(snapshot)>3 else ()
+        elif path == "/can/statistics":
             result["ids"] = [dict(id=key[0],extended=key[1],count=n) for key,n in counts]
         elif path == "/can/frames":
             limit = int(query.get("limit",["200"])[0])

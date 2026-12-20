@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "signals": [
+    {"id":0,"name":"状态码","start":0,"bits":4},
+    {"id":0,"name":"电机 ID","start":4,"bits":4},
+    {"id":0,"name":"位置原码","start":8,"bits":16},
+    {"id":0,"name":"速度原码","start":24,"bits":12},
+    {"id":0,"name":"力矩原码","start":36,"bits":12},
+    {"id":0,"name":"MOS 温度","start":48,"bits":8,"unit":"°C"},
+    {"id":0,"name":"转子温度","start":56,"bits":8,"unit":"°C"}
+  ]
+}

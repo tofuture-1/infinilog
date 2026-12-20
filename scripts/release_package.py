@@ -42,7 +42,8 @@ def main():
         with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as package:
             public_files = (
                 portable / "INFINILOG.exe", portable / "README.md", portable / "demo_config.json",
-                portable / "docs/RELEASING.md",
+                portable / "docs/ROADMAP.md", portable / "docs/RELEASING.md", portable / "docs/MANUAL.md",
+                portable / "docs/images/can-summary.png", portable / "examples/dm_feedback.json",
             )
             runtime = portable / "_internal"
             if not (runtime / "version.txt").is_file():
