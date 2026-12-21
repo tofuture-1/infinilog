@@ -81,7 +81,7 @@ def verify(path, total):
     return count
 
 
-def run(seconds, directory, mixed=False):
+def run(seconds, directory, mixed=False, ai=False):
     directory.mkdir(parents=True, exist_ok=False)
     progress = directory / "progress.json"
     total = seconds * RATE
@@ -118,6 +118,72 @@ def run(seconds, directory, mixed=False):
     peak_queue = 0
     main_id = threading.get_ident()
     finished = threading.Event()
+    streams = window.data_bus.streams
+    cursors = {"serial": 0, "can": 0}
+    can_total = total // 5 if mixed else 0
+    if mixed:
+        from app.can.dm_can_native import Frame, decode_frame, WIRE_PREFIX
+        sample = decode_frame(Frame())
+        sample.update(dlc=8, data="01 90 52 7F F8 00 19 15")
+
+    # Independent, authenticated HTTP consumers exercise the public AI path,
+    # including JSON conversion and the Qt activity log. No control grants.
+    api_counts = {}
+    if ai:
+        import http.client
+        window._toggle_ai()
+        server = window.read_api
+        api_counts = {"serial": 0}
+        if mixed:
+            api_counts["can"] = 0
+
+        def consume():
+            try:
+                while True:
+                    stopping = api_finished.is_set()
+                    for name in api_counts:
+                        cursor = api_counts[name]
+                        conn = http.client.HTTPConnection("127.0.0.1", server.server.server_port, timeout=5)
+                        try:
+                            conn.request("GET", f"/stream?source={name}&after={cursor}&limit=1000",
+                                         headers={"Authorization": "Bearer " + server.token, "X-Reader": "Soak"})
+                            response = conn.getresponse()
+                            if response.status != 200:
+                                raise RuntimeError(f"HTTP {response.status}")
+                            result = json.loads(response.read())
+                        finally:
+                            conn.close()
+                        if result["missed"]:
+                            raise ValueError(f"{name} API missed {result['missed']}")
+                        for seq, item in enumerate(result["items"], cursor):
+                            actual = item[1] if name == "serial" else item["device_ts"]
+                            if actual != seq:
+                                raise ValueError(f"{name} API sequence {seq}")
+                        if result["cursor"] != cursor + len(result["items"]):
+                            raise ValueError(f"{name} API cursor mismatch")
+                        api_counts[name] = result["cursor"]
+                    if stopping and all(api_counts[n] >= streams[n].sequence for n in api_counts):
+                        break
+                    api_finished.wait(.25)
+            except Exception as exc:
+                worker_errors.append(f"AI stream: {exc}")
+
+        api_finished = threading.Event()
+        client = threading.Thread(target=consume, daemon=True)
+
+    def check_streams():
+        for name, stream in streams.items():
+            while cursors[name] < stream.sequence:
+                result = stream.read(cursors[name], 1000)
+                if result["missed"]:
+                    worker_errors.append(f"{name} missed {result['missed']}")
+                for seq, item in enumerate(result["items"], result["cursor"]-len(result["items"])):
+                    actual = item[1][0] if name == "serial" else item["device_ts"]
+                    if actual != seq:
+                        worker_errors.append(f"{name} sequence error {seq}")
+                        break
+                cursors[name] = result["cursor"]
+
 
     def watch_ui():
         sampled = None
@@ -141,6 +207,7 @@ def run(seconds, directory, mixed=False):
     def update(status, **fields):
         if gaps:
             delays["p99_ms"] = round(sorted(gaps)[int(.99 * len(gaps))],2)
+            delays["latency_passed"] = delays["p99_ms"] < 100 and not delays["over_500_ms"]
         if paints:
             delays["mean_fps"] = round(sum(paints)/len(paints),2)
         if sys.platform == "win32":
@@ -151,15 +218,25 @@ def run(seconds, directory, mixed=False):
         delays["peak_queue_rows_sampled"] = peak_queue
         partial = progress.with_suffix(".tmp")
         partial.write_text(json.dumps({"status": status, "elapsed_seconds": round(clock() - started, 2),
-                                       "expected_frames": total, "parsed_frames": worker.frames,
+                                       "expected_frames": total, "stream_verified": cursors, "api_verified": dict(api_counts), "rust_batches": worker.parser.native_batches, "parsed_frames": worker.frames,
                                        "written_frames": recorder.rows, "worker_errors": worker_errors,
                                        "ui": delays, **fields}, indent=2), encoding="utf-8")
         partial.replace(progress)
 
     def heartbeat():
         nonlocal last_tick, last_progress, sequence_index, peak_queue
-        peak_queue = max(peak_queue,recorder.pending.qsize())
+        peak_queue = max(peak_queue, recorder._pending_rows)
         now = clock()
+        if mixed:
+            due = min(can_total, int((now-started)*200))
+            batch = [dict(sample, ts=started+i/200, device_ts=i, id=i%2)
+                     for i in range(window.can_panel.total, due)]
+            if batch:
+                packet = (WIRE_PREFIX + json.dumps(dict(frames=batch, dropped=0)) + "\n").encode()
+                adapter = window.can_panel.adapter
+                adapter.feed(packet[:17])
+                adapter.feed(packet[17:])
+        check_streams()
         gap = (now - last_tick) * 1000
         if gap > 100:
             with (directory/"ui-gaps.jsonl").open("a",encoding="utf8") as stream:
@@ -202,6 +279,8 @@ def run(seconds, directory, mixed=False):
         worker.start()
         watcher = threading.Thread(target=watch_ui, daemon=True)
         watcher.start()
+        if ai:
+            client.start()
         try:
             result = app.exec()
         finally:
@@ -213,6 +292,11 @@ def run(seconds, directory, mixed=False):
             worker.stop()
         if window.worker is worker and not worker.wait(10000):
             raise RuntimeError("Serial worker did not stop")
+        if ai:
+            api_finished.set()
+            client.join(12)
+            if client.is_alive() or any(api_counts[n] != streams[n].sequence for n in api_counts):
+                worker_errors.append("AI stream incomplete")
         recorder.finish()
         recorder.join(60)
         if recorder.is_alive():
@@ -221,6 +305,9 @@ def run(seconds, directory, mixed=False):
         window.csv_job = None
         window._save_history()
         window.close()
+    check_streams()
+    if cursors != {"serial": total, "can": can_total}:
+        worker_errors.append(f"Unexpected stream counts {cursors}")
     if result or recorder.error or worker_errors:
         update("failed", recorder_error=recorder.error)
         return 1
@@ -239,6 +326,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=14400)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--ai", action="store_true", help="Verify read-only loopback HTTP streams")
     parser.add_argument("--mixed", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.seconds <= 14400:
@@ -251,7 +339,7 @@ if __name__ == "__main__":
         if not keep_awake(0x80000001):
             raise SystemExit("Could not request the temporary system wake lock")
     try:
-        raise SystemExit(run(args.seconds, args.output, args.mixed))
+        raise SystemExit(run(args.seconds, args.output, args.mixed, args.ai))
     finally:
         if keep_awake is not None:
             keep_awake(0x80000000)

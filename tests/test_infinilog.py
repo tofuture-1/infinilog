@@ -17,7 +17,7 @@ from infinilog import (
     SerialWorker, np, peak_samples, serial,
 )
 from PySide6 import QtTest
-from serial_commands import encode_payload
+from app.ui.serial_commands import encode_payload
 
 
 class CaptureTests(unittest.TestCase):

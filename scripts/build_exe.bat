@@ -24,6 +24,8 @@ if errorlevel 1 (
 
 call "%~dp0build_core.bat"
 if errorlevel 1 goto :fail
+set "PORTABLE_DIR=portable"
+if "%INFINILOG_ALT_BUILD%"=="1" set "PORTABLE_DIR=portable-next"
 echo [INFINILOG] building one-folder portable app ...
 set "VERSION="
 for /f "delims=" %%V in ('call "%PY%" "%~dp0release_package.py" --version') do set "VERSION=%%V"
@@ -44,43 +46,44 @@ if not defined VERSION goto :fail
   --icon "%CD%\assets\INFINILOG.ico" ^
   --add-data "%CD%\assets\INFINILOG.ico;." ^
   --add-data "%CD%\themes;themes" ^
-  --add-data "%CD%\extensions\catalog.json;extensions" ^
+  --add-data "%CD%\extensions\catalog-v2.json;extensions" ^
+  --add-data "%CD%\extensions\speed-dial.json;extensions" ^
   --add-data "%CD%\extensions\dm-feedback.json;extensions" ^
   --add-data "%CD%\extensions\midnight.json;extensions" ^
-  --add-data "%CD%\ai_stdio.py;." ^
+  --add-data "%CD%\app\ai\ai_stdio.py;app/ai" ^
   --add-data "%CD%\examples\dm_feedback.json;examples" ^
   --add-data "%CD%\version.txt;." ^
   --add-binary "%CD%\build\infinilog_core.dll;." ^
   --add-data "%~dp0apply_update.ps1;." ^
-  --distpath "%CD%\build\portable" --workpath "%CD%\build" --specpath "%CD%\build" ^
+  --distpath "%CD%\build\%PORTABLE_DIR%" --workpath "%CD%\build" --specpath "%CD%\build" ^
   "%CD%\infinilog.py"
 if errorlevel 1 goto :fail
 
-copy /Y "examples\demo_config.json" "build\portable\INFINILOG\" >nul
+copy /Y "examples\demo_config.json" "build\%PORTABLE_DIR%\INFINILOG\" >nul
 if errorlevel 1 goto :fail
-copy /Y "README.md" "build\portable\INFINILOG\" >nul
+copy /Y "README.md" "build\%PORTABLE_DIR%\INFINILOG\" >nul
 if errorlevel 1 goto :fail
-mkdir "build\portable\INFINILOG\docs"
-copy /Y "docs\RELEASING.md" "build\portable\INFINILOG\docs\" >nul
+mkdir "build\%PORTABLE_DIR%\INFINILOG\docs"
+copy /Y "docs\RELEASING.md" "build\%PORTABLE_DIR%\INFINILOG\docs\" >nul
 if errorlevel 1 goto :fail
 
-mkdir "build\portable\INFINILOG\docs\images"
-mkdir "build\portable\INFINILOG\examples"
+mkdir "build\%PORTABLE_DIR%\INFINILOG\docs\images"
+mkdir "build\%PORTABLE_DIR%\INFINILOG\examples"
 for %%F in (docs\ROADMAP.md docs\MANUAL.md docs\images\can-summary.png examples\dm_feedback.json) do (
-  copy /Y "%%F" "build\portable\INFINILOG\%%F" >nul
+  copy /Y "%%F" "build\%PORTABLE_DIR%\INFINILOG\%%F" >nul
   if errorlevel 1 goto :fail
 )
 echo [INFINILOG] bundling the DM CAN runtime ...
-"%PY%" -c "from dm_can_native import install_runtime; from pathlib import Path; p=Path('.local/can'); (p/'dm_device.dll').is_file() and (p/'libusb-1.0.dll').is_file() or install_runtime('.')"
+"%PY%" -c "from app.can.dm_can_native import install_runtime; from pathlib import Path; p=Path('.local/can'); (p/'dm_device.dll').is_file() and (p/'libusb-1.0.dll').is_file() or install_runtime('.')"
 if errorlevel 1 goto :fail
-mkdir "build\portable\INFINILOG\.local\can"
-copy /Y ".local\can\dm_device.dll" "build\portable\INFINILOG\.local\can\" >nul
+mkdir "build\%PORTABLE_DIR%\INFINILOG\.local\can"
+copy /Y ".local\can\dm_device.dll" "build\%PORTABLE_DIR%\INFINILOG\.local\can\" >nul
 if errorlevel 1 goto :fail
-copy /Y ".local\can\libusb-1.0.dll" "build\portable\INFINILOG\.local\can\" >nul
+copy /Y ".local\can\libusb-1.0.dll" "build\%PORTABLE_DIR%\INFINILOG\.local\can\" >nul
 if errorlevel 1 goto :fail
 
 echo [INFINILOG] creating portable zip ...
-"%PY%" "%~dp0release_package.py" "build\portable\INFINILOG" "dist"
+"%PY%" "%~dp0release_package.py" "build\%PORTABLE_DIR%\INFINILOG" "dist"
 if errorlevel 1 goto :fail
 
 echo.

@@ -4,7 +4,7 @@ Windows 串口示波器与达妙 USB2CANFD 工作台。一个窗口同时接收�
 
 [GitHub 下载](https://github.com/tofuture-1/infinilog/releases/latest) · [Gitee 下载](https://gitee.com/ChaosAndAbyss/infinilog-chaos/releases/latest) · [图文手册](docs/MANUAL.md) · [构建与发版](docs/RELEASING.md)
 
-[1.5 → 2.0 路线与验收](docs/ROADMAP.md) · [AI 与扩展使用说明](docs/MANUAL.md)
+[1.5 → 2.0 路线与验收](docs/ROADMAP.md) · [AI 与插件使用说明](docs/MANUAL.md)
 
 ## 第一次使用
 
@@ -18,8 +18,9 @@ Windows 串口示波器与达妙 USB2CANFD 工作台。一个窗口同时接收�
 | 想完成的任务 | 入口 |
 |---|---|
 | 区分一发一收的请求与反馈 | INFINICAN → ID 聚合 → 双击目标 ID |
-| 管理解码规则 | 左侧扩展 → 检查扩展更新、安装或启用。单独 JSON 在 CAN 的 ID 聚合页加载 |
-| 切换明暗与语言 | 顶栏外观（窄屏点 ⋯），切换语言下次启动生效 |
+| 管理 CAN | 插件 → 工作台 / 设备适配器 / 分析工具。分别管理 INFINICAN、达妙 USB2CANFD 和负载趋势 |
+| 管理解码规则 | 左侧插件 → 检查更新、安装或启用。单独 JSON 在 CAN 的 ID 聚合页加载 |
+| 选择主题和语言 | 设置 → 界面，或插件 → 主题。语言在设置中切换，下次启动生效 |
 | 给自定义 CAN 载荷命名 | [复制示例](examples/dm_feedback.json) → 编辑字段 → 加载解码插件 |
 | 定位数据间断 | 工作区工具 → 性能诊断，结合设备计数器、导出 CSV 与 CAN 间隔核对 |
 | 让 AI 查看总线 | 左侧 AI → 开启本机接口 → 复制 AI 接入命令，同时查看串口与 CAN |
@@ -27,7 +28,7 @@ Windows 串口示波器与达妙 USB2CANFD 工作台。一个窗口同时接收�
 
 ### 开发与更新
 
-源码启动使用 run_infinilog.bat。安装 Rust MSVC 工具链和 Visual Studio C++ 构建工具后，运行 scripts/build_core.bat 可启用 Rust 波形降采样。未加载原生库时保留 NumPy 实现。正式构建使用 build_exe.bat。
+源码启动使用 run_infinilog.bat。安装 Rust MSVC 工具链和 Visual Studio C++ 构建工具后，运行 scripts/build_core.bat 可启用 Rust JustFloat 校验、FireWater 数字解析和波形降采样。无原生库时使用 Python 和 NumPy。正式构建使用 build_exe.bat。
 
 使用者从顶栏版本号检查更新。自动模式比较两个平台，手动模式只查询选中平台。同一版本只构建一次，两个站点上传相同 ZIP 和 SHA256 文件。详见[发布说明](docs/RELEASING.md)。
 
@@ -219,7 +220,7 @@ infinilog\run_infinilog_demo.bat
 
 ### 界面、波形导航和命令预设
 
-- 设置页按「界面」「波形」「采集」分类。可在界面页切换「工作台」「青玉」「鸢尾」「晨光」「经典」主题、调整文字缩放与绘图刷新频率。语言支持简体中文和 English，重启后切换。样式表位于 `themes/`，青玉和鸢尾共享工作台布局。Windows 便携版可在顶栏右侧版本菜单检查更新或选择本地 ZIP。暂缓安装后可跨启动继续安装。版本菜单的「设置下载源」直接打开设置中的自动选源、GitHub 或 Gitee 列表，也可关闭启动检查。手动检查和下载时可将进度窗口转入后台。
+- 设置页按「界面」「波形」「采集」分类。可在设置中预览并切换主题，也可在「插件 → 主题」管理配色。设置中可调整文字缩放与绘图刷新率。语言支持简体中文和 English，重启后切换。样式表位于 `themes/`，青玉和鸢尾共享工作台布局。Windows 便携版可在顶栏右侧版本菜单检查更新或选择本地 ZIP。暂缓安装后可跨启动继续安装。版本菜单的「设置下载源」直接打开设置中的自动选源、GitHub 或 Gitee 列表，也可关闭启动检查。手动检查和下载时可将进度窗口转入后台。
 - 左侧活动栏切换连接设置、命令、标记和 AI 设置。顶部用「INFINILOG」「INFINICAN」切换中央工作区。底部「串口终端」显示 RX、TX 和 AI TX，输入区位于底部，CSV 录制按钮在终端工具条。另一个底部页签「AI 活动」显示调用和分析结果。串口列表默认显示 USB 设备，可勾选「显示所有串口」恢复蓝牙和虚拟端口。点击活动栏的连接图标会显示连接设置。连接按钮旁的状态灯用亮度和闪烁频率区分未连接、开启、等待数据和正在接收。工作台主题使用 `#779FDF` 作为强调色。
 - 鼠标在左栏未聚焦的下拉框或数字框上滚动时，选项保持原值。点击控件或用 Tab 聚焦后可以用滚轮修改。右侧通道名对齐左端，空间不够时尾部显示省略号。窄窗口默认隐藏右栏，顶部「通道」可手动展开。
 - 每张波形下方可直接输入 X 轴跨度，单位为秒。滑条全长始终对应「历史缓冲」设置，右端是最新采样，浅色轨道标出已采集的部分。点击或拖动滑条只移动观察位置。聚焦滑条后，左右键微调，Home 和 End 跳到滑条可达范围内的最早和最新位置。点「跟随最新」会保留当前跨度并持续更新。
@@ -249,21 +250,23 @@ AI 与串口共用地址和令牌。GET /can/status 查看连接与负载，GET 
 ### 让本地 AI 或脚本读取同一份采集数据
 
 1. 用 INFINILOG 连接设备或启动演示。
-2. 打开左侧「AI 设置」，点击「启动本地接口」，再复制波形或原始数据的请求命令。
+2. 打开左侧「AI 设置」，点击「启动本地接口」，按需勾选权限或「全部授权」，再点击「复制 AI 接入命令」。只读无需勾选。
 3. 将命令交给同一台电脑上可运行命令的 AI 或脚本。串口由 INFINILOG 打开，AI 通过 HTTP 读取同一批数据，CSV 录制可以同时工作。
 
 底部「AI 活动」列表保留最近 16 条读取、发送和控制结果。波形读请求显示涉及的通道、最新值、最小值及最大值，可跳到对应时间区间。原始字节请求显示十六进制预览。选中记录后可复制对应 JSON。
 
-要让 AI 发送指令，先在「命令」页保存预设。连接目标串口后，在「AI 设置」勾选「允许 AI 发送已保存的命令」，再点击「复制发送示例」。授权绑定当前串口连接和授权时的预设。修改预设、断开串口或停止接口会撤销发送权限。
+要让 AI 发送指令，先在「命令」页保存预设。连接目标串口后，在「AI 设置」勾选「发送已授权的串口预设」，使用同一接入命令。授权绑定当前串口连接和授权时的预设。修改预设、断开串口或停止接口会撤销发送权限。
 
 | 本地接口 | 参数与结果 |
 | --- | --- |
+| `GET /context` | 一次获取采样、CAN 摘要、已授权工具、控制路径与结果查询说明。 |
+| `GET /stream` | `source=serial` 或 `can`，支持独立游标、限量读取和等待。用响应 cursor 续读，检查 missed。 |
 | `GET /samples` | `limit` 为 1–1000 行，默认 200。可带 `from`、`to`（含端点的波形秒数）和 `channels`（从 1 开始，逗号分隔）。区间较大时返回其中最新的 `limit` 行，按时间升序。每行首项是 `time_s`，缺失值为 `null`。 |
 | `GET /raw` | `limit` 为 1–16,384 字节，默认 4096。返回最近的原始数据块、接收时间和十六进制字节。 |
 | `GET /commands` | 发送获准时列出当前串口和可调用的预设组名、名称。 |
 | `POST /send` | 接收 `{"group":"命令组","name":"命令名称"}`，无分组时 `group` 可省略。202 返回排队状态与结果查询地址。仅接受组内重名无歧义的、已有内容的预设。 |
 | `GET /tools` | 查看控制授权状态、内置工具和参数。 |
-| `POST /control` | 勾选「允许 AI 接管配置」后，提交如 `{"tool":"set_display","args":{"theme":"studio","sync_x":true}}`。202 返回排队结果的查询地址。 |
+| `POST /control` | 勾选对应权限后，提交如 `{"tool":"set_display","args":{"theme":"studio","sync_x":true}}`。202 返回排队结果的查询地址。 |
 | `GET /command-result?id=…` | 查询最近保留的发送或配置操作。配置成功为 `done`，其他常见状态包括 `queued`、`sent`、`partial`、`failed` 和 `cancelled`。`sent` 表示串口写入完整，设备是否执行可通过回包确认。 |
 
 内置工具可读当前配置、刷新端口、断开连接、修改串口参数与协议、应用主题和显示参数、套用通道或工作区模板、管理命令预设，以及把分析摘要和指标投到 AI 页面。通过 `set_serial` 传 `reconnect: true` 可尝试按新配置连接已有非蓝牙端口。更改配置与发送预设分别授权。撤销配置权限后，尚未执行的请求会取消。界面可查看调用参数与执行结果。
@@ -392,10 +395,14 @@ theta1,theta2,phi,...\n
 
 | 路径 | 用途 |
 | --- | --- |
-| `infinilog.py` | Qt 主窗口、串口收发、协议解析、波形缓冲和 CSV 录制 |
-| `workspace_widgets.py`、`themes/`、`localization.py` | 可复用界面控件、皮肤和中英词条 |
-| `serial_commands.py`、`serial_read_api.py` | 命令预设和供本机客户端使用的串口接口 |
-| `app_update.py`、`scripts/apply_update.ps1` | 检查版本、下载与校验、退出后替换程序文件 |
+| `infinilog.py` | 应用入口与 Qt 主窗口 |
+| `app/core/` | 采集、快照总线、降采样、配置迁移、录制 |
+| `native/` | Rust 帧解析与极值降采样内核，使用 scripts/build_core.bat 构建 |
+| `app/ui/`、`themes/` | 工作区、组件、控件、皮肤和中英词条 |
+| `app/can/` | CAN 设备适配、信号解析和分析界面 |
+| `app/ai/` | HTTP 接口、授权和 MCP 适配器 |
+| `app/plugins/`、`extensions/` | 插件管理器、公开插件目录与数据文件 |
+| `app/updates/`、`scripts/apply_update.ps1` | 检查版本、校验和替换程序 |
 | `scripts/` | 源码启动、依赖准备、Python 查找和 EXE 打包脚本。根目录保留三个可双击的入口 |
 | `tests/` | 单元和回归测试。从根目录运行 `python -m tests.test_parsers` 和 `python -m unittest tests.test_infinilog` |
 | `assets/` | 应用图标 |
@@ -432,7 +439,7 @@ theta1,theta2,phi,...\n
 
 ### 自定义皮肤与诊断
 
-在设置中可直接导入或导出配色 JSON，也可以在 EXE 旁的 skins 目录放置 UTF-8 JSON 文件，例如 forest.json，重启后在设置中预览，取消会恢复原主题。
+在「插件 → 主题」中可直接导入或导出配色 JSON，也可以在 EXE 旁的 skins 目录放置 UTF-8 JSON 文件，例如 forest.json，重启后在插件页选择并应用。
 
 ```json
 {"accent":"#64c9b5","surface":"#101d20","edge":"#284743","plot":"#0c171a"}

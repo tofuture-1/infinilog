@@ -12,7 +12,7 @@ from io import BytesIO
 from unittest.mock import patch
 import zipfile
 
-from app_update import cached_package, defer_update, PACKAGE, SUM_NAME, REPO, latest_release, stage_update, version_tuple
+from app.updates.app_update import cached_package, defer_update, PACKAGE, SUM_NAME, REPO, latest_release, stage_update, version_tuple
 
 
 class AppUpdateTests(unittest.TestCase):
@@ -26,7 +26,7 @@ class AppUpdateTests(unittest.TestCase):
         (self.installed / "custom_history.npz").write_bytes(b"history")
 
     def test_retained_rollback_payload(self):
-        from app_update import retained_versions, prepare_rollback, cleanup_installed
+        from app.updates.app_update import retained_versions, prepare_rollback, cleanup_installed
         root = self.installed
         stage = root / ".infinilog-update-abcdefgh"
         old = stage / "previous"
@@ -44,7 +44,7 @@ class AppUpdateTests(unittest.TestCase):
         self.assertEqual((root / "custom_history.npz").read_bytes(), b"history")
 
     def test_cleanup_only_completed_older_versions(self):
-        from app_update import cleanup_installed
+        from app.updates.app_update import cleanup_installed
         root = self.installed
         def install(folder,version):
             (folder / "_internal").mkdir(parents=True)
@@ -84,7 +84,7 @@ class AppUpdateTests(unittest.TestCase):
         asset = {"name": PACKAGE, "state": "uploaded", "digest": "sha256:" + "b" * 64,
                  "browser_download_url": f"https://github.com/{REPO}/releases/download/INFINILOG/{PACKAGE}"}
         data = {"tag_name": "INFINILOG", "name": "v1.3.5", "assets": [asset]}
-        with patch("app_update._request", return_value=BytesIO(json.dumps(data).encode())):
+        with patch("app.updates.app_update._request", return_value=BytesIO(json.dumps(data).encode())):
             self.assertEqual(latest_release("1.3.4").version, "v1.3.5")
 
     def test_rate_limit_uses_public_release_redirect(self):
@@ -92,7 +92,7 @@ class AppUpdateTests(unittest.TestCase):
             page = BytesIO()
             page.geturl = lambda: f"https://github.com/{REPO}/releases/tag/v1.3.7"
             error = HTTPError("api", code, "rate limit", {}, None)
-            with patch("app_update._request", side_effect=[error, page, BytesIO(b"a" * 64)]):
+            with patch("app.updates.app_update._request", side_effect=[error, page, BytesIO(b"a" * 64)]):
                 result = latest_release("1.3.6")
                 self.assertEqual(result.version, "v1.3.7")
                 self.assertEqual(result.digest, "a" * 64)
@@ -136,11 +136,11 @@ class AppUpdateTests(unittest.TestCase):
             "name": PACKAGE, "state": "uploaded", "browser_download_url": asset_url + PACKAGE,
             "digest": "sha256:" + "b" * 64,
         }]}
-        with patch("app_update._request", return_value=BytesIO(json.dumps(release).encode())):
+        with patch("app.updates.app_update._request", return_value=BytesIO(json.dumps(release).encode())):
             update = latest_release("1.1.0")
             self.assertEqual(update.version, "v1.2.0")
             self.assertEqual(update.digest, "b" * 64)
-        with patch("app_update._request", return_value=BytesIO(json.dumps(release).encode())):
+        with patch("app.updates.app_update._request", return_value=BytesIO(json.dumps(release).encode())):
             self.assertIsNone(latest_release("1.2.0"))
 
     def test_uses_separate_checksum_if_host_has_no_digest(self):
@@ -149,7 +149,7 @@ class AppUpdateTests(unittest.TestCase):
             {"name": name, "state": "uploaded", "browser_download_url": base + name}
             for name in (PACKAGE, SUM_NAME)
         ]}
-        with patch("app_update._request", side_effect=[
+        with patch("app.updates.app_update._request", side_effect=[
             BytesIO(json.dumps(release).encode()), BytesIO(("a" * 64 + "  " + PACKAGE).encode()),
         ]):
             self.assertEqual(latest_release("1.1.0").digest, "a" * 64)

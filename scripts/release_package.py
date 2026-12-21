@@ -26,7 +26,7 @@ def verify_startup(portable):
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--version":
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from app_update import VERSION, version_tuple
+        from app.updates.app_update import VERSION, version_tuple
         version_tuple(VERSION)
         print(VERSION)
         return

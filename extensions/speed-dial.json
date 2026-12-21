@@ -1,0 +1,7 @@
+{
+  "style": "arc",
+  "min": -6000,
+  "max": 6000,
+  "unit": "rpm",
+  "precision": 1
+}

@@ -5,8 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-import plot_sampling as sampling
-from can_signals import decode, load_decoder
+import app.core.plot_sampling as sampling
+from app.can.can_signals import decode, load_decoder
 
 
 class CoreTests(unittest.TestCase):

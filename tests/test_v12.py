@@ -7,8 +7,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from tests import test_infinilog as fixture
 from infinilog import PANEL_MIME, ChannelBuffer, MainWindow, QtCore, QtGui, np
-from can_panel import frame_seconds
-from dm_can_native import Frame, decode_frame
+from app.can.can_panel import frame_seconds
+from app.can.dm_can_native import Frame, decode_frame
 
 
 class V12Tests(unittest.TestCase):
@@ -53,18 +53,30 @@ class V12Tests(unittest.TestCase):
         self.assertGreater(w.ai_recording.rows, 0)
         apply("disconnect", {})
 
+    def test_bus_sources_and_categories(self):
+        w = self.window
+        w.buffer.load(np.arange(6.), np.ones((18, 6)))
+        collected = w.data_bus.collect({"serial": (0, 5, 3), "can": ("/can/summary", {})})
+        self.assertEqual(len(collected["sources"]["serial"][0]), 3)
+        self.assertIn("groups", collected["sources"]["can"])
+        panel = w.extension_panel
+        panel.status.setCurrentIndex(panel.status.findData("online"))
+        self.assertEqual(panel.key(), "lagoon")
+        panel.status.setCurrentIndex(0)
+        panel.category.setCurrentIndex(panel.category.findData("decoder"))
+        self.assertEqual(panel.key(), "dm-feedback")
+
     def test_quick_actions(self):
         w = self.window
         for width in (1100, 620):
             w.resize(width, 640)
             self.app.processEvents()
-            menu = w.appearance_btn.menu()
-            w._view_actions(menu)
-            self.assertTrue(menu.actions())
+            self.assertFalse(hasattr(w, "appearance_btn"))
             w.plugins_btn.click()
             self.assertEqual(w.sidebar.currentIndex(), 5)
             self.assertGreaterEqual(w.extension_panel.items.count(), 2)
-            next(a for a in menu.actions() if a.text() == "jade").trigger()
+            w.extension_panel.select("@jade")
+            w.extension_panel.activate.click()
             self.assertEqual(w.theme, "jade")
 
     def test_distinct_views_read_only_their_own_channels(self):
@@ -99,7 +111,7 @@ class V12Tests(unittest.TestCase):
             w._apply_ai_control("publish_analysis", {"title": "", "summary": "", "range_s": [3, 2]})
 
     def test_replay_seek_and_pause(self):
-        from csv_replay import ReplayDialog
+        from app.ui.csv_replay import ReplayDialog
         path = self.directory / "trace.csv"
         path.write_text("time_s,a,b\n0,1,2\n1,,3\n2,4,5\n", encoding="utf-8-sig")
         dialog = ReplayDialog(self.window, path, self.window._channel_colors())
@@ -122,9 +134,9 @@ class V12Tests(unittest.TestCase):
         self.assertIsNone(self.window.worker)
 
     def test_recording_warns_without_stopping(self):
-        from recording import CsvExport
+        from app.core.recording import CsvExport
         job = CsvExport(self.directory / "record.csv", ["value"])
-        with patch("recording.shutil.disk_usage") as usage:
+        with patch("app.core.recording.shutil.disk_usage") as usage:
             usage.return_value.free = 1024
             job._check_space(self.directory)
             self.assertTrue(job.warning)
@@ -173,7 +185,7 @@ class V12Tests(unittest.TestCase):
         first, second = window.panels[:2]
         axis = first.plot.getAxis("left")
         self.assertEqual(axis.tickStrings([0.001, 0.002], 1, 0.001), ["0.001", "0.002"])
-        for axis in (axis, first.plot.getAxis("bottom"), window.can_panel.plot.getAxis("left")):
+        for axis in (axis, first.plot.getAxis("bottom"), window.can_panel.load_chart.getAxis("left")):
             self.assertEqual(axis.tickStrings([1e-8, 2e-8], 1, 1e-8), ["0.00000001", "0.00000002"])
             self.assertEqual(axis.tickStrings([-5e5, -0., 1e6, 1.5e6], 1, 5e5),
                              ["-500000", "0", "1000000", "1500000"])
@@ -290,7 +302,7 @@ class V12Tests(unittest.TestCase):
         self.assertEqual(len(bytes.fromhex(page.frames[-1]["data"])), 64)
         self.assertGreater(frame_seconds(page.frames[-1], 1000000, 5000000), 0)
 
-        from can_panel import export_csv
+        from app.can.can_panel import export_csv
         import tempfile
         page.set_filter(4, "FD BRS")
         page.set_filter(7, 64)
@@ -312,7 +324,7 @@ class V12Tests(unittest.TestCase):
         page.set_filter(None)
         page.pages.setCurrentIndex(1)
         page._refresh()
-        self.assertTrue(len(page.curve.getData()[0]))
+        self.assertTrue(len(page.load_chart.line.getData()[0]))
         page._clear()
         page._refresh()
         self.assertEqual(page.model.rowCount(), 0)
@@ -524,6 +536,18 @@ class V12Tests(unittest.TestCase):
         with self.assertRaises(fixture.HTTPError) as error:
             call("/control", command)
         self.assertEqual(error.exception.code, 403)
+        first = next(iter(window.ai_groups))
+        first.setChecked(True)
+        self.assertIn("set_view", call("/context")["allowed_tools"])
+        with self.assertRaises(fixture.HTTPError) as denied:
+            call("/control", command)
+        self.assertEqual(denied.exception.code, 403)
+        ticket = call("/control", {"tool": "set_view", "args": {"freeze": True}})
+        first.setChecked(False)
+        window._poll_ai()
+        self.assertEqual(call(ticket["result"])["status"], "cancelled")
+        window.ai_control.click()
+        self.assertIn("set_serial", call("/context")["tools"])
         window._set_ai_control(True)
         abandoned = call("/control", command)
         window._set_ai_control(False)
@@ -623,9 +647,14 @@ class V12Tests(unittest.TestCase):
                 worker.stop()
                 worker.wait(3000)
                 w.worker = None
+        stream = read("/stream?source=serial&after=0&limit=5")
+        self.assertEqual([x[1] for x in stream["items"]], list(range(5)))
+        self.assertEqual(stream["missed"], 0)
+        self.assertEqual(read("/stream?source=can&after=1")["cursor"], 4)
         self.assertEqual(read("/can/statistics")["ids"][0]["count"],4)
         self.assertIn("/control", read("/openapi.json")["paths"])
-        import os, ai_stdio
+        import os
+        from app.ai import ai_stdio
         with patch.dict(os.environ, INFINILOG_PORT=str(api.server.server_port), INFINILOG_TOKEN=api.token):
             tools = list(ai_stdio.tools())
             self.assertIn("read_context", {x["name"] for x in tools})

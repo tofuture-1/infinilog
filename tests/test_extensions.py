@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from unittest.mock import patch
-from extension_store import Store, BUNDLED, catalog, online_catalog, verify
+from app.plugins.extension_store import Store, BUNDLED, catalog, online_catalog, verify
 
 
 class Extensions(unittest.TestCase):
@@ -30,16 +30,16 @@ class Extensions(unittest.TestCase):
 
     def test_sources(self):
         content = (BUNDLED / "catalog.json").read_bytes()
-        with patch("extension_store.read_url", side_effect=[OSError(), content]):
+        with patch("app.plugins.extension_store.read_url", side_effect=[OSError(), content]):
             self.assertIn("lagoon", online_catalog())
         newer = json.loads(content)
         newer[0]["version"] = "1.2.0"
-        with patch("extension_store.read_url", side_effect=[json.dumps(newer), content]):
+        with patch("app.plugins.extension_store.read_url", side_effect=[json.dumps(newer), content]):
             self.assertEqual(online_catalog()["midnight"]["version"], "1.2.0")
 
     def test_mirror_conflict(self):
         items = json.loads((BUNDLED / "catalog.json").read_bytes())
         other = dict(items[0], sha256="a"*64)
-        with patch("extension_store.read_url", side_effect=[json.dumps(items), json.dumps([other])]):
+        with patch("app.plugins.extension_store.read_url", side_effect=[json.dumps(items), json.dumps([other])]):
             with self.assertRaisesRegex(ValueError, "Conflicting"):
                 online_catalog()

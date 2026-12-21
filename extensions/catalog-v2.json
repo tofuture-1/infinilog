@@ -1,0 +1,51 @@
+[
+  {
+    "id": "midnight",
+    "version": "1.0.0",
+    "api": 1,
+    "kind": "theme",
+    "name": "Midnight",
+    "description": "Rounded controls and soft blue highlights",
+    "sha256": "8a719dac60371afe55bc2140dccadde93a48a7f3468caf73b2170db808386e41",
+    "bundled": true
+  },
+  {
+    "id": "dm-feedback",
+    "version": "1.0.0",
+    "api": 1,
+    "kind": "decoder",
+    "name": "DM Feedback",
+    "description": "CAN ID 0 \u00b7 motor feedback",
+    "sha256": "395ea69e816f8d2564d606ad872b370f0924ad8d12e0588e48b22ccfd04f1785",
+    "bundled": true
+  },
+  {
+    "id": "lagoon",
+    "name": "Lagoon",
+    "version": "1.0.0",
+    "kind": "theme",
+    "api": 1,
+    "description": "Compact teal theme",
+    "sha256": "ea73b18f505cd8789cc4929873212695c525a28b38eb3a7ce25d373909d6deea"
+  },
+  {
+    "id": "speed-dial",
+    "name": "Speed dial",
+    "description": "-6000 to 6000 rpm",
+    "kind": "component",
+    "version": "1.0.0",
+    "api": 1,
+    "bundled": true,
+    "sha256": "860992ee0c68242c1a4723eb1fb9dcf55285974bbae7729d0b1c20ff856c8631"
+  },
+  {
+    "id": "level-meter",
+    "name": "Level meter",
+    "description": "0 to 100 %",
+    "kind": "component",
+    "version": "1.0.0",
+    "api": 1,
+    "bundled": false,
+    "sha256": "92a18bf2527c39d3813ec0cc1d3a1d54fd06a4a20c6298d47fc2de48380deb3d"
+  }
+]

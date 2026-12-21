@@ -5,7 +5,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from tests import test_infinilog as fixture
-from config_migration import SCHEMA_VERSION, migrate, read_settings
+from app.core.config_migration import SCHEMA_VERSION, migrate, read_settings
 from infinilog import MainWindow, QtWidgets
 
 

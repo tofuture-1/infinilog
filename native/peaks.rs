@@ -1,5 +1,7 @@
 //! Caller supplies aligned contiguous float32 data and a disjoint index buffer.
 //! The Python caller falls back to NumPy for non-finite input.
+mod acquisition;
+
 #[no_mangle]
 pub unsafe extern "C" fn peaks_v1(data: *const f32, rows: usize, n: usize, step: usize,
                                  out: *mut usize, count: usize) -> bool {

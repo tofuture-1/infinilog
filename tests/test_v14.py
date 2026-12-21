@@ -6,13 +6,13 @@ import unittest
 from unittest.mock import patch, Mock
 
 import numpy as np
-import app_update as updates
-import card_layout as tree
-from acquisition import SerialWorker
-from components import payload
-from config_migration import migrate
-from csv_replay import ReplayDialog
-from motion import quaternion, rotation, fuse
+import app.updates.app_update as updates
+import app.ui.card_layout as tree
+from app.core.acquisition import SerialWorker
+from app.ui.components import payload
+from app.core.config_migration import migrate
+from app.ui.csv_replay import ReplayDialog
+from app.ui.motion import quaternion, rotation, fuse
 from tests import test_infinilog as fixture
 from tests import test_app_update
 
@@ -337,18 +337,19 @@ class WorkspaceTests(unittest.TestCase):
         target = self.root / "example.json"
         with patch.object(app, "SKIN_FOLDER", self.root / "skins"), patch.dict(app.SKINS):
             dialog = app.SettingsDialog(self.w)
-            dialog.theme_combo.setCurrentIndex(dialog.theme_combo.findData("jade"))
+            self.assertEqual(dialog.theme_combo.currentData(), self.w.theme)
+            self.w.select_skin("jade")
             with patch.object(app.QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(target), "")):
-                dialog._skin_file(False)
+                self.w._skin_file(False)
             with patch.object(app.QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(target), "")):
-                dialog._skin_file(True)
+                self.w._skin_file(True)
             self.assertEqual(app.SKINS["user-example"], app.SKINS["jade"])
-            self.assertEqual(dialog.theme_combo.currentData(), "user-example")
+            self.assertEqual(self.w.theme, "user-example")
             dialog.reject()
 
     def test_title_controls(self):
         from PySide6 import QtCore, QtTest
-        from titlebar import Symbol
+        from app.ui.titlebar import Symbol
         w = self.w
         w.showNormal()
         w.resize(1300, 800)

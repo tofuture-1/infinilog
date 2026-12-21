@@ -1,0 +1,7 @@
+{
+  "style": "bar",
+  "min": 0,
+  "max": 100,
+  "unit": "%",
+  "precision": 1
+}

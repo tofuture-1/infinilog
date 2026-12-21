@@ -6,12 +6,12 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
-from extension_store import BUNDLED, catalog, verify
+from app.plugins.extension_store import BUNDLED, catalog, verify
 
 if __name__ == "__main__":
     out = root / "build" / "extensions"
     out.mkdir(parents=True, exist_ok=True)
-    index = BUNDLED / "catalog.json"
+    index = BUNDLED / "catalog-v2.json"
     entries = json.loads(index.read_bytes())
     for item in entries:
         key = item["id"]
@@ -31,4 +31,5 @@ if __name__ == "__main__":
     if len(raw) > 65536:
         raise ValueError("Catalogue exceeds 64 KiB")
     index.write_bytes(raw)
+    (BUNDLED / "catalog.json").write_bytes(json.dumps([m for m in entries if m["kind"] != "component"], indent=2).encode())
     print(f"{len(entries)} validated packages in {out}")
