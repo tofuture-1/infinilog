@@ -9,7 +9,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from app.ui.localization import tr
-from app.ui.workspace_widgets import plot_action_icon
+from app.ui.workspace_widgets import CardAction, plot_action_icon
 from app.ui.motion import SpatialView, angles, fuse, quaternion, rotation
 from app.ui.serial_commands import encode_payload
 from app.core.acquisition import SerialWorker
@@ -146,27 +146,25 @@ class Component(QtWidgets.QFrame):
         self.options = self.cfg.setdefault("options", {}) if self.available else {}
         self.bindings = self.cfg.setdefault("bindings", []) if self.available else []
         self.grip = grip
-        grip.panel = self
-        grip.setText("⠿")
         self.setObjectName("panelCard")
         self.setMinimumSize(220, 160)
         self.setAcceptDrops(True)
         layout = QtWidgets.QVBoxLayout(self)
         top = QtWidgets.QHBoxLayout()
         layout.addLayout(top)
-        top.addWidget(grip)
         self.title = QtWidgets.QLineEdit(str(cfg.get("title") or title))
         self.title.setMinimumWidth(36)
         self.title.setMaxLength(64)
         self.title.textChanged.connect(main._schedule_save)
         top.addWidget(self.title, 1)
+        if grip is not None:
+            grip.bind(self, self.title)
         for text, handler in (("⋯", self.configure), ("⛶", lambda: main._toggle_maximize(self)),
                               ("×", lambda: main._remove_panel(self))):
-            button = QtWidgets.QToolButton()
-            button.setObjectName("plotAction")
+            button = CardAction()
             button.setFixedSize(30,28)
             if text == "⋯":
-                button.setText("•••")
+                button.setIcon(plot_action_icon("more"))
                 button.setToolTip(tr("配置组件","Configure component"))
                 button.setEnabled(self.available)
             elif text == "×":

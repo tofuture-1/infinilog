@@ -160,7 +160,7 @@ class ReplayDialog(QtWidgets.QDialog):
             self.preview = None
         cfg = self.picker.currentData()
         if cfg:
-            self.preview = Component(self.parent(), cfg, QtWidgets.QToolButton())
+            self.preview = Component(self.parent(), cfg, None)
             if self.preview.view:
                 self.preview.view.apply_skin(self.parent().active_skin)
             top = self.preview.layout().itemAt(0).layout()

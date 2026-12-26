@@ -333,3 +333,125 @@ class RuntimeTests(TestCase):
                 view.trail = [np.array([i*.01, .1, .2]) for i in range(size)]
                 self.assertFalse(view.grab().isNull())
         view.deleteLater()
+
+    def test_motor_pages_and_feedback(self):
+        from app.plugins.motor_tools import feedback
+        from app.can.dm_can_native import Frame, decode_frame
+        w = self.w
+        panel = w.can_panel
+        self.assertEqual(set(panel.motor_pages), {":motor-dm", ":motor-dji"})
+        page = panel.motor_pages[":motor-dji"]
+        self.assertEqual(page.address.value(), 0x201)
+        page.model.setCurrentIndex(2)
+        self.assertEqual(page.address.value(), 0x205)
+        w.enable_extension(":motor-dji", False)
+        self.assertNotIn(":motor-dji", panel.motor_pages)
+        w.enable_extension(":motor-dji", True)
+        self.assertEqual(panel.motor_pages[":motor-dji"].address.value(), 0x205)
+        row = dict(decode_frame(Frame()), data="10 00 FF FE FF 9C 28 00")
+        self.assertEqual(feedback(row, False, 1, []), (180, -2, -100, 40, 4096))
+        row["data"] = "11 FF FF FF FF FF 27 28"
+        self.assertEqual(feedback(row, True, 1, [12.566,20,120]), (12.566,20,120,39,40,1))
+        self.assertIsNone(feedback(row, True, 2, [12,20,120]))
+        self.assertIsNone(feedback(dict(row,anomaly="bad"), True, 1, []))
+        panel.add_frame(row)
+        page = panel.motor_pages[":motor-dm"]
+        panel.pages.setCurrentWidget(page)
+        with patch.object(page, "isVisible", return_value=True):
+            page.refresh()
+        self.assertEqual(len(page.points),1)
+        page.cards[2].click()
+        self.assertEqual(page.index,2)
+        import csv
+        dest = self.path / "trend.csv"
+        with patch("app.plugins.motor_tools.W.QFileDialog.getSaveFileName",
+                   return_value=(str(dest), "CSV")):
+            page.save_trend()
+        with dest.open(encoding="utf-8-sig") as stream:
+            header, data = list(csv.reader(stream))
+        self.assertEqual(header, ["time_s", *page.names])
+        self.assertEqual(list(map(float,data)), [0,12.566,20,120,39,40,1])
+        panel._clear()
+        self.assertFalse(page.points)
+
+    def test_variable_csv_header_and_precision(self):
+        import csv
+        from app.core.recording import CsvExport
+        path = self.path / "auto.csv"
+        job = CsvExport(path, ("转速", "位置", "空闲"), compact=True)
+        job.start()
+        job.append(.00125, (1,))
+        job.append(.00225, (2,3))
+        job.append(.00325, (4,))
+        job.finish()
+        job.join(5)
+        self.assertFalse(job.error)
+        with path.open(encoding="utf-8-sig") as f:
+            self.assertEqual(list(csv.reader(f)), [["time_s","转速","位置"],
+                ["0.00125","1",""], ["0.00225","2","3"], ["0.00325","4",""]])
+
+    def test_motor_frame_formats(self):
+        from app.plugins.motor_tools import dm_packet, output_delta, REDUCTIONS
+        import struct
+        params = [1,2,0,0,0,.25]
+        limits = [12.566,20,120]
+        for mode, data in [(1,struct.pack("<ff",1,2)),(2,struct.pack("<f",2)),(3,struct.pack("<fHH",1,200,2500))]:
+            self.assertEqual(dm_packet(mode,0,1,params,limits),(256*mode+1,data))
+        self.assertEqual(dm_packet(0,0,1,[0]*6,limits)[1].hex(),"7fff7ff0000007ff")
+        for i, end in enumerate((252,253,254,251),1):
+            self.assertEqual(dm_packet(2,i,1,params,limits),(513,b"\xff"*7+bytes([end])))
+        with self.assertRaises(ValueError):
+            dm_packet(3,0,2047,params,limits)
+        for ratio in REDUCTIONS:
+            self.assertAlmostEqual(output_delta(8190,2,ratio),4*360/8192/ratio)
+            self.assertAlmostEqual(output_delta(2,8190,ratio),-4*360/8192/ratio)
+
+    def test_pointer_anchor_and_follow(self):
+        from PySide6 import QtCore as C, QtGui as G
+        p=self.w.panels[0]
+        plot=p.plot
+        vb=plot.getViewBox()
+        p.follow.setChecked(False)
+        p.auto_y.setChecked(False)
+        plot.setRange(xRange=(0,10),yRange=(-5,5),padding=0)
+        self.w.show()
+        self.w.resize(1400,900)
+        fixture.QtWidgets.QApplication.processEvents()
+        rect=vb.sceneBoundingRect()
+        point=plot.mapFromScene(rect.topLeft()+C.QPointF(rect.width()*.27,rect.height()*.7))
+        def wheel(at, delta):
+            plot.wheelEvent(G.QWheelEvent(C.QPointF(at),C.QPointF(at),C.QPoint(),C.QPoint(0,delta),
+                C.Qt.MouseButton.NoButton,C.Qt.KeyboardModifier.NoModifier,C.Qt.ScrollPhase.ScrollUpdate,False))
+        def anchor():
+            v=vb.mapSceneToView(plot.mapToScene(point))
+            return v.x(),v.y()
+        before=anchor()
+        wheel(point,120)
+        np.testing.assert_allclose(anchor(),before,atol=1e-6)
+        np.testing.assert_allclose(np.diff(plot.viewRange()),10/1.14)
+        wheel(point,-120)
+        np.testing.assert_allclose(plot.viewRange(),[[0,10],[-5,5]],atol=1e-6)
+        wheel(plot.mapFromScene(rect.bottomLeft()+C.QPointF(20,5)),60)
+        np.testing.assert_allclose(plot.viewRange()[1],[-5,5])
+        saved=plot.viewRange()[0]
+        wheel(plot.mapFromScene(vb.sceneBoundingRect().topLeft()+C.QPointF(-5,20)),120)
+        np.testing.assert_allclose(plot.viewRange()[0],saved)
+        p._live_edge=10
+        p.set_time_view(6,8)
+        p._snap_latest()
+        self.assertFalse(p.follow.isChecked())
+        p.set_time_view(9,11)
+        p._snap_latest()
+        self.assertTrue(p.follow.isChecked())
+        np.testing.assert_allclose(plot.viewRange()[0],[8,10])
+        self.assertAlmostEqual(p.follow_width,2)
+
+        from PySide6.QtTest import QTest
+        p.set_time_view(7.5,9.5)
+        pos=plot.mapFromScene(vb.sceneBoundingRect().center())
+        target=pos-C.QPoint(int(vb.width()*.35),0)
+        QTest.mousePress(plot.viewport(),C.Qt.MouseButton.LeftButton,pos=pos)
+        QTest.mouseMove(plot.viewport(),target,delay=25)
+        QTest.mouseRelease(plot.viewport(),C.Qt.MouseButton.LeftButton,pos=target)
+        self.assertTrue(p.follow.isChecked())
+        np.testing.assert_allclose(plot.viewRange()[0],[8,10])

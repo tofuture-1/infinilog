@@ -62,11 +62,73 @@ class ModeTabs(QtWidgets.QTabBar):
         p.end()
 
 
-class AppIcon(QtWidgets.QLabel):
+class AppIcon(QtWidgets.QAbstractButton):
+    """One fixed hit target; only the artwork animates."""
+    def __init__(self):
+        super().__init__()
+        self.setFixedWidth(38)
+        self.setMinimumHeight(32)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        self.state, self.bright = "off", False
+        self.hover = QtCore.QVariantAnimation(self)
+        self.hover.setStartValue(0.)
+        self.hover.setEndValue(1.)
+        self.hover.setDuration(140)
+        self.hover.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self.hover.valueChanged.connect(lambda _: self.update())
+
+    def enterEvent(self, event):
+        self.hover.setDirection(QtCore.QAbstractAnimation.Direction.Forward)
+        self.hover.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.hover.setDirection(QtCore.QAbstractAnimation.Direction.Backward)
+        self.hover.start()
+        super().leaveEvent(event)
+
+    def show_state(self, state, bright, label, action):
+        if (state, bright) != (self.state, self.bright):
+            self.state, self.bright = state, bright
+            self.update()
+        hint = tr("串口","Serial") + f" · {label} · {action}"
+        if self.toolTip() != hint:
+            self.setToolTip(hint)
+            self.setAccessibleName(hint)
+
     def paintEvent(self, event):
-        painter = QtGui.QPainter(self)
-        self.window().windowIcon().paint(painter, (self.width()-28)//2, (self.height()-28)//2, 28, 28)
-        painter.end()
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+        size = 24 + 4 * round(self.hover.currentValue() or 0., 2)
+        size = int(size) - (2 if self.isDown() else 0)
+        cx, cy = self.width() // 2, self.height() // 2
+        color = QtGui.QColor({"off":"#8996a9", "opening":"#e6ac47",
+                              "waiting":"#70afff", "receiving":"#31dbac"}[self.state])
+        if self.state != "off" or self.hasFocus() or self.underMouse():
+            glow = QtGui.QRadialGradient(cx, cy, 19)
+            glow.setColorAt(.53, QtGui.QColor(color.red(),color.green(),color.blue(),180 if self.bright else 90))
+            glow.setColorAt(1, QtCore.Qt.GlobalColor.transparent)
+            p.fillRect(self.rect(), glow)
+        self.window().windowIcon().paint(p, cx-size//2, cy-size//2, size, size)
+        p.translate(cx+10, cy+7)
+        p.setPen(QtGui.QPen(QtGui.QColor("#0c1724"),1.3))
+        p.setBrush(color.lighter(125) if self.bright else color)
+        p.drawEllipse(QtCore.QPointF(),6,6)
+        pen = QtGui.QPen(QtGui.QColor("#0c1724"),1.45)
+        pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        if self.state == "off":
+            p.drawLine(-2,0,2,0)
+        elif self.state == "opening":
+            p.drawArc(QtCore.QRectF(-3,-3,6,6), (45 if self.bright else 225)*16, 220*16)
+        elif self.state == "waiting":
+            p.drawEllipse(QtCore.QPointF(),2.6,2.6)
+        else:
+            for x, h in ((-2,1),(0,3 if self.bright else 2),(2,2 if self.bright else 1)):
+                p.drawLine(x,-h,x,h)
+        p.end()
 
 
 class Symbol(QtWidgets.QToolButton):
@@ -90,12 +152,14 @@ class Symbol(QtWidgets.QToolButton):
         pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
         if self.kind=="lock":
-            p.drawRoundedRect(QtCore.QRectF(-6,0,12,8),2,2)
-            p.drawArc(QtCore.QRectF(-4 if self.isChecked() else -10,-7,8,10),0,180*16)
-            p.drawLine(0,3,0,5)
-            p.drawLine(4 if self.isChecked() else -2,-2,4 if self.isChecked() else -2,0)
+            p.drawRoundedRect(QtCore.QRectF(-6,-1,12,9),2,2)
+            shackle = QtGui.QPainterPath(QtCore.QPointF(4,-1))
+            shackle.lineTo(4,-4)
+            shackle.cubicTo(4,-9,-4,-9,-4,-4)
             if self.isChecked():
-                p.drawLine(-4,-2,-4,0)
+                shackle.lineTo(-4,-1)
+            p.drawPath(shackle)
+            p.drawLine(0,2,0,5)
         elif self.kind=="pin":
             if not self.isChecked():
                 p.rotate(35)
@@ -144,10 +208,8 @@ class WindowChrome:
         self.fps_label.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.update_btn.setObjectName("versionButton")
         self.channel_panel_btn.setObjectName("channelsButton")
-        icon = AppIcon()
-        icon.setFixedWidth(38)
-        icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        icon.setMinimumHeight(30)
+        icon = self.quick_connect = AppIcon()
+        icon.clicked.connect(lambda: self.demo_btn.click() if self.is_demo else self.connect_btn.click())
         icon.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         icon.customContextMenuRequested.connect(lambda _: self._system_menu())
         header.insertWidget(0,icon)

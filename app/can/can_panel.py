@@ -54,6 +54,37 @@ def export_csv(path, labels, rows):
         Path(temp.name).unlink(missing_ok=True)
 
 
+class FilterHeader(QtWidgets.QHeaderView):
+    ink = "#cfd8dc"
+    accent = "#779FDF"
+
+    def paintSection(self, painter, rect, index):
+        if index not in FIELDS:
+            return super().paintSection(painter, rect, index)
+        painter.save()
+        opt = QtWidgets.QStyleOptionHeader()
+        self.initStyleOption(opt)
+        self.initStyleOptionForIndex(opt, index)
+        opt.rect = rect
+        label, opt.text = opt.text, ""
+        self.style().drawControl(QtWidgets.QStyle.ControlElement.CE_Header, opt, painter, self)
+        active = index in self.model().filters
+        ink = QtGui.QColor(self.accent if active else self.ink)
+        painter.setPen(ink)
+        space = rect.adjusted(4,0,-18,0)
+        label = painter.fontMetrics().elidedText(label, QtCore.Qt.TextElideMode.ElideRight, max(0,space.width()))
+        painter.drawText(space, QtCore.Qt.AlignmentFlag.AlignCenter, label)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.translate(rect.right()-10, rect.center().y())
+        painter.setPen(QtGui.QPen(ink,1.5,QtCore.Qt.PenStyle.SolidLine,QtCore.Qt.PenCapStyle.RoundCap,QtCore.Qt.PenJoinStyle.RoundJoin))
+        if active:
+            painter.setBrush(ink)
+            painter.drawPolygon(QtGui.QPolygon([QtCore.QPoint(*xy) for xy in [(-4,-4),(4,-4),(1,0),(1,3),(-1,4),(-1,0)]]))
+        else:
+            painter.drawPolyline(QtGui.QPolygon([QtCore.QPoint(*xy) for xy in [(-4,-1),(0,3),(4,-1)]]))
+        painter.restore()
+
+
 class FrameModel(QtCore.QAbstractTableModel):
     def __init__(self,parent):
         super().__init__(parent)
@@ -72,8 +103,8 @@ class FrameModel(QtCore.QAbstractTableModel):
     def headerData(self,section,orientation,role):
         if role==QtCore.Qt.ItemDataRole.DisplayRole and orientation==QtCore.Qt.Orientation.Horizontal:
             if section in self.filters:
-                return display_value(section, self.filters[section]) + " ▾"
-            return self.labels[section] + (" ▿" if section in FIELDS else "")
+                return display_value(section, self.filters[section])
+            return self.labels[section]
 
     def data(self,index,role):
         if not index.isValid():
@@ -155,6 +186,7 @@ class CanPanel(QtWidgets.QWidget):
         self.model = FrameModel(self.table)
         self.table.setModel(self.model)
         self.table.verticalHeader().hide()
+        self.table.setHorizontalHeader(FilterHeader(QtCore.Qt.Orientation.Horizontal,self.table))
         header = self.table.horizontalHeader()
         header.setDefaultAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         header.setStretchLastSection(True)
@@ -165,6 +197,7 @@ class CanPanel(QtWidgets.QWidget):
             self.table.setColumnWidth(i,width)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setWordWrap(False)
+        self.motor_pages = {}
         self.pages = QtWidgets.QTabWidget()
         self.pages.addTab(self.table, tr("帧列表", "Frames"))
         toolbar = QtWidgets.QWidget()
@@ -256,6 +289,9 @@ class CanPanel(QtWidgets.QWidget):
             f"QTableView {{background:{background};color:{ink};gridline-color:{edge};"
             f"selection-background-color:{accent};selection-color:#101820;}}"
             f"QHeaderView::section {{background:{surface};color:{ink};padding:4px;border:1px solid {edge};}}")
+        header = self.table.horizontalHeader()
+        header.ink, header.accent = ink, accent
+        header.viewport().update()
         self.overview.setStyleSheet(self.table.styleSheet())
         self.signal_table.setStyleSheet(self.table.styleSheet())
         self.stats.setStyleSheet(f"QLabel#busStats {{ background:{background}; color:{ink}; border-left:3px solid {accent}; border-radius:4px; }}")
@@ -266,6 +302,8 @@ class CanPanel(QtWidgets.QWidget):
         self.detail.setStyleSheet(f"background:{background};color:{ink};font-family:Consolas,monospace;")
         self.freeze.setStyleSheet(f"QPushButton:checked {{border:1px solid {accent};color:{accent};}}")
         self.chart_skin = (background, accent, ink)
+        for page in self.motor_pages.values():
+            page.apply_skin(*self.chart_skin)
         if self.load_chart is not None:
             self.load_chart.apply_skin(*self.chart_skin)
 
@@ -579,6 +617,8 @@ class CanPanel(QtWidgets.QWidget):
     def _clear(self):
         self.freeze.setChecked(False)
         self.session.clear(self.opened)
+        for page in self.motor_pages.values():
+            page.reset()
         self.filtered.clear()
         if self.load_chart is not None:
             self.load_chart.reset_samples()

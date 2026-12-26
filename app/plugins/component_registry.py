@@ -48,7 +48,7 @@ class ComponentRegistry:
             self.disabled.discard(key)
         else:
             self.disabled.add(key)
-        if key in (":can", ":dm-can", ":can-load"):
+        if key in (":can", ":dm-can", ":can-load", ":motor-dm", ":motor-dji"):
             main.can_workbench.sync()
             main._schedule_save()
             return

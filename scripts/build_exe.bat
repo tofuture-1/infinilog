@@ -22,7 +22,7 @@ if errorlevel 1 (
     if errorlevel 1 goto :fail
 )
 
-call "%~dp0build_core.bat"
+call "%~dp0build_core.bat" release
 if errorlevel 1 goto :fail
 set "PORTABLE_DIR=portable"
 if "%INFINILOG_ALT_BUILD%"=="1" set "PORTABLE_DIR=portable-next"
@@ -53,7 +53,7 @@ if not defined VERSION goto :fail
   --add-data "%CD%\app\ai\ai_stdio.py;app/ai" ^
   --add-data "%CD%\examples\dm_feedback.json;examples" ^
   --add-data "%CD%\version.txt;." ^
-  --add-binary "%CD%\build\infinilog_core.dll;." ^
+  --add-binary "%CD%\build\release-core\infinilog_core.dll;." ^
   --add-data "%~dp0apply_update.ps1;." ^
   --distpath "%CD%\build\%PORTABLE_DIR%" --workpath "%CD%\build" --specpath "%CD%\build" ^
   "%CD%\infinilog.py"

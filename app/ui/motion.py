@@ -125,10 +125,10 @@ class SpatialView(QtWidgets.QWidget):
         center = QtCore.QPointF(self.width()/2, self.height()/2) + self.pan
         radius = max(10, min(self.width(), self.height())/2 - 19) * self.scale
         v = self.matrix[:, 0] if self.vector is None else self.vector
-        extent = max(1., *(math.hypot(*a[:2]) for a in [v, *self.trail]))
+
 
         def point(a):
-            return center + QtCore.QPointF(a[0], -a[1]) * (radius / extent)
+            return center + QtCore.QPointF(a[0], -a[1]) * radius
 
         painter.setPen(QtGui.QPen(self.grid_color, 1))
         for ratio in (.5, 1.):
@@ -156,7 +156,7 @@ class SpatialView(QtWidgets.QWidget):
             painter.end()
             return
         view = rotation(self.camera[0], 0, self.camera[1])
-        # Fit the projected geometry, including axis labels and the acceleration trail.
+        # Fixed world scale. Rotation, vector length and trail must not move the camera.
         board = self.vector is None
         axes = self.matrix * (.78 if board else 1.)
         corners = _CORNERS @ self.matrix.T if board else None
@@ -165,12 +165,9 @@ class SpatialView(QtWidgets.QWidget):
         bounds.extend(corners if board else [self.vector,*self.trail])
         view_space = np.asarray(bounds) @ view.T
         projected = view_space[:, [0, 2]]
-        low, high = projected.min(axis=0), projected.max(axis=0)
-        cx, cz = (low+high)/2
-        margin = max(12,painter.fontMetrics().height())
-        size = self.scale * min((self.width()-2*margin)/max(.01,high[0]-low[0]),
-                                (self.height()-2*margin)/max(.01,high[1]-low[1]))
-        painter.translate(self.width()/2-cx*size+self.pan.x(), self.height()/2+cz*size+self.pan.y())
+        margin = max(12, painter.fontMetrics().height())
+        size = self.scale * max(1., min(self.width(), self.height()) / 2 - margin)
+        painter.translate(self.width()/2 + self.pan.x(), self.height()/2 + self.pan.y())
         def points(coords):
             return [QtCore.QPointF(x, y) for x, y in (coords * (size, -size)).tolist()]
 

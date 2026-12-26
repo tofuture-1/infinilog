@@ -48,6 +48,7 @@ class ChannelNameEdit(QtWidgets.QLineEdit):
 class TimeRangeSlider(QtWidgets.QWidget):
     """A fixed seconds-per-pixel navigator referenced to the newest sample."""
     range_edited = QtCore.Signal(float, float)
+    released_at_end = QtCore.Signal()
     margin = 9
 
     def __init__(self, parent=None):
@@ -94,6 +95,7 @@ class TimeRangeSlider(QtWidgets.QWidget):
         p.drawLine(QtCore.QPointF(left, center), QtCore.QPointF(right, center))
         p.setPen(QtCore.Qt.PenStyle.NoPen)
         p.setBrush(self.accent)
+        p.drawRoundedRect(QtCore.QRectF(left - 4, center - 6, 8, 12), 3, 3)
         p.drawRoundedRect(QtCore.QRectF(right - 4, center - 6, 8, 12), 3, 3)
 
     def _move(self, end):
@@ -110,21 +112,47 @@ class TimeRangeSlider(QtWidgets.QWidget):
     def _seek(self, event):
         lo, hi = self.bounds
         ratio = (event.position().x() - self.margin) / max(1, self.width() - 2 * self.margin)
-        self._move(lo + ratio * (hi - lo))
+        target = lo + ratio * (hi - lo) + self.offset
+        if self.drag == "pan":
+            self._move(target)
+            return
+        a, b = self.selection
+        if self.drag == "left":
+            a = min(b - 1e-6, max(lo, target))
+        else:
+            b = max(a + 1e-6, min(hi, target))
+        self.selection = a, b
+        self.update()
+        self.range_edited.emit(a, b)
 
     def mousePressEvent(self, event):
-        if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self.drag = True
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            return
+        x = event.position().x()
+        a, b = map(self._pixel, self.selection)
+        self.drag = "pan"
+        self.offset = 0
+        if min(abs(x-a), abs(x-b)) <= 6 and not (b-a < 12 and abs(x-(a+b)/2) < 2):
+            self.drag = "left" if x < (a+b)/2 else "right"
+        elif a <= x <= b:
+            self.offset = (b-x)*(self.bounds[1]-self.bounds[0])/max(1,self.width()-2*self.margin)
+        else:
             self._seek(event)
-            event.accept()
+        event.accept()
 
     def mouseMoveEvent(self, event):
         if self.drag:
             self._seek(event)
+        else:
+            x = event.position().x()
+            near = any(abs(x-self._pixel(t)) <= 6 for t in self.selection)
+            self.setCursor(QtCore.Qt.CursorShape.SizeHorCursor if near else QtCore.Qt.CursorShape.OpenHandCursor)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+        if self.drag and event.button() == QtCore.Qt.MouseButton.LeftButton:
             self.drag = False
+            if self.selection[1] >= self.bounds[1]:
+                self.released_at_end.emit()
 
     def keyPressEvent(self, event):
         lo, hi = self.bounds
@@ -161,7 +189,6 @@ class ConnectionLamp(QtWidgets.QWidget):
         if self.toolTip() != label:
             self.setToolTip(label)
             self.setAccessibleName(label)
-
     def paintEvent(self, event):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
@@ -174,6 +201,37 @@ class ConnectionLamp(QtWidgets.QWidget):
         p.setPen(QtCore.Qt.PenStyle.NoPen)
         p.setBrush(color)
         p.drawEllipse(QtCore.QRectF(4, 4, 9, 9))
+
+
+class CardAction(QtWidgets.QToolButton):
+    """Keep the hit target fixed while enlarging the glyph."""
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("plotAction")
+        self.zoom = QtCore.QPropertyAnimation(self, b"iconSize", self)
+        self.zoom.setDuration(120)
+        self.zoom.setStartValue(QtCore.QSize(16, 16))
+        self.zoom.setEndValue(QtCore.QSize(19, 19))
+        self.hint = QtCore.QTimer(self)
+        self.hint.setSingleShot(True)
+        self.hint.timeout.connect(self.show_hint)
+
+    def show_hint(self):
+        if self.isVisible() and self.underMouse() and self.toolTip() and not self.isDown():
+            QtWidgets.QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()),
+                                        self.toolTip(), self, self.rect(), 7000)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.hint.start(450)
+        self.zoom.setDirection(QtCore.QAbstractAnimation.Direction.Forward)
+        self.zoom.start()
+
+    def leaveEvent(self, event):
+        self.hint.stop()
+        self.zoom.setDirection(QtCore.QAbstractAnimation.Direction.Backward)
+        self.zoom.start()
+        super().leaveEvent(event)
 
 
 class ActivityButton(QtWidgets.QToolButton):
@@ -207,6 +265,22 @@ class ActivityButton(QtWidgets.QToolButton):
         self.setToolTip(label)
         self.setAccessibleName(label)
 
+        self.zoom = QtCore.QVariantAnimation(self)
+        self.zoom.setDuration(125)
+        self.zoom.setStartValue(1.0)
+        self.zoom.setEndValue(1.15)
+        self.zoom.valueChanged.connect(lambda _: self.update())
+
+    def enterEvent(self, event):
+        self.zoom.setDirection(QtCore.QAbstractAnimation.Direction.Forward)
+        self.zoom.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.zoom.setDirection(QtCore.QAbstractAnimation.Direction.Backward)
+        self.zoom.start()
+        super().leaveEvent(event)
+
     def paintEvent(self, event):
         super().paintEvent(event)
         p = QtGui.QPainter(self)
@@ -219,14 +293,85 @@ class ActivityButton(QtWidgets.QToolButton):
             p.drawEllipse(QtCore.QRectF(self.rect()).center(), 8.7, 8.7)
         p.setPen(QtGui.QPen(color, 1.4, QtCore.Qt.PenStyle.SolidLine,
                             QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin))
-        p.translate((self.width() - 18) / 2, (self.height() - 18) / 2)
+        p.translate(self.width()/2, self.height()/2)
+        scale = self.zoom.currentValue() or 1.0
+        p.scale(scale, scale)
+        p.translate(-7.7, -8.3) if self.icon_name == "extensions" else p.translate(-9, -9)
+        # The accent identifies the signal or movable part of each tool.
+        accent = QtGui.QColor(self.property("accent") or "#779FDF")
+        def stroke(*pairs, highlight=False):
+            pen = p.pen()
+            pen.setColor(accent if highlight else color)
+            pen.setWidthF(1.7 if highlight else 1.45)
+            p.setPen(pen)
+            p.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(*pair) for pair in pairs]))
+        if self.icon_name == "projects":
+            p.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x,y) for x,y in
+                [(1,14),(1,3),(7,3),(9,5),(16,5),(16,8),(4,8),(1,15),(15,15),(17,8),(16,8)]]))
+            return
+        if self.icon_name == "connection":
+            p.drawRoundedRect(QtCore.QRectF(2,4,14,10),3,3)
+            stroke((4,9),(6,9),(8,6),(10,12),(12,9),(14,9),highlight=True)
+            for x in (6,12):
+                stroke((x,1),(x,4))
+                stroke((x,14),(x,17))
+            return
+        if self.icon_name == "commands":
+            p.drawRoundedRect(QtCore.QRectF(1,2,16,14),3,3)
+            stroke((4,6),(7,9),(4,12))
+            stroke((9,12),(13,12),highlight=True)
+            return
+        if self.icon_name == "components":
+            for x,y in ((1,1),(11,1),(1,11)):
+                p.drawRoundedRect(QtCore.QRectF(x,y,6,6),1.6,1.6)
+            stroke((11,14),(17,14),highlight=True)
+            stroke((14,11),(14,17),highlight=True)
+            return
+        if self.icon_name == "extensions":
+            path = QtGui.QPainterPath()
+            path.moveTo(4,4)
+            path.lineTo(7,4)
+            path.cubicTo(5,-.4,13,-.4,11,4)
+            path.lineTo(15,4)
+            path.lineTo(15,8)
+            path.cubicTo(10,6,10,14,15,12)
+            path.lineTo(15,16)
+            path.lineTo(11,16)
+            path.cubicTo(13,11,5,11,7,16)
+            path.lineTo(3,16)
+            path.lineTo(3,12)
+            path.cubicTo(-1,14,-1,6,3,8)
+            path.lineTo(3,4)
+            path.closeSubpath()
+            p.drawPath(path)
+            return
+        if self.icon_name == "ai":
+            p.drawRoundedRect(QtCore.QRectF(2,2,14,14),3,3)
+            for t in (6,12):
+                for x,y,u,v in ((t,0,t,2),(t,16,t,18),(0,t,2,t),(16,t,18,t)):
+                    stroke((x,y),(u,v))
+            stroke((4.5,12),(7,6),(9.5,12))
+            stroke((5.5,10),(8.5,10))
+            stroke((12,6),(12,12),highlight=True)
+            return
+        if self.icon_name == "help":
+            path = QtGui.QPainterPath(QtCore.QPointF(6,7))
+            path.cubicTo(6,3,12,3,12,7)
+            path.cubicTo(12,9,9,9,9,11)
+            p.drawPath(path)
+            stroke((9,13.5),(9,14),highlight=True)
+            return
+        if self.icon_name == "markers":
+            stroke((3,17),(3,2),(16,2),(13,6),(16,10),(3,10))
+            stroke((7,14),(15,14),highlight=True)
+            return
         if self.icon_name == "settings":
             p.translate(9,9)
-            p.drawEllipse(QtCore.QPointF(),3,3)
+            p.drawEllipse(QtCore.QPointF(),2.7,2.7)
             path = QtGui.QPainterPath()
-            for tooth in range(8):
-                for offset, radius in ((-22.5,6.4),(-12,6.4),(-9,8.7),(9,8.7),(12,6.4)):
-                    point = QtCore.QLineF.fromPolar(radius,tooth*45+offset).p2()
+            for tooth in range(6):
+                for offset, radius in ((-30,6.4),(-16,6.4),(-12,8.7),(12,8.7),(16,6.4)):
+                    point = QtCore.QLineF.fromPolar(radius,tooth*60+offset).p2()
                     if path.elementCount():
                         path.lineTo(point)
                     else:
@@ -302,15 +447,26 @@ class FrostedCard(QtWidgets.QWidget):
         painter.drawTiledPixmap(self.rect(), self._frost_texture())
 
 
-def plot_action_icon(action):
+def plot_action_icon(action, ink="#b7c9e2"):
     pixmap = QtGui.QPixmap(32, 32)
     pixmap.setDevicePixelRatio(2)
     pixmap.fill(QtCore.Qt.GlobalColor.transparent)
     painter = QtGui.QPainter(pixmap)
     painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-    pen = QtGui.QPen(QtGui.QColor("#b7c9e2"), 1.55)
+    pen = QtGui.QPen(QtGui.QColor(ink), 1.5)
     pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
     painter.setPen(pen)
+    if action == "more":
+        painter.setBrush(pen.color())
+        for y in (3,8,13):
+            painter.drawEllipse(QtCore.QPointF(8,y), 0.7, 0.7)
+        painter.end()
+        return QtGui.QIcon(pixmap)
+    if action == "refresh":
+        painter.drawArc(QtCore.QRectF(2,2,12,12),45*16,290*16)
+        painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x,y) for x,y in ((12.5,1),(12.5,5),(8.5,5))]))
+        painter.end()
+        return QtGui.QIcon(pixmap)
     if action in ("add", "close"):
         segments = ((2, 8, 14, 8), (8, 2, 8, 14)) if action == "add" else ((3.5, 3.5, 12.5, 12.5), (3.5, 12.5, 12.5, 3.5))
         for x0, y0, x1, y1 in segments:
@@ -323,9 +479,7 @@ def plot_action_icon(action):
         painter.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x + dx * 4, y))
         painter.drawLine(QtCore.QPointF(x, y), QtCore.QPointF(x, y + dy * 4))
     if action == "fit":
-        painter.drawLine(QtCore.QPointF(8, 4), QtCore.QPointF(8, 12))
-        for y, dy in ((4, 1), (12, -1)):
-            painter.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(6, y + 2 * dy))
-            painter.drawLine(QtCore.QPointF(8, y), QtCore.QPointF(10, y + 2 * dy))
+        painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x,y) for x,y in
+            ((2,8),(5,8),(7,5),(9,11),(11,8),(14,8))]))
     painter.end()
     return QtGui.QIcon(pixmap)

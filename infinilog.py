@@ -74,7 +74,7 @@ try:
     from app.plugins.can_workbench import CanWorkbench
     from app.core.config_migration import SCHEMA_VERSION, read_settings, write_settings
     import app.ui.card_layout as tree
-    from app.ui.workspace_widgets import plot_action_icon
+    from app.ui.workspace_widgets import CardAction, plot_action_icon
     from app.ui.components import Component, library, validate_options, KINDS
     from app.ui.workspace_layout import LayoutMixin
     from app.ui.titlebar import WindowChrome, Symbol, ModeTabs
@@ -157,25 +157,81 @@ class PlotNumberEdit(QtWidgets.QDoubleSpinBox):
         return text.rstrip("0").removesuffix(self.locale().decimalPoint()) if self.decimals() else text
 
 
+class SpanText(QtWidgets.QLineEdit):
+    """Short readout without rounding the editable value or the plot range."""
+    def paintEvent(self, event):
+        if self.hasFocus() or self.parent().hasFocus():
+            return super().paintEvent(event)
+        spin = self.parent()
+        seconds = spin.value()
+        value, unit = ((seconds * 1e6, " µs") if seconds < .001 else
+                       (seconds * 1000, " ms") if seconds < 1 else (seconds, " s"))
+        painter = QtGui.QPainter(self)
+        painter.setPen(self.palette().text().color())
+        for places in (2, 1, 0):
+            number = spin.locale().toString(value, "f", places)
+            if places:
+                number = number.rstrip("0").removesuffix(spin.locale().decimalPoint())
+            if self.fontMetrics().horizontalAdvance(number + unit) <= self.width()-4:
+                break
+        painter.drawText(self.rect().adjusted(2,0,-2,0), QtCore.Qt.AlignmentFlag.AlignCenter, number + unit)
+
+
 PANEL_MIME = "application/x-infinilog-panel"
 
 
-class PanelGrip(QtWidgets.QToolButton):
-    def mousePressEvent(self, event):
-        self.drag_origin = event.position()
-        super().mousePressEvent(event)
+class PanelGrip(QtCore.QObject):
+    origin = None
+    enabled = True
 
-    def mouseMoveEvent(self, event):
-        if (event.buttons() & QtCore.Qt.MouseButton.LeftButton and
-                (event.position() - self.drag_origin).manhattanLength() >= QtWidgets.QApplication.startDragDistance()):
+    def setEnabled(self, enabled):
+        self.enabled = enabled
+        self.origin = None
+
+    def bind(self, panel, title, *areas):
+        self.setParent(panel)
+        self.panel, self.title = panel, title
+        title.setToolTip(tr("拖动标题栏移动，双击改名", "Drag to move, double-click to rename"))
+        title.editingFinished.connect(self.finish)
+        self.finish()
+        for area in (panel, title, *areas):
+            area.installEventFilter(self)
+
+    def finish(self):
+        self.title.setReadOnly(True)
+        self.title.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        T = QtCore.QEvent.Type
+        if kind == T.MouseButtonRelease:
+            self.origin = None
+        if kind not in (T.MouseButtonPress, T.MouseButtonDblClick, T.MouseMove) or not self.title.isReadOnly():
+            return False
+        if kind == T.MouseButtonDblClick and obj is self.title:
+            self.origin = None
+            self.title.setReadOnly(False)
+            self.title.setCursor(QtCore.Qt.CursorShape.IBeamCursor)
+            self.title.setFocus()
+            self.title.selectAll()
+            return True
+        if self.enabled and kind == T.MouseButtonPress and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            if obj is self.panel and event.position().y() > self.title.mapTo(self.panel, self.title.rect().bottomLeft()).y()+4:
+                return False
+            self.origin = event.globalPosition()
+            return True
+        if (kind == T.MouseMove and self.origin is not None and
+                event.buttons() & QtCore.Qt.MouseButton.LeftButton and
+                (event.globalPosition()-self.origin).manhattanLength() >= QtWidgets.QApplication.startDragDistance()):
+            self.origin = None
             drag = QtGui.QDrag(self.panel)
             data = QtCore.QMimeData()
             data.setData(PANEL_MIME, b"1")
             drag.setMimeData(data)
             drag.exec(QtCore.Qt.DropAction.MoveAction)
-            self.setDown(False)
-        else:
-            super().mouseMoveEvent(event)
+            drag.deleteLater()
+            return True
+        return False
 
 
 def terminal_lines(batches):
@@ -400,11 +456,11 @@ class ChinesePlotWidget(pg.PlotWidget):
             ctrl, alt = True, False
         elif axis == "left":
             ctrl, alt = False, True
-        delta = event.angleDelta().y() or event.angleDelta().x()
+        delta = event.angleDelta().y() or event.angleDelta().x() or event.pixelDelta().y() * 2
         if delta == 0:
             event.ignore()
             return
-        factor = 0.8 if delta > 0 else 1.25
+        factor = 1.14 ** (-max(-8., min(8., delta / 120.)))
         vb = self.getPlotItem().getViewBox()
         try:
             center = vb.mapSceneToView(self.mapToScene(event.position().toPoint()))
@@ -417,13 +473,13 @@ class ChinesePlotWidget(pg.PlotWidget):
         y0, y1 = vb.viewRange()[1]
         zoom_x = ctrl or not alt
         zoom_y = alt or not ctrl
+        ranges = {}
         if zoom_x:
-            width = (x1 - x0) * factor
-            vb.setXRange(cx - width / 2.0, cx + width / 2.0, padding=0)
+            ranges["xRange"] = (cx + (x0-cx)*factor, cx + (x1-cx)*factor)
         if zoom_y:
-            height = (y1 - y0) * factor
-            vb.setYRange(cy - height / 2.0, cy + height / 2.0, padding=0)
+            ranges["yRange"] = (cy + (y0-cy)*factor, cy + (y1-cy)*factor)
         self.zoomed.emit(zoom_x, zoom_y)
+        vb.setRange(padding=0, **ranges)
         event.accept()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
@@ -564,12 +620,6 @@ class PlotPanel(FrostedCard):
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(5)
 
-        grip = PanelGrip()
-        self.grip = grip
-        grip.panel = self
-        grip.setText("⠿")
-        grip.setToolTip(tr("拖到另一幅波形交换位置", "Drag onto another plot to swap"))
-        bar.addWidget(grip)
         self.title_edit = QtWidgets.QLineEdit(title)
         self.title_edit.setObjectName("panelTitle")
         self.title_edit.setMaxLength(32)
@@ -589,45 +639,46 @@ class PlotPanel(FrostedCard):
         self.count_label = QtWidgets.QLabel("0/0")
         self.count_label.setStyleSheet("color:#7d8fa3;")
         bar.addWidget(self.count_label)
+        self.grip = PanelGrip()
+        self.grip.bind(self, self.title_edit, title_group, action_group, self.count_label)
+        self.count_label.setToolTip(tr("已选通道 / 总通道", "Selected / total channels"))
+        self.channel_btn.setToolTip(tr("选择曲线与柱形通道", "Select curve and bar channels"))
 
 
-        self.fit_btn = QtWidgets.QToolButton()
-        self.fit_btn.setObjectName("plotAction")
-        self.fit_btn.setIcon(self.plot_action_icon("fit"))
-        self.fit_btn.setAccessibleName(tr("自适应"))
-        self.fit_btn.setToolTip(tr("只按当前窗口内的数据缩放 Y（不改 X）"))
-        self.fit_btn.clicked.connect(self.fit)
-        actions.addWidget(self.fit_btn)
-
-        self.new_btn = QtWidgets.QToolButton()
-        self.new_btn.setObjectName("plotAction")
+        self.new_btn = CardAction()
         self.new_btn.setIcon(self.plot_action_icon("add"))
         self.new_btn.setAccessibleName(tr("新建波形窗口", "Add plot"))
         self.new_btn.setToolTip(tr("在它后面新建子窗口"))
         self.new_btn.clicked.connect(self.new_requested.emit)
         actions.addWidget(self.new_btn)
 
-        self.max_btn = QtWidgets.QToolButton()
-        self.max_btn.setObjectName("plotAction")
+        self.max_btn = CardAction()
         self.max_btn.setIcon(self.plot_action_icon("expand"))
         self.max_btn.setAccessibleName(tr("全屏"))
         self.max_btn.setToolTip(tr("全屏", "Full screen"))
         self.max_btn.clicked.connect(self.maximize_requested.emit)
         actions.addWidget(self.max_btn)
 
-        self.close_btn = QtWidgets.QToolButton()
-        self.close_btn.setObjectName("plotAction")
+        self.close_btn = CardAction()
         self.close_btn.setIcon(self.plot_action_icon("close"))
         self.close_btn.setAccessibleName(tr("关闭波形窗口", "Close plot"))
         self.close_btn.setToolTip(tr("关闭这个波形窗口"))
         self.close_btn.clicked.connect(self.close_requested.emit)
         actions.addWidget(self.close_btn)
-        for button in (self.fit_btn, self.new_btn, self.max_btn, self.close_btn):
+        for button in (self.new_btn, self.max_btn, self.close_btn):
             button.setIconSize(QtCore.QSize(16, 16))
             button.setFixedSize(30, 28)
-        self.auto_y = QtWidgets.QCheckBox(tr("自动 Y"))
+        self.auto_y = QtWidgets.QPushButton()
+        self.auto_y.setText("AUTO")
+        self.auto_y.setCheckable(True)
+        self.auto_y.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.fit_btn = QtGui.QAction(self.plot_action_icon("fit"), tr("仅适配一次 Y 轴", "Fit Y once"), self.auto_y)
+        self.fit_btn.triggered.connect(self.fit)
+        self.auto_y.addAction(self.fit_btn)
+        self.auto_y.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.ActionsContextMenu)
         self.auto_y.setChecked(bool(auto_y))
         self.auto_y.toggled.connect(self._on_auto_y)
+        self.auto_y.setToolTip(tr("左键切换 Y 轴自动缩放，右键仅适配一次", "Toggle automatic Y scaling. Right-click to fit once."))
         bar2.addWidget(self.auto_y)
 
         self.follow = QtWidgets.QCheckBox(tr("跟随最新"))
@@ -635,6 +686,7 @@ class PlotPanel(FrostedCard):
         self.follow_width = None
         self.follow.toggled.connect(self._remember_follow_width)
         self.follow.toggled.connect(lambda _: self.changed.emit())
+        self.follow.setToolTip(tr("保留时间跨度，跟随最新数据", "Follow latest without changing span"))
         bar2.addWidget(self.follow)
 
         self.readout = QtWidgets.QCheckBox(tr("末端读数"))
@@ -653,9 +705,11 @@ class PlotPanel(FrostedCard):
         self._layout_header(self.width() - 12)
 
         self.plot = ChinesePlotWidget()
+        self.plot.getPlotItem().hideButtons()
         self.plot.marker_requested.connect(self.marker_requested)
         self.plot.auto_y_requested.connect(self.auto_y.setChecked)
         self.plot.zoomed.connect(self._on_zoomed)
+        self.plot.getViewBox().sigXRangeChanged.connect(self._retain_zoom_span)
         self.plot.range_fit_requested.connect(self._fit_region)
         self.plot.range_toggle_requested.connect(self._toggle_region)
         self.plot.setBackground("#0b1016")
@@ -689,12 +743,14 @@ class PlotPanel(FrostedCard):
         self.plot.setXRange(0, 10, padding=0)
         self.time_slider = TimeRangeSlider()
         self.time_slider.setAccessibleName(tr("历史位置", "History position"))
-        self.time_slider.setToolTip(tr("滑条全长对应历史缓冲设置。点击或拖动定位，End 跳到最新。",
-                                       "The track spans the configured history. Click or drag to seek. End jumps to live."))
+        self.time_slider.setToolTip(tr("拖动两端缩放，中间平移，End 跳到最新。",
+                                       "Drag ends to resize or middle to pan. End jumps to live."))
         self.time_slider.range_edited.connect(self.set_time_view)
+        self.time_slider.released_at_end.connect(lambda: self._snap_latest(True))
         self.time_scale = PlotNumberEdit()
         self.time_scale.setObjectName("timeScale")
-        self.time_scale.setFixedWidth(76)
+        self.time_scale.setLineEdit(SpanText(self.time_scale))
+        self.time_scale.setFixedWidth(78)
         self.time_scale.setDecimals(6)
         self.time_scale.setRange(0.000001, 3600.0)
         self.time_scale.setSuffix(" s")
@@ -702,7 +758,7 @@ class PlotPanel(FrostedCard):
         self.time_scale.setValue(10)
         self.time_scale.setKeyboardTracking(False)
         self.time_scale.valueChanged.connect(self.set_time_span)
-        self.time_scale.setToolTip(tr("输入 X 轴时间窗宽度", "Enter the X-axis time span"))
+        self.time_scale.setToolTip(tr("点击以秒为单位编辑时间窗", "Click to edit the span in seconds"))
         self.plot.getViewBox().sigXRangeChanged.connect(self._show_time_span)
         self.plot.getPlotItem().getViewBox().setMouseMode(pg.ViewBox.PanMode)
         # 右键拖动在 pyqtgraph 默认是缩放；这里改成不响应，右键只保留菜单
@@ -713,9 +769,24 @@ class PlotPanel(FrostedCard):
             if ev.button() == QtCore.Qt.MouseButton.RightButton:
                 ev.ignore()
                 return
-            if ev.button() == QtCore.Qt.MouseButton.LeftButton:
+            if ev.button() != QtCore.Qt.MouseButton.LeftButton:
+                return original_drag(ev, axis)
+            if ev.isStart():
+                self._pan_axis = axis
+                if axis is None:
+                    d = ev.pos() - ev.buttonDownPos()
+                    if abs(d.x()) > 2.5 * abs(d.y()):
+                        self._pan_axis = 0
+                    elif abs(d.y()) > 2.5 * abs(d.x()):
+                        self._pan_axis = 1
+            mode = getattr(self, "_pan_axis", axis)
+            if mode != 1:
                 self._cancel_follow()
-            return original_drag(ev, axis)
+            if mode != 0 and self.auto_y.isChecked():
+                self.auto_y.setChecked(False)
+            original_drag(ev, mode)
+            if ev.isFinish() and mode != 1 and ev.pos().x() < ev.buttonDownPos().x():
+                self._snap_latest()
 
         vb.mouseDragEvent = pan_only
         # 禁止在坐标轴上拖动缩放，避免“拖动变缩放”；坐标轴只用于显示
@@ -793,7 +864,10 @@ class PlotPanel(FrostedCard):
         self._y_shrink_since = None
         v.addWidget(self.plot, 1)
         navigator = QtWidgets.QHBoxLayout()
-        navigator.setSpacing(10)
+        navigator.setSpacing(5)
+        for control, minimum in ((self.time_scale, 65), (self.bar_center, 56)):
+            control.setMinimumWidth(minimum)
+            control.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Fixed)
         navigator.addWidget(self.time_scale)
         navigator.addWidget(self.bar_center)
         navigator.addWidget(self.time_slider, 1)
@@ -818,6 +892,10 @@ class PlotPanel(FrostedCard):
             with QtCore.QSignalBlocker(self.time_scale):
                 self.time_scale.setValue(span)
 
+    def _retain_zoom_span(self, view, span):
+        if self.follow.isChecked() and not self.auto_unfollow_zoom:
+            self.follow_width = span[1] - span[0]
+
     def _remember_follow_width(self, enabled):
         if enabled:
             start, end = self.plot.viewRange()[0]
@@ -830,12 +908,20 @@ class PlotPanel(FrostedCard):
         self.update()
         self.plot.setBackground(background)
         ink = "#253752" if QtGui.QColor(background).lightness() > 150 else "#cfd8dc"
+        self.action_ink = ink
+        for button, kind in ((self.new_btn,"add"),(self.close_btn,"close"),
+                             (self.max_btn,"restore" if getattr(self,"expanded",False) else "expand")):
+            button.setIcon(plot_action_icon(kind,ink))
         for name in ("left", "bottom"):
             axis = self.plot.getAxis(name)
             axis.setTextPen(ink)
             axis.setPen(ink)
             axis.label.setDefaultTextColor(QtGui.QColor(ink))
         self.time_slider.accent = QtGui.QColor(accent)
+        on_accent = "#101925" if self.time_slider.accent.lightness() > 145 else "white"
+        self.auto_y.setStyleSheet(
+            "QPushButton { padding: 1px 6px; min-height: 17px; font-weight:600; border-radius:5px; }"
+            f"QPushButton:checked {{ color:{on_accent}; background:{accent}; border:1px solid {accent}; }}")
         self.region.setBrush(pg.mkBrush(*self.time_slider.accent.getRgb()[:3], 38))
         for handle in self.region.lines:
             handle.setPen(pg.mkPen(accent))
@@ -1119,6 +1205,18 @@ class PlotPanel(FrostedCard):
             self.cursor_text.setPos(x0 + (x1 - x0) * 0.01, y0 + (y1 - y0) * 0.03)
         self.cursor_text.setVisible(True)
 
+    def _snap_latest(self, force=False):
+        latest = getattr(self, "_live_edge", None)
+        if latest is None:
+            return
+        start, end = self.plot.viewRange()[0]
+        span = end - start
+        tolerance = 10 * span / max(1, self.plot.getViewBox().width())
+        if force or end >= latest - tolerance:
+            self.follow.setChecked(True)
+            self.follow_width = span
+            self.plot.setXRange(latest-span, latest, padding=0)
+
     def _cancel_follow(self) -> None:
         # 拖动是否取消“跟随最新”由设置决定
         if self.auto_unfollow_drag and self.follow.isChecked():
@@ -1226,7 +1324,8 @@ class PlotPanel(FrostedCard):
             event.acceptProposedAction()
 
     def set_maximized(self, active: bool) -> None:
-        self.max_btn.setIcon(self.plot_action_icon("restore" if active else "expand"))
+        self.expanded = active
+        self.max_btn.setIcon(self.plot_action_icon("restore" if active else "expand", getattr(self,"action_ink","#b7c9e2")))
         self.max_btn.setAccessibleName(tr("分屏") if active else tr("全屏"))
         self.max_btn.setToolTip(tr("还原", "Restore") if active else tr("全屏", "Full screen"))
 
@@ -1502,6 +1601,11 @@ class PlotPanel(FrostedCard):
             hi = float(np.max(yy))
             ymin = lo if ymin is None else min(ymin, lo)
             ymax = hi if ymax is None else max(ymax, hi)
+        heights = self.bars.opts.get("height", [])
+        if self.bars.isVisible() and len(heights):
+            base = self.bar_center.value()
+            ymin = min(base if ymin is None else ymin, base + min(0, *heights))
+            ymax = max(base if ymax is None else ymax, base + max(0, *heights))
         if ymin is None or ymax is None:
             return
         if ymin == ymax:
@@ -1609,14 +1713,14 @@ class BottomResizeHandle(QtWidgets.QWidget):
 
 GUIDE = (
     ("connection", "连接与采集", "Connection and capture",
-     "先选端口、波特率和协议，再点连接。列表默认只显示 USB，蓝牙和虚拟端口可通过「显示所有串口」查看。JustFloat 用于浮点帧，FireWater 用于 CSV 文本，RawData 用于查看字节。无设备时点「演示数据」。停止接收会丢弃这段时间的数据，冻结画面则继续接收和录制。",
-     "Select a port, bitrate and protocol, then Connect. Show all ports includes Bluetooth and virtual serial ports. Use JustFloat for floating-point frames, FireWater for CSV text, and RawData for bytes. Demo works without hardware. Stop receiving discards new input; Freeze keeps acquisition and recording running."),
+     "先选端口、波特率和协议，再点连接。也可随时点击左上角 Logo 连接或断开串口。列表默认只显示 USB，蓝牙和虚拟端口可通过「显示所有串口」查看。JustFloat 用于浮点帧，FireWater 用于 CSV 文本，RawData 用于查看字节。无设备时点连接侧栏底部的「演示数据」。停止接收会丢弃这段时间的数据，冻结画面则继续接收和录制。",
+     "Click the top-left logo to toggle serial from any page. Select a port, bitrate and protocol, then Connect. Show all ports includes Bluetooth and virtual serial ports. Use JustFloat for floating-point frames, FireWater for CSV text, and RawData for bytes. Demo works without hardware. Stop receiving discards new input; Freeze keeps acquisition and recording running."),
     ("navigation", "工作台与模板", "Workbenches and templates",
      "顶部在波形工作台 INFINILOG 和 CAN 工作台 INFINICAN 间切换。「工作区工具」可同步当前页的时间轴、全部跟随、导出缓冲 CSV，以及保存或载入通道和工作区模板。「布局预设」新建单图、双图或四宫格。「回放 CSV」可独立选通道、暂停、调速和跳转时间。",
      "Switch between INFINILOG and INFINICAN at the top. Workspace tools synchronizes the current tab, follows live in all plots, exports buffered CSV, and saves or loads templates. Layouts creates single, dual or four-plot pages. Replay CSV supports channel selection, pause, speed and seek."),
     ("plots", "波形、柱形与时间导航", "Plots, bars and time navigation",
-     "点 + 新建工作区或图卡，双击工作区页签重命名。拖动图卡标题栏的拖柄可交换位置。下方输入时间窗长度，拖动滑条回看历史。重新开启跟随会保留时间窗宽度。默认只画曲线。坐标使用普通十进制。在「通道」菜单分别勾选曲线和柱形，可同时显示曲线和视窗右端读数；上方为通道名，下方仍是时间。中线可设置柱形基准。右键波形可选择时间段并导出。",
-     "Use + for new workspaces and plots, double-click a tab to rename it, and drag plot grips to swap positions. Type a time span and drag the navigator to inspect history. Follow preserves span. The Channel menu selects lines and bars independently; bars show the right-edge sample; Baseline sets the bar origin. Right-click a plot to select and export a time range."),
+     "左侧设置上方的文件夹用于切换工程。左键 AUTO 持续适配 Y，右键可选单次适配。点 + 新建工作区或图卡，双击工作区页签重命名。拖动图卡标题栏可交换位置。下方输入时间窗长度，拖动滑条回看历史。重新开启跟随会保留时间窗宽度。默认只画曲线。坐标使用普通十进制。在「通道」菜单分别勾选曲线和柱形，可同时显示曲线和视窗右端读数；上方为通道名，下方仍是时间。中线可设置柱形基准。右键波形可选择时间段并导出。",
+     "Use the folder above Settings to switch projects. Click AUTO to toggle Y tracking or right-click for a single fit. Use + for new workspaces and plots, double-click a tab to rename it, and drag plot titles to swap positions. Type a time span and drag the navigator to inspect history. Follow preserves span. The Channel menu selects lines and bars independently; bars show the right-edge sample; Baseline sets the bar origin. Right-click a plot to select and export a time range."),
     ("channels", "通道数据", "Channel data",
      "从右侧拖动通道名或数值到某张图，双击名称可编辑。点击小色块换色，勾选框控制全局显示。窄窗口用顶部「通道」打开右栏。清空采样会保留各图卡的通道选择。",
      "Drag a channel name or value into a plot, double-click to rename, click a swatch to recolor, and use the checkbox for global visibility. On small windows, Channels opens the right panel. Clearing samples keeps selections."),
@@ -1628,7 +1732,7 @@ GUIDE = (
      "Save and group frequent commands here, then load them into the terminal or send them directly. Presets support text, hex and line endings."),
     ("components", "组件与布局锁", "Components and layout lock",
      "双击组件或拖到图卡边缘分屏。点 ⋯ 绑定通道，拖动标题把手到另一张卡中央交换位置。页签旁的锁防止误改布局。按钮和滑条默认禁止发送，核对命令与设备后再启用。",
-     "Double-click a component or drop it at an edge. Bind channels via ⋯. Drag grips to swap cards. Lock the layout beside the workspace tabs. Check the command and device before enabling output."),
+     "Double-click a component or drop it at an edge. Bind channels via ⋯. Drag titles to swap cards. Lock the layout beside the workspace tabs. Check the command and device before enabling output."),
     ("terminal", "串口终端与 CSV", "Serial terminal and CSV",
      "底部终端显示 RX、TX 和 AI TX，可切换文本或十六进制。发送前可选择行尾和转义。录制 CSV 会逐帧写盘，结束录制后完成文件。历史恢复和缓冲导出适用于已经采到的数据。",
      "The terminal labels RX, TX and AI TX and supports text and hex. Set line endings or escapes before sending. CSV recording streams frames to disk and finalizes when stopped. Restore and export captured samples from history."),
@@ -1639,8 +1743,8 @@ GUIDE = (
      "底部 AI 活动可查看读取区间、命令参数、结果和分析摘要，也能复制 JSON。分析包含时间范围时，点「定位波形」查看对应区间并添加异常标记。",
      "AI activity shows read ranges, commands and analysis. Use Locate waveform to jump to a reported interval and mark anomalies."),
     ("can", "CAN 分析", "CAN analysis",
-     "在 INFINICAN 刷新设备、选择适配器并开始分析。串口可同时接收。点击带 ▿ 的列名组合筛选，导出 CSV 可选当前筛选或全部缓存（最近 10 万帧）。总线负载页显示最近 60 秒估算值。点选帧暂停查看，后台继续接收。ID 聚合页可加载 JSON 解码插件，双击返回对应报文。",
-     "Refresh devices in INFINICAN, select the adapter and start capture. Serial capture continues. Filter via ▿ headers and export filtered or buffered frames (last 100,000). Bus load shows 60 seconds of estimates."),
+     "在 INFINICAN 刷新设备、选择适配器并开始分析。串口可同时接收。点击带箭头的列名组合筛选，漏斗表示已筛选，导出 CSV 可选当前筛选或全部缓存（最近 10 万帧）。总线负载页显示最近 60 秒估算值。点选帧暂停查看，后台继续接收。ID 聚合页可加载 JSON 解码插件，双击返回对应报文。",
+     "Refresh devices in INFINICAN, select the adapter and start capture. Serial capture continues. Filter via header arrows (funnel when active) and export filtered or buffered frames (last 100,000). Bus load shows 60 seconds of estimates."),
     ("settings", "使用说明与重看引导", "Help and replaying this guide",
      "在左侧插件中选择主题。左下角设置可调整语言、刷新率、吸附和快捷键。点左下角「?」打开使用说明，再点窗口底部「重新体验新手引导」。端口不可用时检查占用，崩溃后可在程序目录找 infinilog_crash.log。",
      "Use Plugins for themes and Settings for language, refresh, snap and shortcuts. Help reopens this guide. Check port ownership if unavailable. Look for infinilog_crash.log beside the executable after a crash."),
@@ -1653,7 +1757,7 @@ SHORTCUTS = (
     ("snap", "吸附波形", "Snap to waveform", "Alt+S"),
     ("crosshair", "十字光标", "Crosshair", ""),
     ("readout", "末端读数", "End readout", ""),
-    ("fit_btn", "自适应 Y 轴", "Fit Y axis", ""),
+    ("fit_btn", "仅适配一次 Y 轴", "Fit Y once", ""),
     ("pause_btn", "冻结或恢复画面", "Freeze or resume plots", ""),
     ("follow_all", "全部跟随最新", "Follow latest in all plots", ""),
 )
@@ -1668,7 +1772,7 @@ MARKER_MODIFIERS = (
 HELP_TOPICS = GUIDE + (
     ("layout","分屏、交换与撤销","Split, swap and undo",
      "将组件拖到图卡边缘，预览区域表示新卡的位置。拖动已有图卡左上角把手到另一张卡中央可交换位置，拖到边缘重新分屏。双击页签可改名，拖动页签可排序。锁只固定当前页布局，其他页仍可编辑。误操作后先解锁，在工作区工具的布局预设里撤销。恢复默认布局会跳过锁定页。",
-     "Drop at an edge to split or drag a grip to the center to swap. Double-click tabs to rename and drag to reorder. Unlock the page before undoing a layout change in Layouts. Reset skips locked pages."),
+     "Drop at an edge to split or drag a title to the center to swap. Double-click tabs to rename and drag to reorder. Unlock the page before undoing a layout change in Layouts. Reset skips locked pages."),
     ("imu","姿态与加速度","Attitude and acceleration",
      "点击组件右上角三个点绑定输入，按通道序号匹配。姿态可选 wxyz、xyzw、欧拉角或六轴融合。欧拉角依次为横滚、俯仰、航向。融合依次绑定 Ax、Ay、Az、Gx、Gy、Gz，角速率单位要与设备一致。六轴航向会漂移。加速度去重力需要额外的 wxyz 四元数，已去重力的数据请关闭该选项。左键旋转、中键平移、滚轮缩放、双击恢复取景。姿态归零只改变显示参考系。勾选「二维 XY 方向及轨迹」查看投影方向及最近 60 次更新的端点轨迹，并非位置轨迹。",
      "Use the three dots to bind by channel index. Select wxyz, xyzw, roll/pitch/yaw or fusion with Ax Ay Az Gx Gy Gz. Check gyro units. Yaw may drift. Gravity removal requires wxyz and raw acceleration. Left drag rotates, middle drag pans, wheel zooms and double-click resets the camera. Zero changes the reference orientation."),
@@ -1912,6 +2016,10 @@ class WorkbenchGuide(QtWidgets.QWidget):
 
 
 class SettingsDialog(QtWidgets.QDialog):
+    def open_projects(self):
+        self.reject()
+        QtCore.QTimer.singleShot(0, self.main, self.main._choose_project)
+
     def __init__(self, main, parent=None, section_name=""):
         super().__init__(parent or main)
         self.main = main
@@ -1939,6 +2047,10 @@ class SettingsDialog(QtWidgets.QDialog):
             return QtWidgets.QFormLayout(page)
 
         form = section(tr("界面"))
+        self.projects = QtWidgets.QPushButton(tr("打开或新建工程…", "Open or create project…"))
+        self.projects.setToolTip(tr("关闭设置并选择工程，未应用的修改将取消", "Discard unapplied changes and choose a project"))
+        self.projects.clicked.connect(self.open_projects)
+        form.addRow(tr("工程", "Projects"), self.projects)
         self.language_combo = QtWidgets.QComboBox()
         self.language_combo.addItem("简体中文", "zh")
         self.language_combo.addItem("English", "en")
@@ -2250,6 +2362,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.read_api: Optional[SampleReadServer] = None
         self.plot_snapshots = {}
 
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_AlwaysShowToolTips)
         self.config_path = config_path or CONFIG_PATH
         if os.path.abspath(self.config_path) == os.path.abspath(CONFIG_PATH):
             self.history_path = HISTORY_PATH
@@ -2257,7 +2370,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             stem = os.path.splitext(os.path.basename(self.config_path))[0]
             old_path = os.path.join(_HERE, f"{stem}_history.npz")
             adjacent = str(Path(self.config_path).with_name(f"{stem}_history.npz"))
-            self.history_path = next((base for base in (adjacent,old_path)
+            self.history_path = next((base for base in ((adjacent,) if stem == "project" else (adjacent,old_path))
                                       if any(os.path.isfile(base + suffix) for suffix in ("",".recovery.npz",".bak.npz"))),adjacent)
         self._config_error = ""
         self._config_source_version = SCHEMA_VERSION
@@ -2276,6 +2389,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
 
         self.language = "en" if self.cfg.get("language") == "en" else "zh"
         set_language(self.language)
+        from app.ui.dialogs import install
+        install(QtWidgets.QApplication.instance(), ICON_PATH)
         self.setWindowTitle(tr("INFINILOG — 高性能串口示波器"))
         self.ui_zoom = self.cfg.get("ui_zoom", 100)
         if not isinstance(self.ui_zoom, int) or not 85 <= self.ui_zoom <= 140:
@@ -2450,12 +2565,16 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         header = QtWidgets.QHBoxLayout()
         header.setContentsMargins(4, 0, 2, 0)
         header.setSpacing(2)
+        self.project_btn = ActivityButton("projects", tr("工程", "Projects"))
+        self._update_project_name()
+        self.project_btn.clicked.connect(self._choose_project)
         self.settings_btn = ActivityButton("settings", tr("设置"))
         self.settings_btn.clicked.connect(self._show_settings)
         self.help_btn = ActivityButton("help", tr("使用说明"))
         self.help_btn.clicked.connect(self._show_help)
-        self.record_btn = QtWidgets.QPushButton(tr("开始录制 CSV"))
-        self.record_btn.setToolTip(tr("录制收到的波形帧，结束后自动生成 CSV 文件"))
+        self.record_btn = QtWidgets.QPushButton(tr("○  录制 CSV…", "○  Record CSV…"))
+        self.record_btn.setObjectName("captureAction")
+        self.record_btn.setToolTip(tr("先选保存位置，确认后开始录制。第一列为时间（秒），其余为通道名。", "Choose a path to start. Time (s) first, then named channels."))
         self.record_btn.clicked.connect(self._toggle_recording)
         self.workbench_tabs = ModeTabs()
         self.workbench_tabs.setMinimumHeight(34)
@@ -2492,6 +2611,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         files.addAction(tr("导出完整配置…", "Export complete settings…"), self._export_settings)
         tools_menu.addAction(tr("性能诊断", "Performance"), self._diagnostics)
         tools_btn.setMenu(tools_menu)
+        tools_btn.setToolTip(tr("工作区工具", "Workspace tools"))
         self.tools_btn = tools_btn
         layouts.addAction(tr("撤销布局操作","Undo layout change"),self._undo_layout)
         files.addAction(tr("导出 1.3 波形模板","Export 1.3 plots"),self._legacy_template)
@@ -2597,7 +2717,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.workbench_tabs.currentChanged.connect(lambda index: tools_btn.setVisible(index == 0))
         self.bottom_tabs.currentChanged.connect(lambda index: self._update_ai_preview() if index == 1 else self._update_raw_view())
         rail.addStretch()
-        for button in (self.settings_btn, self.help_btn):
+        for button in (self.project_btn, self.settings_btn, self.help_btn):
             rail.addWidget(button)
         main_split.addWidget(self.bottom_tabs)
         main_split.setStretchFactor(0, 3)
@@ -2670,7 +2790,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.port_combo.activated.connect(self._remember_selected_port)
         self.port_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.port_combo.setMinimumContentsLength(8)
-        self.refresh_btn = QtWidgets.QPushButton("↻")
+        self.refresh_btn = QtWidgets.QPushButton()
+        self.refresh_btn.setAccessibleName(tr("刷新串口列表"))
+        self.refresh_btn.setIcon(plot_action_icon("refresh"))
         self.refresh_btn.setFixedWidth(30)
         self.refresh_btn.setToolTip(tr("刷新串口列表"))
         self.refresh_btn.clicked.connect(self._refresh_ports)
@@ -2715,7 +2837,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self._lamp_last_rx = None
         btn_row.addWidget(self.connection_lamp)
         btn_row.addWidget(self.connect_btn, 1)
-        btn_row.addWidget(self.demo_btn, 1)
+        self.demo_btn.setObjectName("demoLink")
+        self.demo_btn.setFlat(True)
+        self.demo_btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Fixed)
         f1.addRow(btn_row)
         v.addWidget(g1)
 
@@ -2843,6 +2967,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 policy.setVerticalPolicy(QtWidgets.QSizePolicy.Policy.Fixed)
                 widget.setSizePolicy(policy)
         v.addStretch(1)
+        v.addWidget(self.demo_btn, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
         return panel
 
     @property
@@ -2878,7 +3003,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.workspace_tabs.setStyleSheet(
             "QTabWidget::pane { border: 0; background: transparent; }"
             "QTabBar { border: 0; background: transparent; }"
-            "QTabWidget#workspaceTabs QTabBar::tab { padding: 2px 10px; margin-top: 0; }"
+            "QTabWidget#workspaceTabs QTabBar::tab { padding: 6px 10px; margin-top: 0; }"
         )
         self.workspace_tabs.setTabsClosable(False)
         self.workspace_tabs.setMovable(True)
@@ -2891,16 +3016,19 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.workspace_tabs.currentChanged.connect(self._switch_workspace)
         self.workspace_tabs.tabBarDoubleClicked.connect(self._rename_workspace)
         self.ws_add_btn = QtWidgets.QToolButton()
-        self.ws_add_btn.setText("+")
+        self.ws_add_btn.setIcon(plot_action_icon("add"))
         self.ws_add_btn.setObjectName("topIcon")
         self.ws_add_btn.setToolTip(tr("新建工作区"))
         self.ws_add_btn.setFixedSize(26, 26)
         self.ws_add_btn.clicked.connect(self._add_workspace)
         corner = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(corner)
-        row.setContentsMargins(0,0,0,0)
+        row.setContentsMargins(3,3,4,5)
+        row.setSpacing(6)
         self.lock_btn = Symbol("lock",tr("锁定布局","Lock layout"),self._lock_workspace)
         for button in (self.tools_btn,self.lock_btn,self.ws_add_btn):
+            button.setStyleSheet("QToolButton { min-height: 0; padding: 0 5px; }")
+            button.setFixedHeight(26)
             row.addWidget(button)
         self.workspace_tabs.setCornerWidget(corner, QtCore.Qt.Corner.TopRightCorner)
         v.addWidget(self.workspace_tabs, 1)
@@ -3450,7 +3578,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         pos = QtGui.QCursor.pos()
         target = next((panel for panel in panels if panel.rect().contains(panel.mapFromGlobal(pos))), None)
         if target is not None or panels:
-            getattr(target or panels[0], action).click()
+            control = getattr(target or panels[0], action)
+            if isinstance(control, QtGui.QAction):
+                control.trigger()
+            else:
+                control.click()
 
     def eventFilter(self, watched, event):
         if event.type() in (QtCore.QEvent.Type.Show, QtCore.QEvent.Type.Resize) and watched.property("comboPopup"):
@@ -4584,6 +4716,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             host.setProperty("surface", surface)
             host.setProperty("dots", edge)
             host.update()
+        self.refresh_btn.setIcon(plot_action_icon("refresh", "#405675" if light else "#b7c5da"))
         for button in self.findChildren(ActivityButton):
             button.setProperty("accent", accent)
             button.setProperty("iconInk", "#405675" if light else "#b7c5da")
@@ -4650,6 +4783,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                     QListWidget::item {{ border-radius: {radius}px; padding: {pad}px; }}
                     QListWidget::item:selected {{ background: {edge}; border-left: 3px solid {accent}; }}
                 """
+            from app.ui.dialogs import dialog_style
+            stylesheet += dialog_style(self.active_skin)
             self.setStyleSheet(stylesheet.replace("@title", QtGui.QColor(surface).darker(108 if light else 150).name()).replace("@headerInk", "#354563" if light else "#c5cee0").replace("#202c3c", QtGui.QColor(surface).lighter(115).name()).replace("@selectedInk","#101925" if QtGui.QColor(accent).lightness()>145 else "white").replace("#779FDF", accent).replace("@surface", surface).replace("@edge", edge))
         for combo in self.findChildren(QtWidgets.QComboBox):
             if not combo.property("styledOptions"):
@@ -4665,6 +4800,23 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         for panel in self._all_panels():
             panel.apply_theme(theme)
         self.can_panel.apply_skin(SKINS[theme])
+        accent, surface, edge, bg = SKINS[theme]
+        ink = "#111827" if QtGui.QColor(accent).lightness() > 145 else "#ffffff"
+        self.demo_btn.setStyleSheet(f"""
+            QPushButton#demoLink {{ background:transparent; border:none; padding:3px 7px; font-size:9pt; }}
+            QPushButton#demoLink:hover {{ color:{accent}; text-decoration:underline; }}
+        """)
+        self.record_btn.setStyleSheet(f"""
+            QPushButton#captureAction {{ border-radius:12px; border:1px solid {edge}; padding:4px 12px; }}
+            QPushButton#captureAction:hover {{ border-color:{accent}; }}
+            QPushButton#captureAction[recording="true"] {{ background:{accent}; color:{ink}; font-weight:600; }}
+            QPushButton#captureAction:pressed {{ padding-top:5px; padding-bottom:3px; }}
+        """)
+        self.connect_btn.setStyleSheet(f"""
+            QPushButton#primary {{ border-radius:9px; background:{accent}; color:{ink}; padding:6px; }}
+            QPushButton#primary:hover {{ border:2px solid {edge}; }}
+            QPushButton#primary:disabled {{ background:{surface}; color:{edge}; }}
+        """)
 
     # -------------------------------------------------------------- sources
     def _refresh_ports(self) -> None:
@@ -5318,12 +5470,17 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
 
     def _update_csv_button(self) -> None:
         job = self.csv_job
+        active = job is not None and job.snapshot is None and not job.stopping.is_set()
+        if self.record_btn.property("recording") != active:
+            self.record_btn.setProperty("recording", active)
+            self.record_btn.style().unpolish(self.record_btn)
+            self.record_btn.style().polish(self.record_btn)
         if job is not None:
             recording = job.snapshot is None and not job.stopping.is_set()
-            self.record_btn.setText(tr("结束录制并导出") if recording else tr("正在导出 CSV…"))
+            self.record_btn.setText(tr("■  停止并保存", "■  Stop & save") if recording else tr("正在导出 CSV…"))
             self.record_btn.setEnabled(recording)
         else:
-            self.record_btn.setText(tr("开始录制 CSV"))
+            self.record_btn.setText(tr("○  录制 CSV…", "○  Record CSV…"))
             w = self.worker
             self.record_btn.setEnabled(w is not None and not (
                 isinstance(w, SerialWorker) and isinstance(w.parser, RawParser)
@@ -5343,12 +5500,12 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         w = self.worker
         if w is None:
             return
-        path = self._csv_path(tr("选择录制结束后保存的 CSV 文件"))
+        path = self._csv_path(tr("选择 CSV 路径 · 确认后开始录制", "Choose CSV destination to start recording"))
         if path and w is self.worker and self.csv_job is None:
             self._begin_csv(path, w)
 
     def _begin_csv(self, path, w):
-        job = CsvExport(path, tuple(self.channel_names), recovery_dir=Path(self.config_path).parent / ".recordings")
+        job = CsvExport(path, tuple(self.channel_names), compact=True, recovery_dir=Path(self.config_path).parent / ".recordings")
         self.csv_job = job
         job.start()
         w.recorder = job
@@ -5396,6 +5553,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if job is None:
             return
         if job.is_alive():
+            if job.snapshot is None and not job.stopping.is_set() and getattr(self, "_csv_tick", 0) < time.monotonic():
+                self._csv_tick = time.monotonic() + .5
+                self.record_btn.setText(tr("■  停止并保存 · {:,} 帧", "■  Stop & save · {:,} frames").format(job.rows))
             if job.warning and job.warning != getattr(self, "_csv_warning", ""):
                 self.statusBar().showMessage(job.warning, 15000)
             self._csv_warning = job.warning
@@ -5481,6 +5641,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self._drawn_plots = len(panels)
         for panel in panels:
             panel._update_bar_controls(self.channel_visible)
+            panel._live_edge = last_ts
             bounds = (last_ts - history, last_ts)
             if panel.follow.isChecked():
                 t1 = last_ts
@@ -5571,6 +5732,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             else:
                 state, bright, label = "waiting", int(now * 2) % 2 == 0, tr("尚未收到新数据", "Waiting for data")
         self.connection_lamp.show_state(state, bright, label)
+        if hasattr(self, "quick_connect"):
+            action = (tr("停止演示") if self.is_demo else tr("断开")) if worker else tr("连接")
+            self.quick_connect.show_state(state, bright, label, action)
 
     def _collect_terminal_tx(self, worker):
         if isinstance(worker, SerialWorker):
@@ -5838,6 +6002,22 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             return
         self._pending_settings_restart = True
         QtWidgets.QApplication.instance().exit(23)
+
+    def _update_project_name(self):
+        from app.ui.projects import project_name
+        self.project_btn.setToolTip(tr("打开或新建工程", "Open or create project")+" · "+project_name(self.config_path, CONFIG_PATH))
+
+    def _choose_project(self):
+        from app.ui.projects import choose
+        if self.worker or self.can_panel.opened or self.csv_job or self.update_task:
+            QtWidgets.QMessageBox.information(self, "INFINILOG", tr("请先停止采集并等待导出或更新完成", "Stop capture and wait for exports or updates first"))
+            return
+        if self._save_now():
+            selected = choose(CONFIG_PATH, self.config_path, self, SKINS, ICON_PATH)
+            self._update_project_name()
+            if selected and selected != self.config_path:
+                self._next_project = selected
+                QtWidgets.QApplication.exit(23)
 
     def _save_now(self) -> bool:
         if getattr(self, "_pending_settings_restart", False):
@@ -6229,6 +6409,8 @@ def main() -> int:
 
     pg.setConfigOptions(antialias=False, foreground="#cfd8dc", background="#0b1016")
     app = QtWidgets.QApplication(sys.argv)
+    from app.ui.dialogs import install
+    install(app, ICON_PATH)
     app.setStyle("Fusion")
     app.setFont(QtGui.QFont("Microsoft YaHei UI", 9))
 
@@ -6252,6 +6434,11 @@ def main() -> int:
     except OSError:
         fault_stream = None
 
+    if not (args.config or args.port or args.demo or args.screenshot):
+        from app.ui.projects import choose
+        args.config = choose(CONFIG_PATH, skins=SKINS, icon=ICON_PATH)
+        if not args.config:
+            return 0
     win = MainWindow(config_path=args.config)
     if not args.screenshot:
         index = Path(win.config_path).parent / ".recordings"
@@ -6308,8 +6495,8 @@ def main() -> int:
 
     try:
         result = app.exec()
-        while result == 23 and getattr(win, "_pending_settings_restart", False):
-            config_path = win.config_path
+        while result == 23 and (getattr(win, "_pending_settings_restart", False) or hasattr(win, "_next_project")):
+            config_path = getattr(win, "_next_project", win.config_path)
             win._begin_close()
             app.aboutToQuit.disconnect(win._begin_close)
             win.close()

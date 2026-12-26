@@ -347,6 +347,33 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(self.w.theme, "user-example")
             dialog.reject()
 
+    def test_logo_serial_control(self):
+        from PySide6 import QtCore, QtTest
+        w = self.w
+        w.show()
+        fixture.WindowTests.app.processEvents()
+        icon = w.quick_connect
+        self.assertEqual(w._title_hit(icon.mapTo(w,icon.rect().center())), 1)
+        before = w.workbench_tabs.geometry()
+        renders = []
+        for state in ("off","opening","waiting","receiving"):
+            icon.show_state(state, True, state, "toggle")
+            renders.append(icon.grab().toImage())
+            self.assertIn(state, icon.accessibleName())
+        self.assertTrue(all(x != y for i,x in enumerate(renders) for y in renders[i+1:]))
+        self.assertEqual(before, w.workbench_tabs.geometry())
+        with patch.object(w.connect_btn, "click") as click:
+            QtTest.QTest.mouseClick(icon, QtCore.Qt.MouseButton.LeftButton)
+            w.center_pages.setCurrentWidget(w.can_panel)
+            QtTest.QTest.mouseClick(icon, QtCore.Qt.MouseButton.LeftButton)
+            self.assertEqual(click.call_count, 2)
+        w.resize(1500,850)
+        fixture.WindowTests.app.processEvents()
+        header = w.can_panel.table.horizontalHeader()
+        clean = header.grab().toImage()
+        w.can_panel.set_filter(2, False)
+        self.assertNotEqual(clean, header.grab().toImage())
+
     def test_title_controls(self):
         from PySide6 import QtCore, QtTest
         from app.ui.titlebar import Symbol

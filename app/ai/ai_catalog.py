@@ -39,7 +39,7 @@ def schema(api):
         paths[path] = {"post": {"operationId": path[1:], "requestBody": {"required": True,
             "content": {"application/json": {"schema": body}}},
             "responses": {"202": {"description": "Queued; poll result URL"}, "403": {"description": "Grant required"}}}}
-    return {"openapi": "3.1.0", "info": {"title": "INFINILOG", "version": "1.5.0"},
+    return {"openapi": "3.1.0", "info": {"title": "INFINILOG", "version": "1.5.2"},
             "servers": [{"url": api.url.removesuffix("/samples")}], "paths": paths,
             "components": {"securitySchemes": {"session": {"type": "http", "scheme": "bearer"}}},
             "security": [{"session": []}]}

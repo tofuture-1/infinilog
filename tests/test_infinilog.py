@@ -163,8 +163,8 @@ class WindowTests(unittest.TestCase):
         QtTest.QTest.keyClick(slider, QtCore.Qt.Key.Key_Right)
         np.testing.assert_allclose(panel.plot.viewRange()[0], [26.0, 51.0])
         self.assertFalse(panel.follow.isChecked())
-        right = slider._pixel(slider.selection[1])
-        middle = QtCore.QPoint(round(right), slider.height() // 2)
+        center = slider._pixel(sum(slider.selection)/2)
+        middle = QtCore.QPoint(round(center), slider.height() // 2)
         QtTest.QTest.mousePress(slider, QtCore.Qt.MouseButton.LeftButton, pos=middle)
         moved = middle + QtCore.QPoint(12, 0)
         event = QtGui.QMouseEvent(
@@ -177,6 +177,21 @@ class WindowTests(unittest.TestCase):
         start, end = panel.plot.viewRange()[0]
         self.assertGreater(start, 26)
         self.assertAlmostEqual(end - start, 25)
+
+    def test_auto_and_compact_span(self):
+        window = self.window
+        panel = window.panels[0]
+        for seconds in (15.354331, 0.000053, 0.003123):
+            panel.time_scale.setValue(seconds)
+            panel.time_scale.grab()
+            self.assertAlmostEqual(panel.time_scale.value(), seconds, places=6)
+        panel.auto_y.setChecked(False)
+        window._plot_shortcut("auto_y")
+        self.assertTrue(panel.auto_y.isChecked())
+        panel.bars.setOpts(height=[4,-2], x=[0,1], width=0.5)
+        panel.bars.show()
+        window._plot_shortcut("fit_btn")
+        self.assertFalse(panel.auto_y.isChecked())
 
     def test_fixed_history_scale_and_independent_zoom(self):
         window = self.window
@@ -428,8 +443,10 @@ class WindowTests(unittest.TestCase):
         self.assertLess(panel.time_scale.geometry().right(), panel.bar_center.geometry().left())
         self.assertLess(panel.bar_center.geometry().right(), panel.time_slider.geometry().left())
         self.assertEqual(panel.max_btn.toolTip(), "全屏")
-        for button in (panel.fit_btn, panel.new_btn, panel.max_btn, panel.close_btn):
-            self.assertEqual(button.size(), panel.fit_btn.size())
+        self.assertEqual(panel.auto_y.text(), "AUTO")
+        self.assertIn(panel.fit_btn, panel.auto_y.actions())
+        for button in (panel.new_btn, panel.max_btn, panel.close_btn):
+            self.assertEqual(button.size(), panel.new_btn.size())
             self.assertEqual(button.iconSize(), QtCore.QSize(16, 16))
             self.assertFalse(button.icon().isNull())
 
@@ -518,7 +535,7 @@ class WindowTests(unittest.TestCase):
             with recording.open(encoding="utf-8-sig", newline="") as file:
                 rows = list(csv.reader(file))
             self.assertGreater(len(rows), 20)
-            self.assertEqual(len(rows[0]), 33)
+            self.assertEqual(rows[0], ["time_s", *window.channel_names[:18]])
             self.assertTrue(all(len(row) == len(rows[0]) for row in rows))
         finally:
             window._stop_source()

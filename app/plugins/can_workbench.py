@@ -5,6 +5,10 @@ from app.ui.localization import tr
 
 def contributions():
     return {
+        ":motor-dm": dict(id=":motor-dm", kind="analysis", version="1.0.0", bundled=True,
+            name=tr("达妙电机调试", "DM motor"), description=tr("MIT 反馈、量程与温度曲线", "MIT readings, ranges and temperature trends")),
+        ":motor-dji": dict(id=":motor-dji", kind="analysis", version="1.0.0", bundled=True,
+            name=tr("DJI 电机调试", "DJI motor"), description=tr("转子反馈与 C 板调参模板", "Rotor telemetry and C-board tuning templates")),
         ":can": dict(id=":can", kind="workbench", version="1.0.0", bundled=True,
                      name=tr("CAN 工作台", "CAN workbench"),
                      description=tr("帧列表、筛选、ID 聚合与导出。停用时保留本次会话数据。", "Frames, filters, ID summary and export. Session data survives deactivation.")),
@@ -55,5 +59,17 @@ class CanWorkbench:
                 panel.timer.stop()
         panel.set_adapter(enabled and main.extension_active(":dm-can"))
         panel.enable_load_chart(enabled and main.extension_active(":can-load"))
+        from app.plugins.motor_tools import MotorPage
+        for key, title in ((":motor-dm", tr("达妙电机", "DM motor")), (":motor-dji", tr("DJI 电机", "DJI motor"))):
+            active = enabled and main.extension_active(key)
+            if active and key not in panel.motor_pages:
+                page = MotorPage(main, panel, key == ":motor-dm")
+                panel.motor_pages[key] = page
+                panel.pages.addTab(page, title)
+            elif not active and key in panel.motor_pages:
+                page = panel.motor_pages.pop(key)
+                page.timer.stop()
+                panel.pages.removeTab(panel.pages.indexOf(page))
+                page.deleteLater()
         if not enabled or not panel.adapter:
             panel._refresh()

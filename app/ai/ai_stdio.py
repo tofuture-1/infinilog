@@ -58,7 +58,7 @@ def handle(method, params):
         supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
         wanted = params.get("protocolVersion")
         return {"protocolVersion": wanted if wanted in supported else supported[-1],
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "infinilog", "version": "1.5.0"}}
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "infinilog", "version": "1.5.2"}}
     if method == "ping":
         return {}
     if method == "tools/list":

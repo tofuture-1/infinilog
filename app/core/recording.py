@@ -74,11 +74,14 @@ def recover_recordings(index):
 class CsvExport(threading.Thread):
     """连续录制和历史选区共用后台写盘与文件收尾逻辑。"""
 
-    def __init__(self, path, names, snapshot=None, *, recovery_dir=None):
+    def __init__(self, path, names, snapshot=None, *, recovery_dir=None, compact=False):
         super().__init__()
         self.recovery_dir = recovery_dir
         self.path = path
         self.names = names
+        self.compact = compact
+        self.width = 0 if compact else len(names)
+        self.initial_width = self.width
         self.snapshot = snapshot
         self.pending = queue.Queue(maxsize=8192)
         self._pending_rows = 0
@@ -146,7 +149,8 @@ class CsvExport(threading.Thread):
                         raise OSError("Recording already active")
                     marker.write_text(file.name, encoding="utf8")
                 writer = csv.writer(file)
-                writer.writerow(["time_s", *self.names])
+                if not self.compact:
+                    writer.writerow(["time_s", *self.names])
                 synced_at = time.monotonic()
 
                 def sync_partial(force=False):
@@ -175,9 +179,14 @@ class CsvExport(threading.Thread):
                         for t, frame in records:
                             self._write_row(writer, t, frame)
                         sync_partial()
+                if self.compact and not self.rows:
+                    writer.writerow(["time_s", *self.names])
                 sync_partial(force=True)
             if not self.error:
-                os.replace(self.partial_path, self.path)
+                if self.width > self.initial_width:
+                    self._widen()
+                else:
+                    os.replace(self.partial_path, self.path)
                 self.partial_path = ""
         except Exception as exc:
             self.error = str(exc)
@@ -190,7 +199,34 @@ class CsvExport(threading.Thread):
                 finally:
                     lock.unlock()
 
+    def _widen(self):
+        # Only variable-width streams need a second pass. Preserve the
+        # recoverable original until the replacement has succeeded.
+        with tempfile.NamedTemporaryFile(dir=Path(self.path).parent, mode="w",
+                                         encoding="utf-8-sig", newline="", delete=False) as dest:
+            tmp = Path(dest.name)
+        try:
+            with open(self.partial_path, encoding="utf-8-sig", newline="") as src, tmp.open(
+                    "w", encoding="utf-8-sig", newline="") as dest:
+                reader = csv.reader(src)
+                next(reader)
+                writer = csv.writer(dest)
+                writer.writerow(["time_s", *self.names[:self.width]])
+                for row in reader:
+                    writer.writerow(row + [""] * (1 + self.width - len(row)))
+                dest.flush()
+                os.fsync(dest.fileno())
+            os.replace(tmp, self.path)
+            Path(self.partial_path).unlink()
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def _write_row(self, writer, t, frame):
+        if self.compact:
+            self.width = max(self.width, len(frame))
+            if not self.rows:
+                self.initial_width = self.width
+                writer.writerow(["time_s", *self.names[:self.width]])
         values = [str(value) if math.isfinite(value) else "" for value in frame]
-        writer.writerow([t, *values, *([""] * (len(self.names) - len(values)))])
+        writer.writerow([t, *values, *([""] * (self.width - len(values)))])
         self.rows += 1
