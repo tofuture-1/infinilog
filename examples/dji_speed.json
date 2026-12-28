@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "signals": [
+    {"id":513,"name":"M3508 RPM","start":16,"bits":16,"endian":"big","signed":true,"unit":"rpm"}
+  ]
+}

@@ -15,7 +15,11 @@ GET /tools describes grants. POST /control with JSON {"tool":"get_state","args":
 Poll GET /command-result?id=<id> until done, cancelled or failed. A queued ticket is not success.
 Inspect current templates before replacing. Ask before device changes. Only use POST /send
 with group and name from GET /commands under separate user authorization. Do not retry
-a timed-out send. Use publish_analysis to show findings and verify via get_state.
+a timed-out send. Inspect get_state before set_plot. Plot indices and serial channel
+indices in set_plot are zero based. Supplying sources replaces the list. Omit it to preserve
+bindings. Use measure_plot for statistics, export_plot to save a snapshot and check
+get_state for completion. Inspect data quality before interpreting gaps.
+Use publish_analysis to show findings and verify via get_state.
 """ + json.dumps(tools, ensure_ascii=False, indent=2)
 
 
@@ -39,7 +43,7 @@ def schema(api):
         paths[path] = {"post": {"operationId": path[1:], "requestBody": {"required": True,
             "content": {"application/json": {"schema": body}}},
             "responses": {"202": {"description": "Queued; poll result URL"}, "403": {"description": "Grant required"}}}}
-    return {"openapi": "3.1.0", "info": {"title": "INFINILOG", "version": "1.5.2"},
+    return {"openapi": "3.1.0", "info": {"title": "INFINILOG", "version": "1.5.3"},
             "servers": [{"url": api.url.removesuffix("/samples")}], "paths": paths,
             "components": {"securitySchemes": {"session": {"type": "http", "scheme": "bearer"}}},
             "security": [{"session": []}]}

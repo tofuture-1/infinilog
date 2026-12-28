@@ -4,6 +4,11 @@
 .piptmp/
 __pycache__/
 *.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.env
+.env.local
 
 # user configuration
 .local/
@@ -19,6 +24,10 @@ screenshot_win.png
 no_data.png
 
 # diagnostics / scratch
+/.coverage
+/.coverage.*
+/htmlcov/
+/crash-*.dmp
 infinilog_crash.log
 crop_readout.png
 history_test.json
@@ -47,6 +56,8 @@ dist/
 # local settings migrations
 *.json.v1.bak
 *.json.v2.bak
+*.json.bak
+*.json.damaged-*
 *.pre-import-*.json
 
 .recordings/

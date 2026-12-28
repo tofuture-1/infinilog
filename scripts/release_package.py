@@ -44,6 +44,7 @@ def main():
                 portable / "INFINILOG.exe", portable / "README.md", portable / "demo_config.json",
                 portable / "docs/ROADMAP.md", portable / "docs/RELEASING.md", portable / "docs/MANUAL.md",
                 portable / "docs/images/can-summary.png", portable / "examples/dm_feedback.json",
+                portable / "examples/dji_speed.json",
             )
             runtime = portable / "_internal"
             if not (runtime / "version.txt").is_file():

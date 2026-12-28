@@ -63,7 +63,11 @@ class SampleReadServer:
                         "clear_previous": "true required to start with retained frames"},
         "start_demo": {},
         "add_component": {"kind": "get_state.component_kinds, e.g. plot|value|imu|accel|button|slider|meter:speed-dial", "side": "left|right|top|bottom"},
-        "set_plot": {"index": "zero-based plot in active workspace", "auto_y": "boolean", "follow": "boolean",
+        "measure_plot": {"index":"plot index", "range_s":"optional [start,end], defaults to selection or visible range"},
+        "export_plot": {"index":"plot index", "range_s":"optional [start,end], exports named samples into project AI-recordings"},
+        "set_plot": {"channels":"optional replacement list of zero-based serial channel indexes",
+                     "sources":"optional replacement list: {kind:math,a:0,b:1,scale:1,offset:0,unit:rad} or {kind:dm,motor:1,rx:0,field:0,limits:[12.566,20,120]} or {kind:dji,model:0,motor:1,field:6} or {kind:signal,signal:object from get_state.signals}",
+                     "index": "zero-based plot in active workspace", "auto_y": "boolean", "follow": "boolean",
                      "readout": "boolean", "crosshair": "boolean", "range_s": "[start, end] disables follow"},
         "refresh_ports": {},
         "disconnect": {},
@@ -279,6 +283,7 @@ class SampleReadServer:
                 grant, ticket, reader, tool, args = self.control_queue.get_nowait()
             except Empty:
                 return
+            started = time.perf_counter()
             report = {"id": ticket, "tool": tool, "args": args, "status": "cancelled"}
             if grant is self.control_grant:
                 try:
@@ -288,6 +293,7 @@ class SampleReadServer:
                     report.update(status="failed", error=str(exc))
                 else:
                     report.update(status="done", result=result)
+            report["elapsed_ms"] = round(1000*(time.perf_counter()-started),2)
             with self.event_lock:
                 self.command_results[ticket] = report
                 if len(self.command_results) > 64:

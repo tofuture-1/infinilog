@@ -1,12 +1,18 @@
-# INFINILOG 1.5.2
+# INFINILOG 1.5.3
 
-首次进入选「默认工程」即可继续用原配置。需要不同设备布局时，在左侧栏设置上方点「工程 → 复制工程」，新工程从空白采集历史开始。
+启动页右上角可直接切换中文和英文。首次进入选「默认工程」即可继续用原配置。选中后按 F2 或右键重命名。需要不同设备布局时，在左侧栏设置上方点「工程 → 复制工程」，新工程从空白采集历史开始。
 
 Windows 串口示波器与达妙 USB2CANFD 工作台。一个窗口同时接收串口与 CAN，既可以对照波形和报文，也可以让本机 AI 客户端读取同一批数据。
 
 [GitHub 下载](https://github.com/tofuture-1/infinilog/releases/latest) · [Gitee 下载](https://gitee.com/ChaosAndAbyss/infinilog-chaos/releases/latest) · [图文手册](docs/MANUAL.md) · [构建与发版](docs/RELEASING.md)
 
 [1.5 → 2.0 路线与验收](docs/ROADMAP.md) · [AI 与插件使用说明](docs/MANUAL.md)
+
+## 把设定值和反馈放在同一张图里
+
+1. 在「插件」启用 CAN 和需要的电机插件。开始接收后，在 INFINICAN 核对反馈 ID、型号和量程，选中读数后用「加入波形」选择目标图卡。
+2. 在 INFINILOG 中将串口设定值拖入同一张图。自定义 CAN 信号也能从右侧拖入。可用 [M3508 转速示例](examples/dji_speed.json) 读取标准帧 0x201 的带符号转速。
+3. 右键波形打开「双游标与选区统计」，拖动区间，查看平均值、峰峰值与 RMS。用「导出多源 CSV」保存各通道的原始时间点。开启设备时间列或固定采样率后会自动补偿串口与 CAN 的时钟漂移。「质量」可查看补偿量。这种对齐适合观察趋势，不能用于测量总线延迟。
 
 ## 电机反馈
 

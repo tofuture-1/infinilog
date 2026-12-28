@@ -12,12 +12,9 @@ from PySide6 import QtCore, QtWidgets as W
 from app.ui.decimal_axis import DecimalAxis
 from app.ui.localization import tr
 
-REDUCTIONS = (3591/187, 36., 1.)
-DM_ACTIONS = (0xFC, 0xFD, 0xFE, 0xFB)
-
-
-def output_delta(previous, current, ratio):
-    return ((current-previous+4096) % 8192-4096)*360/(8192*ratio)
+from app.plugins.motor_protocol import (
+    DM_ACTIONS, DM_RANGES, FAULTS, REDUCTIONS, dji_output, feedback, output_delta,
+)
 
 
 def dm_packet(mode, action, ident, params, limits):
@@ -104,28 +101,6 @@ class FramePreview(W.QDialog):
         self.adjustSize()
 
 
-def feedback(row, dm, motor, limits):
-    if (row.get("anomaly") or row["extended"] or row["remote"] or row["fd"]
-            or row["direction"]):
-        return
-    b = bytes.fromhex(row["data"])
-    if len(b) != 8:
-        return
-    if not dm:
-        angle = int.from_bytes(b[:2], "big")
-        if angle >= 8192:
-            return
-        return (angle * 360 / 8192, int.from_bytes(b[2:4], "big", signed=True),
-                int.from_bytes(b[4:6], "big", signed=True), b[6], angle)
-    if b[0] & 15 != motor:
-        return
-    p = int.from_bytes(b[1:3], "big")
-    v = b[3] * 16 + (b[4] >> 4)
-    t = (b[4] & 15) * 256 + b[5]
-    return ((2*p/65535-1)*limits[0], (2*v/4095-1)*limits[1],
-            (2*t/4095-1)*limits[2], b[6], b[7], b[0] >> 4)
-
-
 class MotorPage(W.QScrollArea):
     def __init__(self, main, panel, dm):
         super().__init__()
@@ -140,7 +115,8 @@ class MotorPage(W.QScrollArea):
         head = W.QHBoxLayout()
         layout.addLayout(head)
         self.model = W.QComboBox()
-        self.model.addItems(["DM6248", tr("自定义量程", "Custom ranges")] if dm else
+        self.model.addItems([tr("DM6248 · 旧版","DM6248 · legacy"), tr("自定义量程", "Custom ranges"),
+                             tr("J4310 · 示例","J4310 · example"), tr("J6248P · 示例","J6248P · example")] if dm else
                             ["M3508 · C620", "M2006 · C610", "GM6020"])
         head.addWidget(self.model)
         self.motor = W.QSpinBox()
@@ -155,6 +131,7 @@ class MotorPage(W.QScrollArea):
         self.address.setReadOnly(not dm)
         head.addWidget(self.address)
         self.state = W.QLabel()
+        self.state.setWordWrap(True)
         head.addWidget(self.state, 1)
         self.export = W.QPushButton(tr("趋势 CSV…", "Trend CSV…"))
         self.export.clicked.connect(self.save_trend)
@@ -212,6 +189,7 @@ class MotorPage(W.QScrollArea):
             grid.addWidget(btn, i//3, i%3, 1, 3 if i == 6 else 1)
             self.cards.append(btn)
         self.graph = pg.PlotWidget(axisItems={k: DecimalAxis(k) for k in ("left","bottom")})
+        self.graph.getPlotItem().hideButtons()
         self.graph.setMinimumSize(300, 165)
         self.graph.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Ignored)
         self.graph.showGrid(x=True, y=True, alpha=.2)
@@ -237,6 +215,47 @@ class MotorPage(W.QScrollArea):
             names = W.QPushButton(tr("C 板八通道命名","C-board labels"))
             names.clicked.connect(self.rename)
             tools.addWidget(names)
+        options = W.QHBoxLayout()
+        layout.addLayout(options)
+        attach = W.QPushButton(tr("加入波形…","Add to plot…"))
+        from app.ui.scope_tools import add_motor
+        attach.clicked.connect(lambda: add_motor(self))
+        options.addWidget(attach)
+        if dm:
+            detect = W.QPushButton(tr("查找反馈 ID…","Find feedback IDs…"))
+            def candidates():
+                found = sorted({(row["id"],int(row["data"][:2],16)&15)
+                                for row in islice(reversed(panel.session.frames),2000)
+                                if not row.get("anomaly") and not row["extended"] and not row["fd"]
+                                and not row["direction"] and not row["remote"] and row["length"]==8})
+                if not found:
+                    W.QMessageBox.information(self,"CAN",tr("暂无候选帧","No candidate frames"))
+                    return
+                names = [f"RX 0x{rx:X}  ·  ID {n}" for rx,n in found]
+                choice,ok = W.QInputDialog.getItem(self,"CAN",tr("仅按帧格式推测，请核对设备","Candidates only. Verify device."),names,0,False)
+                if ok:
+                    rx,n = found[names.index(choice)]
+                    self.address.setValue(rx)
+                    self.motor.setValue(n)
+            detect.clicked.connect(candidates)
+            options.addWidget(detect)
+        else:
+            self.ratio = W.QDoubleSpinBox()
+            self.ratio.setRange(.001,100000)
+            self.ratio.setDecimals(8)
+            self.ratio.setPrefix(tr("减速比 ","Ratio "))
+            self.ratio.setValue(REDUCTIONS[self.model.currentIndex()])
+            self.reverse = W.QCheckBox(tr("输出反向","Reverse output"))
+            prefs = main.cfg.get("dji_output")
+            if isinstance(prefs,list) and len(prefs)==2 and type(prefs[0]) in (int,float):
+                self.ratio.setValue(prefs[0])
+                self.reverse.setChecked(prefs[1] is True)
+            self.ratio.valueChanged.connect(self.configure)
+            self.reverse.toggled.connect(self.configure)
+            zero = W.QPushButton(tr("角度归零","Zero angle"))
+            zero.clicked.connect(self.zero_angle)
+            for widget in (self.ratio,self.reverse,zero):
+                options.addWidget(widget)
         self.points = deque(maxlen=2000)
         self.select(1)
         for field in self.fields:
@@ -279,17 +298,32 @@ class MotorPage(W.QScrollArea):
                 or file.write(data) != len(data) or not file.commit()):
             W.QMessageBox.warning(self,"CSV",file.errorString())
 
+    def zero_angle(self):
+        if self.points:
+            origin = self.points[-1][1][-1]
+            self.points = deque(((t,(*v[:-1],v[-1]-origin)) for t,v in self.points),maxlen=2000)
+            self.readings[-1].setText("0.000")
+            self.draw()
+
     def configure(self):
         if self.dm:
-            for spin, default in zip(self.limits, (12.566,20,120)):
-                spin.setEnabled(bool(self.model.currentIndex()))
-                if not spin.isEnabled():
-                    spin.setValue(default)
+            preset = DM_RANGES[self.model.currentIndex()]
+            for i, spin in enumerate(self.limits):
+                spin.setEnabled(preset is None)
+                if preset:
+                    with QtCore.QSignalBlocker(spin):
+                        spin.setValue(preset[i])
+            self.hint.setText(tr("量程示例仅供对照。请按实机读回的 PMAX、VMAX、TMAX 设置。位置不展开，多电机可分别加入波形。",
+                                 "Example ranges only. Match drive PMAX, VMAX and TMAX. Position is not unwrapped."))
         else:
             gm = self.model.currentIndex() == 2
             self.motor.setMaximum(7 if gm else 8)
             self.address.setValue((0x204 if gm else 0x200)+self.motor.value())
-            ratio = ("3591/187","36","1")[self.model.currentIndex()]
+            if self.sender() is self.model:
+                with QtCore.QSignalBlocker(self.ratio):
+                    self.ratio.setValue(REDUCTIONS[self.model.currentIndex()])
+            ratio = f"{self.ratio.value():.8g}"
+            self.main.cfg["dji_output"] = [self.ratio.value(), self.reverse.isChecked()]
             self.hint.setText(tr("减速比 {}:1 · 单圈角与转速为转子值。相对输出角从首帧累积，要求相邻反馈转动小于半圈，断流后重新计零。M2006 无温度。",
                                  "Ratio {}:1 · Relative output starts at zero. Requires <½ rotor turn per frame. Gaps reset zero. M2006 has no temperature.").format(ratio))
         self.main.cfg[self.key] = [self.model.currentIndex(), *[f.value() for f in self.fields[1:]]]
@@ -369,18 +403,13 @@ class MotorPage(W.QScrollArea):
             values = feedback(row, self.dm, self.motor.value(), limits)
             if values is None:
                 continue
-            if not self.dm and self.model.currentIndex()==1:
-                values = (*values[:3], float("nan"), values[4])
             if not self.dm:
-                ratio = REDUCTIONS[self.model.currentIndex()]
-                angle = 0.
-                if self.points:
-                    last, previous = self.points[-1]
-                    if 0 <= row["ts"]-last < 1:
-                        angle = previous[-1] + output_delta(previous[4], values[4], ratio)
-                    else:
-                        self.points.clear()
-                values = (*values, values[1]/ratio, angle)
+                if self.points and row["ts"] < self.points[-1][0]:
+                    continue
+                if self.points and row["ts"] - self.points[-1][0] >= 1:
+                    self.points.clear()
+                ratio = self.ratio.value() * (-1 if self.reverse.isChecked() else 1)
+                values = dji_output(values, self.model.currentIndex(), ratio, self.points[-1][1] if self.points else None)
             self.points.append((row["ts"],values))
             changed = True
         if not self.points:
@@ -388,6 +417,9 @@ class MotorPage(W.QScrollArea):
         t, values = self.points[-1]
         live = self.panel.opened and time.monotonic()-t < 1
         self.state.setText(tr("●  实时","●  Live") if live else tr("○  历史 / 断流","○  Stale"))
+        if self.dm:
+            desc = tr(*FAULTS[values[-1]]) if values[-1] in FAULTS else tr("未知","Unknown")
+            self.state.setText(f"{self.state.text()} · 0x{values[-1]:X} {desc}")
         if changed:
             self.export.setEnabled(True)
             for reading, v in zip(self.readings,values):

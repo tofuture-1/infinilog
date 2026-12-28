@@ -94,6 +94,20 @@ class FrameModel(QtCore.QAbstractTableModel):
                        tr("帧格式","Format"),tr("CAN类型","Bus"),"ID",tr("状态","Status"),
                        tr("数据长度","Bytes"),tr("数据内容","Payload")]
 
+    def show_frames(self, rows):
+        # Snapshots reuse immutable frame dictionaries. Only append when the
+        # entire prefix survives filtering, device ordering and ring eviction.
+        n = len(self.rows)
+        if len(rows) >= n and rows[:n] == self.rows:
+            if len(rows) > n:
+                self.beginInsertRows(QtCore.QModelIndex(), n, len(rows) - 1)
+                self.rows = rows
+                self.endInsertRows()
+            return
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
     def rowCount(self,parent=QtCore.QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
 
@@ -120,6 +134,26 @@ class FrameModel(QtCore.QAbstractTableModel):
         if col in FIELDS and col != 7:
             return display_value(col, frame_value(row, FIELDS[col]))
         return row[{0:"seq", 1:"time", 7:"length", 8:"data"}[col]]
+
+
+class FrameDelegate(QtWidgets.QStyledItemDelegate):
+    """Paint the read-only grid without fetching all Qt item roles per cell."""
+    def paint(self, painter, option, index):
+        painter.save()
+        rect = option.rect
+        palette = option.palette
+        state = QtWidgets.QStyle.StateFlag
+        selected = option.state & state.State_Selected
+        if selected:
+            painter.fillRect(rect, palette.highlight())
+        painter.setPen(palette.highlightedText().color() if selected else palette.text().color())
+        text = str(index.data(QtCore.Qt.ItemDataRole.DisplayRole))
+        text = option.fontMetrics.elidedText(text, QtCore.Qt.TextElideMode.ElideRight,
+                                            max(0, rect.width()-6))
+        painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, text)
+        if option.state & state.State_HasFocus:
+            painter.drawRect(rect.adjusted(0, 0, -1, -1))
+        painter.restore()
 
 
 class CanPanel(QtWidgets.QWidget):
@@ -185,6 +219,7 @@ class CanPanel(QtWidgets.QWidget):
         self.table = QtWidgets.QTableView()
         self.model = FrameModel(self.table)
         self.table.setModel(self.model)
+        self.table.setItemDelegate(FrameDelegate(self.table))
         self.table.verticalHeader().hide()
         self.table.setHorizontalHeader(FilterHeader(QtCore.Qt.Orientation.Horizontal,self.table))
         header = self.table.horizontalHeader()
@@ -465,6 +500,7 @@ class CanPanel(QtWidgets.QWidget):
             filters.pop(col, None)
         else:
             filters[col] = value
+        self.model.headerDataChanged.emit(QtCore.Qt.Orientation.Horizontal, 0, len(self.model.labels)-1)
         self.criteria = tuple((FIELDS[c], v) for c, v in filters.items())
         self.filtered.clear()
         if filters:
@@ -620,6 +656,9 @@ class CanPanel(QtWidgets.QWidget):
         for page in self.motor_pages.values():
             page.reset()
         self.filtered.clear()
+        # Hidden tabs skip refresh. Release their retained snapshot on clear.
+        self.model.show_frames(())
+        self.pages.setTabText(0, tr("帧列表", "Frames") + "  0 / 0")
         if self.load_chart is not None:
             self.load_chart.reset_samples()
         self.summary = ()
@@ -667,18 +706,17 @@ class CanPanel(QtWidgets.QWidget):
                                self.total - self.session.anomalies, self.session.anomalies) if self.session.anomalies else "")
                            + (f" · {tr('丢帧', 'Dropped')} {self.dropped}"
                               if self.dropped else ""))
-        if self.freeze.isChecked() or not self.dirty:
+        # Hidden tabs still publish frames, but have no rows to repaint.
+        if self.pages.currentIndex() != 0 or self.freeze.isChecked() or not self.dirty:
             return
         self.dirty = False
         bar = self.table.verticalScrollBar()
         follow = bar.value() >= bar.maximum()-1
         first = self.table.rowAt(0)
         anchor = self.model.rows[first]["seq"] if first >= 0 and self.model.rows else None
-        self.model.beginResetModel()
         rows = tuple(self.filtered) if self.criteria else self.snapshot[1]
-        self.model.rows = self._ordered(rows, self.device_order.isChecked())
+        self.model.show_frames(self._ordered(rows, self.device_order.isChecked()))
         self.pages.setTabText(0, tr("帧列表", "Frames") + f"  {len(self.model.rows):,} / {len(self.frames):,}")
-        self.model.endResetModel()
         if follow:
             self.table.scrollToBottom()
         elif anchor and self.model.rows and self.device_order.isChecked():

@@ -28,6 +28,7 @@ class CanSession:
 
     def clear(self, connected):
         self.snapshot = ({"connected": connected, "total": 0}, (), (), ())
+        self.generation = getattr(self,"generation",0)+1
         self.frames.clear()
         self.ids.clear()
         self.latest_by_id.clear()

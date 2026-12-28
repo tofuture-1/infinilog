@@ -52,6 +52,7 @@ if not defined VERSION goto :fail
   --add-data "%CD%\extensions\midnight.json;extensions" ^
   --add-data "%CD%\app\ai\ai_stdio.py;app/ai" ^
   --add-data "%CD%\examples\dm_feedback.json;examples" ^
+  --add-data "%CD%\examples\dji_speed.json;examples" ^
   --add-data "%CD%\version.txt;." ^
   --add-binary "%CD%\build\release-core\infinilog_core.dll;." ^
   --add-data "%~dp0apply_update.ps1;." ^
@@ -69,7 +70,7 @@ if errorlevel 1 goto :fail
 
 mkdir "build\%PORTABLE_DIR%\INFINILOG\docs\images"
 mkdir "build\%PORTABLE_DIR%\INFINILOG\examples"
-for %%F in (docs\ROADMAP.md docs\MANUAL.md docs\images\can-summary.png examples\dm_feedback.json) do (
+for %%F in (docs\ROADMAP.md docs\MANUAL.md docs\images\can-summary.png examples\dm_feedback.json examples\dji_speed.json) do (
   copy /Y "%%F" "build\%PORTABLE_DIR%\INFINILOG\%%F" >nul
   if errorlevel 1 goto :fail
 )

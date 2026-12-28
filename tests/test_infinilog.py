@@ -386,7 +386,11 @@ class WindowTests(unittest.TestCase):
         self.window.qsettings = QtCore.QSettings(
             str(Path(self.tmp.name) / "window.ini"), QtCore.QSettings.Format.IniFormat,
         )
-        self.addCleanup(self.window.close)
+        def dispose():
+            self.window.close()
+            self.window.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(self.window, QtCore.QEvent.Type.DeferredDelete)
+        self.addCleanup(dispose)
         self.window.show()
         self.app.processEvents()
 

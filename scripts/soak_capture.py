@@ -89,6 +89,8 @@ def run(seconds, directory, mixed=False, ai=False):
     panels = [{"title": f"Scope {i + 1}", "channels": list(range(CHANNELS)), "follow": True}
               for i in range(4)]
     if mixed:
+        panels[0]["sources"] = [dict(kind="dm", rx=0, motor=1, field=0, limits=[12.566,20,120]),
+                                dict(kind="math", a=1, b=2, scale=.1)]
         panels.extend({"type": kind, "bindings": list(range(n))}
                       for kind,n in (("imu",4),("accel",3),("value",1),("slider",1)))
     preferences.write_text(json.dumps({"version": 2, "channel_count": CHANNELS, "save_history": True,
@@ -303,6 +305,12 @@ def run(seconds, directory, mixed=False, ai=False):
             raise RuntimeError("CSV recorder did not finish")
         window.worker = None
         window.csv_job = None
+        if mixed:
+            window.scope.update()
+            motors = list(window.scope.motors.values())
+            received = sum(m.buffer.count + m.wraps for m in motors)
+            if received != (can_total+1)//2 or window.scope.missed:
+                worker_errors.append(f"Motor overlay mismatch: {received}, missed {window.scope.missed}")
         window._save_history()
         window.close()
     check_streams()
@@ -318,7 +326,7 @@ def run(seconds, directory, mixed=False, ai=False):
         update("failed", verification_error=str(exc))
         return 1
     update("passed", sampling_seconds=round(elapsed, 2), verified_frames=verified,
-           csv_bytes=csv_path.stat().st_size, csv_path=csv_path.name)
+           csv_bytes=csv_path.stat().st_size, csv_path=csv_path.name, motor_samples=received if mixed else 0)
     return 0
 
 

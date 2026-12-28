@@ -425,6 +425,7 @@ class SerialWorker(BaseSource):
         if self.clock_channel:
             self.parser.precise_clock = True
         self._device_ms = None
+        self.clock_pair = None
         self.sample_rate = 0 if self.clock_channel else sample_rate
         self._last_frame_t = None
         self._clock_synced = False
@@ -532,6 +533,9 @@ class SerialWorker(BaseSource):
                     times[i] = previous + delta / 1000 if 0 < delta <= 3600000 else max(times[i], previous + 1e-6)
                 self._device_ms = tick if valid else None
                 previous = times[i]
+        if self.sample_rate or self._device_ms is not None:
+            # Publish both times together so the UI does not pair different reads.
+            self.clock_pair = (arrival, float(times[-1]))
         old_channels = self.buffer.channels
         self.frame_channels = int(frames[-1].size)
         if len(frames) > 1 and all(frame.size == self.frame_channels for frame in frames):

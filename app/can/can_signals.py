@@ -9,6 +9,10 @@ def load_decoder(path):
     if len(raw) > 65536:
         raise ValueError("Maximum 64 KiB")
     doc = json.loads(raw.decode("utf-8-sig"))
+    return validate_decoder(doc)
+
+
+def validate_decoder(doc):
     fields = doc.get("signals") if isinstance(doc, dict) else None
     if not isinstance(fields, list) or not 1 <= len(fields) <= 128 or doc.get("version") != 1:
         raise ValueError("Expected version 1 with 1–128 signals")
