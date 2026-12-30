@@ -351,15 +351,23 @@ class Symbol(QtWidgets.QToolButton):
         pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
         if self.kind in ("undo", "redo"):
-            pen.setWidthF(2.2)
-            p.setPen(pen)
+            # Align the shaft with physical pixels even at fractional Windows DPI.
+            dpr = self.devicePixelRatioF()
             if not self.isEnabled():
-                p.setOpacity(.55)
+                p.setOpacity(.62)
+            stroke = max(2, round(2.25 * dpr))
+            pen.setWidthF(stroke / dpr)
+            pen.setJoinStyle(QtCore.Qt.PenJoinStyle.MiterJoin)
+            pen.setCapStyle(QtCore.Qt.PenCapStyle.SquareCap)
+            p.setPen(pen)
+            center = self.height() * dpr / 2
+            offset = round(center - stroke / 2) + stroke / 2 - center
+            p.translate(0, offset / dpr)
             if self.kind == "redo":
                 p.scale(-1, 1)
-            p.drawLine(-8, 0, 8, 0)
-            p.drawLine(-8, 0, -2, -6)
-            p.drawLine(-8, 0, -2, 6)
+            point = QtCore.QPointF
+            p.drawLine(point(-8, 0), point(9, 0))
+            p.drawPolyline(QtGui.QPolygonF([point(-2, -7), point(-9, 0), point(-2, 7)]))
         elif self.kind == "add":
             pen.setColor(QtGui.QColor(self.property("ink") or "#c5cee0"))
             pen.setWidthF(1.6)

@@ -1,4 +1,4 @@
-# INFINILOG 1.5.5
+# INFINILOG 1.5.6
 
 启动页右上角可直接切换中文和英文。首次进入选「默认工程」即可继续用原配置。选中后按 F2 或右键重命名。需要不同设备布局时，在左侧栏设置上方点「工程 → 复制工程」，新工程从空白采集历史开始。
 
@@ -7,6 +7,10 @@ Windows 串口示波器与达妙 USB2CANFD 工作台。一个窗口同时接收�
 [GitHub 下载](https://github.com/tofuture-1/infinilog/releases/latest) · [Gitee 下载](https://gitee.com/ChaosAndAbyss/infinilog-chaos/releases/latest) · [图文手册](docs/MANUAL.md) · [构建与发版](docs/RELEASING.md)
 
 [1.5 → 2.0 路线与验收](docs/ROADMAP.md) · [AI 与插件使用说明](docs/MANUAL.md) · [制作本地仪表插件](examples/build_meter.py)
+
+## 1.5.6 波形显示修复
+
+放大波形时，会参考相邻时间戳识别重复出现的批次间隔。采用固定 10 × 10 虚线网格，左侧显示 Y 轴刻度，优化缩放屏幕上的撤销、重做箭头。
 
 ## 1.5.5 工作区操作
 

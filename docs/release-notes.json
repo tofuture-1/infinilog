@@ -1,4 +1,8 @@
 {
+  "1.5.6": {
+    "zh": ["减少波形放大时周期性批次间隔造成的误断线，保留原始数据。", "波形改为固定 10 × 10 虚线网格，Y 轴保持在左侧，改善撤销、重做箭头在高 DPI 下的清晰度。"],
+    "en": ["Reduce false breaks when zooming into batched samples without changing the source data.", "Use a fixed 10 × 10 grid with Y labels on the left and align undo and redo arrows to physical pixels."]
+  },
   "1.5.5": {
     "zh": [
       "标记和布局支持 Ctrl+Z 和 Ctrl+Y。锁定只限制布局。只有整列吸附命中时，图内悬浮读数才显示该 X 坐标的各通道值。最近一点和自由十字保留独立提示，面板仍显示窗口内最右侧采样。右栏始终显示最新采样。修复波形卡悬停跳动，对齐新增和关闭按钮。",

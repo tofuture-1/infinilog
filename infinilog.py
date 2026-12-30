@@ -73,7 +73,7 @@ try:
     from app.ui.localization import tr, set_language, is_english
     from app.ui.serial_commands import CommandPresets, LINE_ENDINGS, encode_payload, validate_presets
     from app.ai.serial_read_api import CommandGrant, SampleReadServer
-    from app.ui.decimal_axis import DecimalAxis, decimal_text
+    from app.ui.decimal_axis import DecimalAxis, ScopeAxis, decimal_text
     from app.plugins.can_workbench import CanWorkbench
     from app.core.config_migration import SCHEMA_VERSION, read_settings, write_settings
     import app.ui.card_layout as tree
@@ -446,7 +446,8 @@ class ChinesePlotWidget(pg.PlotWidget):
     range_toggle_requested = QtCore.Signal()
 
     def __init__(self, parent=None):
-        axes = {name: DecimalAxis(orientation=name) for name in ("bottom", "left", "top")}
+        axes = {name: ScopeAxis(name) for name in ("bottom", "left")}
+        axes["top"] = DecimalAxis("top")
         super().__init__(parent=parent, axisItems=axes)
         self._grid_on = True
         self.paint_cost = 0.0
@@ -568,7 +569,8 @@ class ChinesePlotWidget(pg.PlotWidget):
 
     def _toggle_grid(self, enabled: bool) -> None:
         self._grid_on = bool(enabled)
-        self.showGrid(x=bool(enabled), y=bool(enabled), alpha=0.18 if enabled else 0.0)
+        self.showGrid(x=bool(enabled), y=bool(enabled), alpha=0.34 if enabled else 0.0)
+        self.getAxis("top").setGrid(False)
 
     def _export_image(self) -> None:
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -782,13 +784,14 @@ class PlotPanel(FrostedCard):
         self.bars.hide()
         self.sample_lookup = None
         self.plot.setMenuEnabled(False)
-        self.plot.showGrid(x=True, y=True, alpha=0.18)
+        self.plot._toggle_grid(True)
         # Passing a custom AxisItem also makes it visible in pyqtgraph.
         # Only bar charts need a second horizontal axis.
         self.plot.hideAxis("top")
         self.plot.setCacheMode(QtWidgets.QGraphicsView.CacheModeFlag.CacheNone)
         self.plot.setLabel("bottom", tr("时间"), units="s")
-        self.plot.setLabel("left", tr("数值"))
+        self.plot.hideAxis("right")
+        self.plot.showAxis("left")
         self.plot.setMouseEnabled(x=True, y=True)
         self.plot.setXRange(0, 10, padding=0)
         self.time_slider = TimeRangeSlider()

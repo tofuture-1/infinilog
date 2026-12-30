@@ -121,3 +121,93 @@ class DecimalAxis(pg.AxisItem):
                 label = label.rstrip("0").rstrip(".")
             labels.append("0" if label == "-0" else label)
         return labels
+
+
+class ScopeAxis(DecimalAxis):
+    """Ten fixed screen divisions. Only the numeric scale follows the view."""
+
+    divisions = 10
+
+    def setTickFont(self, font):
+        super().setTickFont(font)
+        if self.orientation == "left":
+            self.setWidth(QtGui.QFontMetrics(font).horizontalAdvance("-00000.000") + 12)
+
+    def divisions_for_view(self, length):
+        lo, hi = self.range
+        vertical = self.orientation == "left"
+        view = self.linkedView()
+        reverse = (not view.yInverted() if vertical else view.xInverted()) if view else vertical
+        if reverse:
+            lo, hi = hi, lo
+        return [(length * i / self.divisions, lo + (hi - lo) * (i / self.divisions))
+                for i in range(self.divisions + 1)]
+
+    def paint(self, painter, option, widget=None):
+        if self.logMode or self._tickLevels is not None or self._tickSpacing:
+            return super().paint(painter, option, widget)
+        vertical = self.orientation == "left"
+        width, height = self.size().width(), self.size().height()
+        length = height if vertical else width
+        if length < 1:
+            return
+        ticks = self.divisions_for_view(length)
+        painter.save()
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, False)
+            view = self.linkedView()
+            if self.grid and view is not None:
+                rect = self.mapRectFromItem(view, view.boundingRect())
+                pen = QtGui.QPen(self.textPen())
+                color = pen.color()
+                color.setAlpha(round(self.grid * .65))
+                pen.setColor(color)
+                pen.setCosmetic(True)
+                pen.setWidthF(1)
+                pen.setDashPattern([4, 3])
+                painter.setPen(pen)
+                painter.drawLines([QtCore.QLineF(width, at, rect.right(), at) if vertical
+                                   else QtCore.QLineF(at, rect.top(), at, 0) for at, _ in ticks])
+            painter.setPen(self.pen())
+            painter.drawLine(QtCore.QLineF(width if vertical else 0, 0, width, height if vertical else 0))
+            painter.drawLines([QtCore.QLineF(width - 4, at, width, at) if vertical
+                               else QtCore.QLineF(at, 0, at, 5) for at, _ in ticks])
+            if not self.style["showValues"]:
+                return
+            if self.style["tickFont"]:
+                painter.setFont(self.style["tickFont"])
+            painter.setPen(self.textPen())
+            metrics = painter.fontMetrics()
+            step = abs(self.range[1] - self.range[0]) / self.divisions
+            digits = min(15, max(3, 1 - math.floor(math.log10(step)))) if step > 0 else 3
+            stride = next((n for n in (1, 2, 5, 10) if length * n / self.divisions >=
+                           (metrics.height() + 4 if vertical else metrics.horizontalAdvance("-000.000") + 10)), 10)
+            for i in range(0, self.divisions + 1, stride):
+                at, value = ticks[i]
+                text = f"{value:.{digits}f}".rstrip("0").rstrip(".")
+                if text == "-0":
+                    text = "0"
+                if vertical:
+                    x = 2
+                    y = max(0., min(height - metrics.height(), at - metrics.height() / 2))
+                    available = width - x - 7
+                else:
+                    cell = length * stride / self.divisions
+                    available = cell * (.6 if i in (0, self.divisions) else .78) - 2
+                    x = max(0., min(width - available, at - available / 2))
+                    y = 6
+                if available <= 0:
+                    continue
+                painter.save()
+                painter.translate(x, y + metrics.ascent())
+                extent = max(1, metrics.horizontalAdvance(text))
+                scale = min(1., available / extent)
+                if vertical:
+                    painter.translate(available - extent * scale, 0)
+                elif i:
+                    painter.translate((available - extent * scale) * (1 if i == self.divisions else .5), 0)
+                painter.scale(scale, 1)
+                painter.drawText(QtCore.QPointF(0, 0), text)
+                painter.restore()
+        finally:
+            painter.restore()

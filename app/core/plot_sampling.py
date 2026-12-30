@@ -102,6 +102,25 @@ def sparse_edges(buffer, start, end, channels, ts, data):
         limit = max(limit, 3 * float(regular[int(.95 * (regular.size - 1))]))
         if regular[regular.size // 2] < .5 * regular.mean():
             limit = max(limit, 3 * float(regular[-1]))
+    # A zoomed view may contain just one boundary between regular batches.
+    # Only widen the threshold when several comparable intervals recur nearby.
+    if intervals.size < 512 and hasattr(buffer, "nearby_timestamps"):
+        edges = [intervals.max(initial=0)]
+        if ts is None:
+            edges.append(right[0] - left[0])
+        else:
+            if left:
+                edges.append(ts[0] - left[0])
+            if right:
+                edges.append(right[0] - ts[-1])
+        if max(edges) > limit:
+            context = np.diff(buffer.nearby_timestamps(start + (end - start) / 2))
+            longer = context[context > limit]
+            if longer.size >= 4:
+                typical = float(np.median(longer))
+                similar = longer[(longer >= .75 * typical) & (longer <= 1.25 * typical)]
+                if similar.size >= 4:
+                    limit = max(limit, 1.5 * typical)
     if ts is None:
         if right[0] - left[0] > limit:
             return None, None

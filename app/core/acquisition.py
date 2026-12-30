@@ -288,6 +288,23 @@ class ChannelBuffer:
             i = self.next_index - 1
             return float(self.ts[i]), self.data[:, i].copy()
 
+    def nearby_timestamps(self, x, count=512):
+        """Bounded chronological copy around x, including a possible ring wrap."""
+        with self.lock:
+            n = min(self.count, count)
+            if not n:
+                return np.empty(0)
+            first = (self.next_index - self.count) % self.capacity
+            split = min(self.count, self.capacity - first)
+            index = int(self.ts[first:first + split].searchsorted(x))
+            if index == split:
+                index += int(self.ts[:self.count - split].searchsorted(x))
+            offset = max(0, min(index - n // 2, self.count - n))
+            lo = (first + offset) % self.capacity
+            if lo + n <= self.capacity:
+                return self.ts[lo:lo + n].copy()
+            return np.concatenate((self.ts[lo:], self.ts[:lo + n - self.capacity]))
+
     def nearest_sample(self, x, start, end):
         with self.lock:
             if not self.count:
