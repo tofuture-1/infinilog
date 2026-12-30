@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+import zlib
 
 from PySide6 import QtWidgets as W, QtCore, QtGui
 import pyqtgraph as pg
@@ -28,6 +29,23 @@ def label(spec):
     return name
 
 
+def source_color(main, spec):
+    name = source_label(spec)
+    value = getattr(main, "cfg", {}).get("source_colors", {}).get(name)
+    if value and QtGui.QColor.isValidColor(value):
+        return value
+    # Keep related rows distinct and use the same palette for plot and sidebar.
+    if spec.get("kind") == "signal":
+        index = zlib.crc32(name.encode("utf-8"))
+    else:
+        group = name.split(" · ", 1)[0]
+        index = zlib.crc32(group.encode("utf-8")) + int(spec.get("field", 0))
+    colors = getattr(main, "channel_palette", None)
+    if colors:
+        return colors[index % min(18, len(colors))]
+    return "#779FDF"
+
+
 def configure(panel, specs, save=True):
     if not isinstance(specs,list) or len(specs)>12:
         raise ValueError(tr("每幅波形最多 12 个附加通道", "Maximum 12 overlays"))
@@ -38,9 +56,18 @@ def configure(panel, specs, save=True):
             sources.append(s)
     for curve in panel.extra:
         panel.plot.removeItem(curve)
+    for index in list(panel.readout_items):
+        if index < 0:
+            panel.plot.removeItem(panel.readout_items.pop(index))
     panel.sources = sources
-    panel.extra = [panel.plot.plot(pen=pg.mkPen(pg.intColor(i+2, hues=14, values=1, maxValue=225), width=1.6),
-                                  connect="finite") for i in range(len(sources))]
+    panel.extra = []
+    for i, spec in enumerate(sources):
+        color = spec.get("color") or source_color(panel.window(), spec)
+        curve = panel.plot.plot(pen=pg.mkPen(color, width=1.6), connect="finite")
+        curve.setVisible(spec.get("display") != "bar")
+        panel.extra.append(curve)
+    panel._update_bar_controls()
+    panel._bar_render_key = None
     panel.extra_cache = {}
     panel._rebuild_legend()
     panel._update_count()
@@ -50,6 +77,8 @@ def configure(panel, specs, save=True):
 
 def render(main, panel, start, end, budget):
     for s,curve in zip(panel.sources,panel.extra):
+        if s.get("display") == "bar":
+            continue
         m = main.scope.motors.get(key(s)) if s["kind"]!="math" else None
         version = (id(m),m.buffer.next_index,main.scope.clock) if m else main.buffer.latest_ts()
         cache_key = (start,end,budget,version)
@@ -89,29 +118,102 @@ def add_motor(page):
             W.QMessageBox.warning(page,"INFINILOG",str(exc))
 
 
-def edit(main,panel):
+def math_value(spec, values):
+    a, b = spec["a"], spec["b"]
+    if values is None or max(a, b) >= len(values):
+        return math.nan
+    return (float(values[a]) - (float(values[b]) if b >= 0 else 0.)) * spec["scale"] + spec["offset"]
+
+
+class MathSourceForm(W.QWidget):
+    """Preview from one sample, independent of the history size."""
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        grid = W.QGridLayout(self)
+        self.name = W.QLineEdit()
+        self.name.setMaxLength(32)
+        self.name.setPlaceholderText(tr("留空使用公式", "Use formula when blank"))
+        self.unit = W.QLineEdit()
+        self.unit.setMaxLength(12)
+        self.a, self.b = W.QComboBox(), W.QComboBox()
+        names = main.channel_names[:main.channel_count]
+        self.a.addItems(names)
+        self.b.addItems([tr("不相减", "None"), *names])
+        self.scale, self.offset = W.QDoubleSpinBox(), W.QDoubleSpinBox()
+        for spin, limit in ((self.scale, 1e6), (self.offset, 1e9)):
+            spin.setDecimals(6)
+            spin.setRange(-limit, limit)
+        self.scale.setValue(1)
+        self.display = W.QComboBox()
+        self.display.addItems([tr("曲线", "Line"), tr("柱形", "Bar")])
+        self.color = W.QPushButton()
+        self.color.clicked.connect(self.choose_color)
+        self._manual_color = False
+        self.a.currentIndexChanged.connect(self._default_color)
+        self._default_color(self.a.currentIndex())
+        fields = [(tr("名称", "Name"), self.name), (tr("单位", "Unit"), self.unit),
+                  (tr("输入 A", "Input A"), self.a), (tr("减去 B", "Subtract B"), self.b),
+                  (tr("系数", "Scale"), self.scale), (tr("偏移", "Offset"), self.offset),
+                  (tr("显示", "Display"), self.display), (tr("颜色", "Color"), self.color)]
+        for i, (text, widget) in enumerate(fields):
+            row, col = divmod(i, 2)
+            grid.addWidget(W.QLabel(text), row, 2*col)
+            grid.addWidget(widget, row, 2*col+1)
+            widget.setMinimumWidth(80)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        self.preview = W.QLabel()
+        self.preview.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.preview.setWordWrap(True)
+        grid.addWidget(self.preview, 4, 0, 1, 4)
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(200)
+        self.refresh()
+
+    def _default_color(self, index):
+        if not self._manual_color:
+            palette = getattr(self.main, "channel_palette", ())
+            self.set_color(palette[index] if 0 <= index < len(palette) else "#779FDF", manual=False)
+
+    def set_color(self, value, manual=True):
+        self._manual_color = manual
+        self.color.setText(value)
+        swatch = QtGui.QPixmap(14, 14)
+        swatch.fill(QtGui.QColor(value))
+        self.color.setIcon(QtGui.QIcon(swatch))
+
+    def choose_color(self):
+        value = self.main.pick_channel_color(self.color.text(), self)
+        if value.isValid():
+            self.set_color(value.name())
+
+    def spec(self):
+        return dict(kind="math", name=self.name.text(), a=self.a.currentIndex(),
+                    b=self.b.currentIndex()-1, scale=self.scale.value(), offset=self.offset.value(),
+                    unit=self.unit.text(), color=self.color.text(),
+                    display="bar" if self.display.currentIndex() else "line")
+
+    def refresh(self):
+        spec = self.spec()
+        _, values = self.main.data_bus.read("latest")
+        value = math_value(spec, values)
+        result = f"{value:.6f}".rstrip("0").rstrip(".") if math.isfinite(value) else "—"
+        self.preview.setText(tr("最新值", "Latest") + f"   {result} {spec['unit']}    ·    "
+                             + tr("(A − B) × 系数 + 偏移", "(A − B) × scale + offset"))
+
+
+def edit(main, panel):
     dialog = W.QDialog(main)
-    dialog.setWindowTitle(tr("附加通道 · ","Overlays · ")+panel.title())
+    dialog.setWindowTitle(tr("数据源 · ", "Data sources · ") + panel.title())
     layout = W.QVBoxLayout(dialog)
     tabs = W.QTabWidget()
+    dialog.resize(620, 430)
     layout.addWidget(tabs)
-    math_page = W.QWidget()
-    form = W.QFormLayout(math_page)
-    a,b = W.QComboBox(),W.QComboBox()
-    a.addItems(main.channel_names[:main.channel_count])
-    b.addItems(["0", *main.channel_names[:main.channel_count]])
-    scale,offset = W.QDoubleSpinBox(),W.QDoubleSpinBox()
-    unit = W.QLineEdit()
-    unit.setMaxLength(12)
-    for spin in (scale,offset):
-        spin.setDecimals(6)
-        spin.setRange(-1e6,1e6)
-    scale.setValue(1)
-    for name,widget in zip(("A","B",tr("系数","Scale"),tr("偏移","Offset"),tr("单位","Unit")),(a,b,scale,offset,unit)):
-        form.addRow(name,widget)
-    tabs.addTab(math_page,tr("计算通道","Math"))
-    options = [lambda: dict(kind="math",a=a.currentIndex(),b=b.currentIndex()-1,
-                            scale=scale.value(),offset=offset.value(),unit=unit.text())]
+    math_page = MathSourceForm(main)
+    tabs.addTab(math_page, tr("计算通道", "Math"))
+    options = [math_page.spec]
     for page in main.can_panel.motor_pages.values():
         box = W.QListWidget()
         box.addItems(page.names)
@@ -125,13 +227,24 @@ def edit(main,panel):
         fields.setCurrentRow(0)
         tabs.addTab(fields,tr("CAN 信号","CAN signals"))
         options.append(lambda:dict(kind="signal",signal=signals[fields.currentRow()]))
-    hint = W.QLabel(tr("计算式 (A − B) × 系数 + 偏移。电机参数取自 INFINICAN，添加后独立保存。",
-                       "Formula (A − B) × scale + offset. Motor parameters are copied from INFINICAN."))
+    hint = W.QLabel(tr("先点添加，再应用到图卡。移除仅影响本图卡，原始数据保持不变。",
+                       "Add fields, then apply. Removing a field only affects this plot."))
     hint.setWordWrap(True)
     layout.addWidget(hint)
     specs = list(panel.sources)
     items = W.QListWidget()
-    items.addItems([label(s) for s in specs])
+    items.setMinimumHeight(70)
+    def list_item(source):
+        item = W.QListWidgetItem(label(source))
+        if source.get("color"):
+            item.setForeground(QtGui.QColor(source["color"]))
+        if source["kind"] == "math":
+            mode = tr("柱形", "Bar") if source.get("display") == "bar" else tr("曲线", "Line")
+            item.setText(f"{mode}   ·   {item.text()}")
+        return item
+
+    for source in specs:
+        items.addItem(list_item(source))
     layout.addWidget(items)
     row = W.QHBoxLayout()
     layout.addLayout(row)
@@ -139,9 +252,17 @@ def edit(main,panel):
     def append():
         try:
             spec = normalized(options[tabs.currentIndex()]())
-            if spec not in specs and len(specs)<12:
-                specs.append(spec)
-                items.addItem(label(spec))
+            if spec in specs:
+                items.setCurrentRow(specs.index(spec))
+                hint.setText(tr("该数据源已在列表中。", "This source is already in the list."))
+                return
+            if len(specs) >= 12:
+                hint.setText(tr("每张图卡最多添加 12 个数据源。", "Maximum 12 sources per plot."))
+                return
+            specs.append(spec)
+            items.addItem(list_item(spec))
+            items.setCurrentRow(len(specs)-1)
+            hint.setText(tr("点击应用保存到当前图卡。", "Apply to save to this plot."))
         except ValueError as exc:
             W.QMessageBox.warning(dialog,"INFINILOG",str(exc))
 
@@ -157,7 +278,9 @@ def edit(main,panel):
         btn.clicked.connect(fn)
         row.addWidget(btn)
     if dialog.exec():
-        configure(panel,specs)
+        configure(panel, specs)
+    math_page.timer.stop()
+    dialog.deleteLater()
 
 
 def limits(panel):
@@ -263,7 +386,7 @@ def export(main,panel,path=None,span=None):
 
 
 def menu(main,panel,root):
-    root.addAction(tr("电机与计算通道…","Motor and math channels…"),lambda: edit(main,panel))
+    root.addAction(tr("数据源", "Data sources"),lambda: edit(main,panel))
     root.addAction(tr("双游标与选区统计","Cursors and statistics"),lambda: measure(main,panel))
     def run_export():
         try:
@@ -283,36 +406,124 @@ def menu(main,panel,root):
 SOURCE_MIME = "application/x-infinilog-source"
 
 
+class SourceLabelDelegate(W.QStyledItemDelegate):
+    """Selection is painted once across the row, not around individual cells."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        state = W.QStyle.StateFlag
+        option.state &= ~(state.State_Selected | state.State_HasFocus | state.State_MouseOver)
+
+
 class SourceTree(W.QTreeWidget):
     """A local drag carries a validated source spec, never serialized device handles."""
     def __init__(self, main):
         super().__init__()
         self.main = main
         self.setHeaderHidden(True)
+        self.setItemDelegate(SourceLabelDelegate(self))
         self.setColumnCount(2)
         self.header().setStretchLastSection(False)
         self.header().setSectionResizeMode(0,W.QHeaderView.ResizeMode.Stretch)
         self.header().setSectionResizeMode(1,W.QHeaderView.ResizeMode.ResizeToContents)
         self.setMinimumHeight(56)
-        self.setMaximumHeight(210)
-        self.itemCollapsed.connect(self.fit_rows)
-        self.itemExpanded.connect(self.fit_rows)
+        self.setSizePolicy(W.QSizePolicy.Policy.Expanding, W.QSizePolicy.Policy.Expanding)
         self.setIndentation(14)
+        self.setIconSize(QtCore.QSize(11, 11))
         self.setDragEnabled(True)
         self.setUniformRowHeights(True)
         self.setToolTip(tr("展开后拖入波形。已绑定的电机在切换 ID 后仍可查看。",
                            "Expand to drag onto a plot. Bound motors remain available when ID changes."))
         self.rows = []
         self.signature = None
+        self.query = ""
+        self.saved_groups = main.cfg.get("source_expansion", {})
+        if not isinstance(self.saved_groups, dict):
+            self.saved_groups = {}
+        self.setAnimated(True)
+        self.itemExpanded.connect(self._remember)
+        self.itemCollapsed.connect(self._remember)
+        self.itemDoubleClicked.connect(self.choose_color)
         self.setVisible(False)
 
-    def fit_rows(self,*args):
-        rows = self.topLevelItemCount()
-        for i in range(self.topLevelItemCount()):
-            group = self.topLevelItem(i)
-            if group.isExpanded():
-                rows += group.childCount()
-        self.setMaximumHeight(max(56,min(210,rows*(self.fontMetrics().height()+6)+10)))
+    def drawRow(self, painter, option, index):
+        state = W.QStyle.StateFlag
+        selected = self.selectionModel().isSelected(index)
+        hover = option.state & state.State_MouseOver
+        if selected or hover:
+            painter.save()
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            tint = QtGui.QColor(self.property("rowAccent") or "#779FDF")
+            base = QtGui.QColor(self.property("rowBase") or "#111925")
+            weight = .22 if selected else .1
+            tint = QtGui.QColor.fromRgbF(*(
+                a * weight + b * (1 - weight)
+                for a, b in zip(tint.getRgbF()[:3], base.getRgbF()[:3])
+            ))
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(tint)
+            painter.drawRoundedRect(option.rect.adjusted(1, 1, -1, -1), 5, 5)
+            painter.restore()
+        clean = W.QStyleOptionViewItem(option)
+        clean.state &= ~(state.State_HasFocus | state.State_Selected | state.State_MouseOver)
+        super().drawRow(painter, clean, index)
+
+    def groups(self):
+        return [self.topLevelItem(i) for i in range(self.topLevelItemCount())]
+
+    def expansion(self):
+        return self.saved_groups.copy()
+
+    def _remember(self, item):
+        if not self.query and item.parent() is None:
+            self.saved_groups[item.text(0)] = item.isExpanded()
+            self.main._schedule_save()
+
+    def toggle_groups(self):
+        collapse = any(g.isExpanded() and not g.isHidden() for g in self.groups())
+        self.collapseAll() if collapse else self.expandAll()
+
+    def filter_rows(self, text):
+        self.query = text.strip().casefold()
+        with QtCore.QSignalBlocker(self):
+            for group in self.groups():
+                matched = self.query in group.text(0).casefold()
+                shown = False
+                for j in range(group.childCount()):
+                    row = group.child(j)
+                    visible = matched or self.query in row.text(0).casefold()
+                    row.setHidden(not visible)
+                    shown |= visible
+                group.setHidden(not shown)
+                group.setExpanded(True if self.query else self.saved_groups.get(group.text(0), True))
+
+    def style_row(self, item, color):
+        item.setForeground(0, color)
+        chip = QtGui.QPixmap(11, 11)
+        chip.fill(color)
+        item.setIcon(0, QtGui.QIcon(chip))
+        font = self.font()
+        font.setWeight(QtGui.QFont.Weight.DemiBold)
+        item.setFont(0, font)
+        item.setFont(1, self.font())
+
+    def choose_color(self, item, column):
+        if not item.parent() or column:
+            return
+        spec = item.data(0, QtCore.Qt.ItemDataRole.UserRole)
+        color = self.main.pick_channel_color(item.foreground(0).color().name(), self)
+        if not color.isValid():
+            return
+        name = source_label(spec)
+        self.main.cfg.setdefault("source_colors", {})[name] = color.name()
+        self.style_row(item, color)
+        for panel in self.main._all_panels():
+            for j, (src, curve) in enumerate(zip(panel.sources, panel.extra)):
+                if source_label(src) == name:
+                    curve.setPen(pg.mkPen(color, width=1.6))
+                    if -1-j in panel.readout_items:
+                        panel.readout_items[-1-j].setColor(color)
+        self.main._schedule_save()
 
     def startDrag(self, actions):
         item = self.currentItem()
@@ -341,12 +552,12 @@ class SourceTree(W.QTreeWidget):
                 active[key(spec)] = spec
         signature = tuple(active)
         if signature != self.signature:
-            expanded = {self.topLevelItem(i).text(0) for i in range(self.topLevelItemCount())
-                        if self.topLevelItem(i).isExpanded()}
+            expanded = {name for name, value in self.saved_groups.items() if value}
             self.clear()
             self.rows.clear()
             self.signature = signature
             self.setVisible(bool(active))
+            self.main.empty_sources.setVisible(not active)
             signals = {}
             for k,spec in active.items():
                 if spec["kind"] == "signal":
@@ -367,7 +578,16 @@ class SourceTree(W.QTreeWidget):
                     child = W.QTreeWidgetItem(group,[title,"—"])
                     child.setData(0,QtCore.Qt.ItemDataRole.UserRole,dict(spec,field=i))
                     self.rows.append((child,k,i))
-            self.fit_rows()
+            font = self.font()
+            font.setBold(True)
+            for group in self.groups():
+                group.setFont(0, font)
+            self.filter_rows(self.query)
+            for child, _, _ in self.rows:
+                spec = child.data(0, QtCore.Qt.ItemDataRole.UserRole)
+                self.style_row(child, QtGui.QColor(source_color(self.main, spec)))
+                child.setToolTip(0, tr("拖入波形 · 双击换色", "Drag to a plot · Double-click to recolor"))
+                child.setTextAlignment(1, QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         for child,k,i in self.rows:
             if not child.parent().isExpanded():
                 continue

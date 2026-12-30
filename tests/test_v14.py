@@ -197,6 +197,8 @@ class WorkspaceTests(unittest.TestCase):
         d.loader.join(3)
         d._poll()
         d.picker.setCurrentIndex(1)
+        self.assertTrue(d.preview.header.isHidden())
+        self.assertGreaterEqual(d.views.indexOf(d.preview), 0)
         np.testing.assert_allclose(d.preview.view.vector,[0,0,0])
         d.seek(1)
         np.testing.assert_allclose(d.preview.view.vector,[.5,0,0])
@@ -397,7 +399,10 @@ class WorkspaceTests(unittest.TestCase):
                 center = button.mapTo(w, button.rect().center())
                 self.assertEqual(w._title_hit(center), 1)
                 self.assertLessEqual(abs(center.y()-w.title_strip.rect().center().y()), 1)
-            self.assertEqual(w._title_hit(w.title_strip.rect().center()), 2)
+            # The center can now contain a workspace tab or toolbar button.
+            y = w.title_strip.rect().center().y()
+            self.assertTrue(any(w._title_hit(QtCore.QPoint(x,y)) == 2
+                                for x in range(8,w.width()-8)))
             for expected in (True, False):
                 QtTest.QTest.mouseClick(controls["max"], QtCore.Qt.MouseButton.LeftButton)
                 QtTest.QTest.qWait(30)

@@ -1,0 +1,12 @@
+{
+  "manifest": {
+    "api": 1,
+    "kind": "component",
+    "id": "example-percent",
+    "version": "1.0.0",
+    "name": "百分比仪表",
+    "description": "显示 0 到 100 的数值，保留一位小数。",
+    "sha256": "6fea4cb78d73b93a9afab6679a727633b3b89fede75a720d4e3dce0c24ae4838"
+  },
+  "data": "{\"style\":\"bar\",\"min\":0,\"max\":100,\"precision\":1,\"unit\":\"%\",\"color\":\"#779FDF\"}"
+}

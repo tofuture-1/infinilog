@@ -137,6 +137,46 @@ class DMCan:
         self.device_hook_recv_callback(self.device, self.callback)
         return info
 
+    def send_once(self, request):
+        ident, ext = request["id"], request["extended"]
+        data = bytes.fromhex(request["data"])
+        if (not self.enabled or type(ext) is not bool or type(ident) is not int
+                or not 0 <= ident <= (0x1fffffff if ext else 0x7ff) or len(data) > 8
+                or not 0 < request["expiry"] - time.monotonic() <= .51):
+            return False
+        send = self.dll.dmcan_device_send_can
+        send.argtypes = [Handle, c.c_uint8, c.c_uint32, c.c_bool, c.c_bool, c.c_bool,
+                         c.c_bool, c.c_uint8, c.POINTER(c.c_uint8)]
+        send.restype = c.c_bool
+        return bool(send(self.device, self.channel, ident, False, ext, False, False,
+                         len(data), (c.c_uint8 * 8)(*data)))
+
+    def dispatch(self, request, stopped):
+        result = {"tx": request["tx"], "ok": False}
+        if stopped.is_set():
+            return result
+        if request.get("pulse") is not True:
+            result["ok"] = self.send_once(request)
+            return result
+        import struct
+        data = bytes.fromhex(request["data"])
+        if len(data) != 8:
+            return result
+        words = struct.unpack(">hhhh", data)
+        if (request["extended"] or request["id"] not in (0x200, 0x1ff, 0x2ff, 0x1fe, 0x2fe)
+                or sum(bool(v) for v in words) != 1 or any(abs(v) > 100 for v in words)
+                or not 0 < request["expiry"] - time.monotonic() <= .16):
+            return result
+        # Keep the return-to-zero independent of the Qt event loop and stdout.
+        result["zero"] = False
+        try:
+            result["ok"] = self.send_once(request)
+            if result["ok"]:
+                stopped.wait(.030)
+        finally:
+            result["zero"] = self.send_once(dict(request, data="00"*8, expiry=time.monotonic()+.25))
+        return result
+
     def close(self):
         disabled = True
         if self.device:
@@ -229,13 +269,23 @@ def run_helper(args):
         publish({"opened": [info.nominal, info.data, info.fd]})
         stopped = threading.Event()
 
+        commands = Queue(maxsize=1)
+
         def read_stop():
-            if sys.stdin is not None:
-                sys.stdin.buffer.readline()
-            else:
-                with _windows_stream(-10, "rb") as pipe:
-                    pipe.readline()
-            stopped.set()
+            try:
+                pipe = sys.stdin.buffer if sys.stdin is not None else _windows_stream(-10, "rb")
+                while True:
+                    line = pipe.readline(512)
+                    if not line or line.strip() == b"stop":
+                        break
+                    try:
+                        request = json.loads(line)
+                        if isinstance(request, dict) and "tx" in request:
+                            commands.put_nowait(request)
+                    except (ValueError, Full):
+                        continue
+            finally:
+                stopped.set()
 
         threading.Thread(target=read_stop, daemon=True).start()
         closed = False
@@ -243,6 +293,13 @@ def run_helper(args):
             if not closed and stopped.is_set():
                 disabled = adapter.close()
                 closed = True
+            if not closed and not commands.empty():
+                request = commands.get_nowait()
+                try:
+                    response = adapter.dispatch(request, stopped)
+                except (OSError, AttributeError, KeyError, ValueError, TypeError):
+                    response = {"tx": request["tx"], "ok": False}
+                publish(response)
             try:
                 first = adapter.frames.get_nowait() if closed else adapter.frames.get(timeout=0.1)
             except Empty:

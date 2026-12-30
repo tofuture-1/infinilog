@@ -1,0 +1,28 @@
+{
+  "1.5.5": {
+    "zh": [
+      "标记和布局支持 Ctrl+Z 和 Ctrl+Y。锁定只限制布局。只有整列吸附命中时，图内悬浮读数才显示该 X 坐标的各通道值。最近一点和自由十字保留独立提示，面板仍显示窗口内最右侧采样。右栏始终显示最新采样。修复波形卡悬停跳动，对齐新增和关闭按钮。",
+      "工作台独立显示连接状态。版本菜单位于工程名旁，FPS 跟随右栏左缘。工程名和图标共用点击区。",
+      "CAN 报文详情移到右栏，底部支持手动单帧发送。电机插件支持参数与反馈查看，硬件操作未经上电验证。",
+      "新增总线分析快照和 AI 只读异常证据。统一通道配色，精简侧栏按钮。",
+      "左上角统一显示连接光效。侧栏开合增加过渡，终端增加发送格式面板和工程发送历史。",
+      "连接区随工作台切换，ID 聚合改名为按 ID 统计，电机曲线集中在波形工作区查看。",
+      "工作区标签紧接工作台。悬停标签可关闭页面，点击加号创建新页面。",
+      "锁定、工作区工具、页面列表和侧栏开关会随工作区边界移动。冻结画面和清空数据已移到工作区工具。",
+      "缩放时保留两端线段，读数仅取窗口内的采样。用中键拖动读数，Ctrl + 左键添加标记，在通道设置里调整透明度和布局。",
+      "在数据源中预览计算结果，设置名称、颜色、单位以及曲线或柱形显示。"
+    ],
+    "en": [
+      "Undo and redo marker and layout edits with Ctrl+Z and Ctrl+Y. Plot controls stay in place on hover.",
+      "Status text keeps its color on the active workbench. Click the project name or icon to switch.",
+      "CAN details appear on the right. Manual single-frame transmission and motor tools have not been tested on powered hardware.",
+      "Added bus snapshots and read-only AI findings, unified channel colors and simplified sidebar buttons.",
+      "A single connection glow, sidebar transitions, terminal format panel and per-project send history.",
+      "The connection panel follows the active workbench. Use By ID for grouped rows and Add to plot for trends in the workspace.",
+      "Hover over a workspace tab to close it. Use the adjacent plus button to add a page.",
+      "Workspace actions follow the edge of the plot area. Freeze and Clear are in Workspace tools.",
+      "Zoom keeps edge segments visible. Readings use in-range samples only. Middle-drag readings. Ctrl+left-click adds a marker.",
+      "Preview calculated values and choose a name, color, unit and line or bar display in Data sources."
+    ]
+  }
+}

@@ -163,9 +163,7 @@ class ReplayDialog(QtWidgets.QDialog):
             self.preview = Component(self.parent(), cfg, None)
             if self.preview.view:
                 self.preview.view.apply_skin(self.parent().active_skin)
-            top = self.preview.layout().itemAt(0).layout()
-            for i in range(top.count()):
-                top.itemAt(i).widget().hide()
+            self.preview.header.hide()
             self.views.addWidget(self.preview, 1)
             self.seek(self.current)
 

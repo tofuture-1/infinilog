@@ -94,7 +94,7 @@ class SampleReadServer:
         self.control_grant = None
         self.allowed_tools = frozenset()
         self.control_queue = Queue(maxsize=16)
-        self.endpoints = ["/context", "/stream", "/samples", "/raw", "/can/status", "/can/frames", "/can/statistics", "/can/summary"]
+        self.endpoints = ["/context", "/stream", "/samples", "/raw", "/can/status", "/can/frames", "/can/statistics", "/can/summary", "/can/analysis"]
         bridge = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -183,7 +183,7 @@ class SampleReadServer:
                             result = bridge.command_results.get(ticket_id)
                         self.respond_json(200 if result else 404, result or {"error": "Unknown or expired command id"})
                         return
-                    if url.path in ("/can/status","/can/frames","/can/statistics","/can/summary"):
+                    if url.path in ("/can/status","/can/frames","/can/statistics","/can/summary","/can/analysis"):
                         payload = bridge.bus.read("can", url.path,parse_qs(url.query,max_num_fields=8))
                         self.respond_json(200,payload)
                         bridge.note_read(SampleRead(self.headers.get("X-Reader","Local client")[:80],payload,time.time()))

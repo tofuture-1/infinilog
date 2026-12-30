@@ -41,10 +41,11 @@ def main():
     try:
         with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as package:
             public_files = (
-                portable / "INFINILOG.exe", portable / "README.md", portable / "demo_config.json",
+                portable / "INFINILOG.exe", portable / "README.md", portable / "UPDATE.md", portable / "demo_config.json",
                 portable / "docs/ROADMAP.md", portable / "docs/RELEASING.md", portable / "docs/MANUAL.md",
                 portable / "docs/images/can-summary.png", portable / "examples/dm_feedback.json",
-                portable / "examples/dji_speed.json",
+                portable / "examples/dji_speed.json", portable / "examples/example-percent.ilog",
+                portable / "examples/build_meter.py",
             )
             runtime = portable / "_internal"
             if not (runtime / "version.txt").is_file():

@@ -349,7 +349,7 @@ class V12Tests(unittest.TestCase):
         self.assertIs(window.sidebar.currentWidget(), window.marker_page)
         window.workbench_tabs.setCurrentIndex(1)
         window.connection_btn.click()
-        self.assertTrue(window.right_sidebar.isHidden())
+        self.assertTrue(window.right_sidebar.isVisible())
         self.assertEqual(window.center_pages.currentIndex(), 1)
         window.ai_btn.click()
         self.assertEqual(window.center_pages.currentIndex(), 1)
@@ -641,6 +641,8 @@ class V12Tests(unittest.TestCase):
                     QTest.qWait(180)
                     self.assertGreater(worker.frames, previous)
                     self.assertEqual(read("/can/status")["total"], i+1)
+                    self.assertIn("/can/analysis", read("/tools")["read_endpoints"])
+                    self.assertEqual(read("/can/analysis")["window"], i+1)
                     self.assertEqual(read("/can/frames?limit=1")["frames"][0]["seq"], i+1)
                     self.assertTrue(read("/samples?limit=1")["rows"])
             finally:

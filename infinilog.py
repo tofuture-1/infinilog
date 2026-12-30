@@ -56,6 +56,7 @@ try:
     from serial.tools import list_ports
     import pyqtgraph as pg
     from PySide6 import QtCore, QtGui, QtWidgets
+    from app.ui.chart_options import DisplayTimer, RefreshChoice, MarkClick, chart_font, rate as display_rate
     from app.ui.workspace_widgets import (
         ActivityButton, ChannelNameEdit, ConnectionLamp, FocusWheelGuard, FrostedCard,
         TimeRangeSlider, WorkbenchSurface,
@@ -67,7 +68,7 @@ try:
     from app.core.recording import CsvExport, recover_recordings
     from app.ui import scope_tools
     from app.core.scope_sources import ScopeSources
-    from app.core.plot_sampling import peak_samples, engine_name
+    from app.core.plot_sampling import display_samples, peak_samples, engine_name
     from app.ui.csv_replay import ReplayDialog
     from app.ui.localization import tr, set_language, is_english
     from app.ui.serial_commands import CommandPresets, LINE_ENDINGS, encode_payload, validate_presets
@@ -76,10 +77,10 @@ try:
     from app.plugins.can_workbench import CanWorkbench
     from app.core.config_migration import SCHEMA_VERSION, read_settings, write_settings
     import app.ui.card_layout as tree
-    from app.ui.workspace_widgets import CardAction, plot_action_icon
+    from app.ui.workspace_widgets import CardAction, CardHeader, plot_action_icon
     from app.ui.components import Component, library, validate_options, KINDS
     from app.ui.workspace_layout import LayoutMixin
-    from app.ui.titlebar import WindowChrome, Symbol, ModeTabs
+    from app.ui.titlebar import WindowChrome, Symbol, ModeTabs, PageTabs, TabClose, WorkspaceStrip, SidebarToggle
     from app.updates.app_update import retained_versions, prepare_rollback, cleanup_installed, GITEE, find_update, cached_package, defer_update, VERSION, latest_release, stage_update, launch_installer
 except ImportError as exc:  # pragma: no cover
     if sys.stderr is None:
@@ -256,6 +257,29 @@ def terminal_lines(batches):
         yield start, source, bytes(pending).rstrip(b"\r")
 
 
+def terminal_frames(batches, delimiter, truncated=False):
+    """Split the bounded RX preview independently of interleaved TX messages."""
+    pending = bytearray()
+    rows = []
+    start = None
+    for ts, direction, chunk in batches:
+        if direction != "RX":
+            rows.append((ts, direction, chunk))
+            continue
+        if not pending:
+            start = ts
+        pending.extend(chunk)
+        while (idx := pending.find(delimiter)) >= 0:
+            stop = idx + len(delimiter)
+            if not truncated:
+                frame = bytes(pending[:stop])
+                rows.append((start, direction, frame.rstrip(b"\r\n") if delimiter == b"\n" else frame))
+            truncated = False
+            del pending[:stop]
+            start = ts
+    return sorted(rows, key=lambda row: row[0])
+
+
 class ChannelRow(QtWidgets.QWidget):
     renamed = QtCore.Signal(int, str)
     visibility_changed = QtCore.Signal(int, bool)
@@ -313,7 +337,7 @@ class ChannelRow(QtWidgets.QWidget):
         lay.addWidget(self.swatch, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.edit, 1)
         lay.addWidget(self.value)
-        lay.addWidget(self.check)
+        self.check.hide()
 
     def _set_swatch_color(self, color: str) -> None:
         self.swatch.setStyleSheet(
@@ -588,8 +612,9 @@ class PlotPanel(FrostedCard):
         self.channel_visible: list[bool] = []
         self.curves: dict[int, pg.PlotCurveItem] = {}
         self.readout_items: dict[int, pg.TextItem] = {}
-        self.menu_actions: list[QtGui.QAction] = []
-        self.menu_checks: list[QtWidgets.QCheckBox] = []
+        self._menu_actions: list[QtGui.QAction] = []
+        self.menu_checks: list[QtWidgets.QLabel] = []
+        self._menu_dirty = True
         self.marker_lines: list[pg.InfiniteLine] = []
         self._last_readout = 0.0
         self.snap_enabled = False
@@ -601,24 +626,25 @@ class PlotPanel(FrostedCard):
         self._last_mouse_scene = None
         self._display_ts = None
         self.setMinimumHeight(160)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Ignored)
         self.setObjectName("panelCard")
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
         self.setAcceptDrops(True)
         self.sources, self.extra = [], []
+        self.line_width = 0.0
+        self.readout_opacity = 75
         self._build_ui(title, auto_y, follow, readout, crosshair)
+        from app.ui.plot_readout import ReadoutLayout
+        self.readout_layout = ReadoutLayout(self)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self, title: str, auto_y: bool, follow: bool, readout: bool, crosshair: bool) -> None:
         v = QtWidgets.QVBoxLayout(self)
-        v.setContentsMargins(6, 5, 6, 6)
+        v.setContentsMargins(6, 2, 6, 5)
         v.setSpacing(3)
 
-        header = QtWidgets.QWidget()
-        header.setObjectName("plotHeader")
-        header.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
-        self.header_grid = QtWidgets.QGridLayout(header)
-        self.header_grid.setContentsMargins(0, 0, 0, 0)
-        self.header_grid.setSpacing(5)
+        header = CardHeader(QtWidgets.QGridLayout)
+        self.header_grid = header.layout()
         v.addWidget(header)
         title_group, action_group, option_group, cursor_group = [QtWidgets.QWidget() for _ in range(4)]
         bar, actions, bar2, cursors = [
@@ -641,6 +667,7 @@ class PlotPanel(FrostedCard):
         self.channel_btn.setText(tr("通道"))
         self.channel_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
         self.channel_menu = QtWidgets.QMenu(self)
+        self.channel_menu.aboutToShow.connect(self._ensure_channel_menu)
         self.channel_btn.setMenu(self.channel_menu)
         bar.addWidget(self.channel_btn)
 
@@ -673,9 +700,6 @@ class PlotPanel(FrostedCard):
         self.close_btn.setToolTip(tr("关闭这个波形窗口"))
         self.close_btn.clicked.connect(self.close_requested.emit)
         actions.addWidget(self.close_btn)
-        for button in (self.new_btn, self.max_btn, self.close_btn):
-            button.setIconSize(QtCore.QSize(16, 16))
-            button.setFixedSize(30, 28)
         self.auto_y = QtWidgets.QPushButton()
         self.auto_y.setText("AUTO")
         self.auto_y.setCheckable(True)
@@ -697,17 +721,31 @@ class PlotPanel(FrostedCard):
         self.follow.setToolTip(tr("保留时间跨度，跟随最新数据", "Follow latest without changing span"))
         bar2.addWidget(self.follow)
 
-        self.readout = QtWidgets.QCheckBox(tr("末端读数"))
-        self.readout.setToolTip(tr("在每条曲线右端显示通道名和当前值"))
+        self.readout = QtWidgets.QPushButton(tr("读数", "Values"))
+        self.readout.setCheckable(True)
+        self.readout.setToolTip(tr("悬浮读数 · 仅整列吸附时显示该时刻的值，其余显示窗口最右侧采样。中键拖动，中键双击复位。",
+                                   "Visible endpoint, except when snapped to a column. Middle-drag to move, double middle-click to reset."))
         self.readout.setChecked(bool(readout))
         self.readout.toggled.connect(self._on_readout_toggled)
         cursors.addWidget(self.readout)
 
-        self.crosshair = QtWidgets.QCheckBox(tr("十字光标"))
-        self.crosshair.setToolTip(tr("鼠标移动时显示 X/Y 虚线，并在左上角显示坐标"))
+        self.crosshair = QtWidgets.QPushButton(tr("光标", "Cursor"))
+        self.crosshair.setCheckable(True)
+        self.crosshair.setToolTip(tr("切换光标，点箭头选择自由十字、最近点或整列吸附", "Toggle cursor. Choose free, nearest or column with the arrow."))
+        self.crosshair.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.crosshair.customContextMenuRequested.connect(self._cursor_menu)
         self.crosshair.setChecked(bool(crosshair))
         self.crosshair.toggled.connect(self._on_crosshair_toggled)
         cursors.addWidget(self.crosshair)
+        arrow = QtWidgets.QToolButton()
+        arrow.setArrowType(QtCore.Qt.ArrowType.DownArrow)
+        arrow.setToolTip(tr("光标与吸附模式", "Cursor and snapping"))
+        arrow.clicked.connect(lambda: self._cursor_menu(self.crosshair.rect().bottomLeft()))
+        cursors.addWidget(arrow)
+        for button in (arrow, self.readout, self.crosshair):
+            button.setObjectName("cursorControl")
+            button.setStyleSheet("* { padding: 0px 4px; min-height: 19px; max-height: 19px; border-radius: 4px; }")
+            button.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.header_groups = ((title_group, action_group), (option_group, cursor_group))
         self.header_mode = None
         self._layout_header(self.width() - 12)
@@ -818,6 +856,9 @@ class PlotPanel(FrostedCard):
             pass
 
         cross_pen = pg.mkPen("#7d8fa3", width=1, style=QtCore.Qt.PenStyle.DashLine)
+        self.single_points = pg.ScatterPlotItem(size=6, pen=None)
+        self.single_points.setZValue(20)
+        self.plot.addItem(self.single_points,ignoreBounds=True)
         self.cross_v = pg.InfiniteLine(angle=90, movable=False, pen=cross_pen)
         self.cross_h = pg.InfiniteLine(angle=0, movable=False, pen=cross_pen)
         for line in (self.cross_v, self.cross_h):
@@ -901,7 +942,8 @@ class PlotPanel(FrostedCard):
 
     def _show_time_span(self, _view, interval):
         span = interval[1] - interval[0]
-        if math.isfinite(span) and not self.time_scale.lineEdit().isModified():
+        if (math.isfinite(span) and abs(self.time_scale.value() - span) >= .0000005
+                and not self.time_scale.lineEdit().isModified()):
             with QtCore.QSignalBlocker(self.time_scale):
                 self.time_scale.setValue(span)
 
@@ -920,6 +962,8 @@ class PlotPanel(FrostedCard):
         self.frosted = studio
         self.update()
         self.plot.setBackground(background)
+        self.plot.viewport().setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent,
+                                          QtGui.QColor(background).alpha() == 255)
         ink = "#253752" if QtGui.QColor(background).lightness() > 150 else "#cfd8dc"
         self.action_ink = ink
         for button, kind in ((self.new_btn,"add"),(self.close_btn,"close"),
@@ -927,8 +971,9 @@ class PlotPanel(FrostedCard):
             button.setIcon(plot_action_icon(kind,ink))
         for name in ("left", "bottom"):
             axis = self.plot.getAxis(name)
+            axis.setTickFont(chart_font(self.font()))
+            axis.setPen(SKINS[theme][2])
             axis.setTextPen(ink)
-            axis.setPen(ink)
             axis.label.setDefaultTextColor(QtGui.QColor(ink))
         self.time_slider.accent = QtGui.QColor(accent)
         on_accent = "#101925" if self.time_slider.accent.lightness() > 145 else "white"
@@ -953,6 +998,7 @@ class PlotPanel(FrostedCard):
             self._layout_header(event.size().width() - 12)
 
     def _layout_header(self, width: int) -> None:
+        self.count_label.setVisible(width >= 330)
         mode = tuple(
             left.minimumSizeHint().width() + right.minimumSizeHint().width() + 5 <= width
             for left, right in self.header_groups
@@ -966,12 +1012,12 @@ class PlotPanel(FrostedCard):
             self.header_grid.removeWidget(right)
             if mode[i]:
                 self.header_grid.addWidget(left, row, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
-                alignment = QtCore.Qt.AlignmentFlag.AlignRight if i == 0 else QtCore.Qt.AlignmentFlag.AlignLeft
+                alignment = QtCore.Qt.AlignmentFlag.AlignRight
                 self.header_grid.addWidget(right, row, 1, alignment)
                 row += 1
             else:
                 self.header_grid.addWidget(left, row, 0, 1, 2, QtCore.Qt.AlignmentFlag.AlignLeft)
-                self.header_grid.addWidget(right, row + 1, 0, 1, 2, QtCore.Qt.AlignmentFlag.AlignLeft)
+                self.header_grid.addWidget(right, row + 1, 0, 1, 2, QtCore.Qt.AlignmentFlag.AlignRight)
                 row += 2
 
     def _toggle_region(self) -> None:
@@ -1000,6 +1046,33 @@ class PlotPanel(FrostedCard):
         self._y_shrink_since = None
         self.changed.emit()
 
+    def _visible_line_bounds(self):
+        """Measure the clipped line, never the full off-screen neighbour."""
+        x0, x1 = self.plot.viewRange()[0]
+        for curve in self.curves.values():
+            if not curve.isVisible():
+                continue
+            x, y = curve.getData()
+            if x is None or not len(x) or x[-1] < x0 or x[0] > x1:
+                continue
+            if x[0] >= x0 and x[-1] <= x1:
+                yield curve.dataBounds(1)
+                continue
+            start = x.searchsorted(x0)
+            stop = x.searchsorted(x1, side="right")
+            visible = y[start:stop]
+            finite = visible[np.isfinite(visible)]
+            if finite.size:
+                yield float(finite.min()), float(finite.max())
+            for bound, index in ((x0, start), (x1, stop)):
+                if 0 < index < len(x) and x[index-1] < bound < x[index]:
+                    value = float(np.interp(bound, x[index-1:index+1], y[index-1:index+1]))
+                    if math.isfinite(value):
+                        yield value, value
+        for curve in self.extra:
+            if curve.isVisible():
+                yield curve.dataBounds(1)
+
     def update_auto_y(self, now=None):
         if not self.auto_y.isChecked():
             return
@@ -1007,12 +1080,8 @@ class PlotPanel(FrostedCard):
         if now < self._next_y_update:
             return
         self._next_y_update = now + 0.12
-        bounds = []
-        for curve in [*self.curves.values(), *self.extra]:
-            if curve.isVisible():
-                low, high = curve.dataBounds(1)
-                if low is not None and high is not None and math.isfinite(low) and math.isfinite(high):
-                    bounds.append((low, high))
+        bounds = [(lo, hi) for lo, hi in self._visible_line_bounds()
+                  if lo is not None and hi is not None and math.isfinite(lo) and math.isfinite(hi)]
         heights = self.bars.opts.get("height", [])
         if self.bars.isVisible() and len(heights):
             center = self.bar_center.value()
@@ -1052,12 +1121,52 @@ class PlotPanel(FrostedCard):
             self.follow.blockSignals(False)
             self.changed.emit()
 
+    def _cursor_menu(self, pos):
+        menu = QtWidgets.QMenu(self)
+        main = self.window()
+        for name, mode in [(tr("自由十字", "Free crosshair"), None), (tr("最近一点","Nearest point"), "point"),
+                           (tr("X 轴全曲线", "All curves on X"), "all")]:
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(mode == (self.snap_mode if self.snap_enabled else None))
+            def choose(_, value=mode):
+                self.crosshair.setChecked(True)
+                if value is None:
+                    main.snap_cb.setChecked(False)
+                else:
+                    main.snap_mode_combo.setCurrentIndex(main.snap_mode_combo.findData(value))
+                    main.snap_cb.setChecked(True)
+                    main._on_snap_changed()
+            action.triggered.connect(choose)
+        menu.addAction(tr("通道设置…","Channel settings…"),lambda: main._show_settings("channels"))
+        menu.exec(self.crosshair.mapToGlobal(pos))
+        menu.deleteLater()
+
     def _on_crosshair_toggled(self, enabled: bool) -> None:
         if not enabled:
             self._hide_crosshair()
         self.changed.emit()
 
+    def _column_active(self):
+        return (self.crosshair.isChecked() and self.snap_enabled and self.snap_mode == "all"
+                and self._last_mouse_scene is not None and self.snap_dot.isVisible())
+
+    def _show_sample(self, x, *, endpoint=False):
+        if not self.readout.isChecked():
+            return
+        start, end = self.plot.viewRange()[0]
+        sample = self.sample_lookup(x) if self.sample_lookup else None
+        if sample is not None:
+            self._update_readouts(sample[0], np.asarray(sample[1])[:, None], self.channel_visible)
+        else:
+            for key, item in self.readout_items.items():
+                if key >= 0:
+                    item.hide()
+        self._update_math_readings(start, end, None if endpoint else x)
+
     def _hide_crosshair(self) -> None:
+        if self._last_mouse_scene is not None:
+            self._show_sample(self.plot.viewRange()[0][1], endpoint=True)
         for line in (self.cross_v, self.cross_h):
             line.setVisible(False)
         self.cursor_text.setVisible(False)
@@ -1070,10 +1179,15 @@ class PlotPanel(FrostedCard):
         self.auto_unfollow_drag = bool(drag_unfollow)
 
     def set_snap(self, enabled: bool, px: int, near_point: bool = True, mode: str = "point") -> None:
+        was_column = self._column_active()
         self.snap_enabled = bool(enabled)
         self.snap_px = max(4, min(60, int(px)))
         self.snap_near_point = bool(near_point)
         self.snap_mode = mode if mode in ("point", "all") else "point"
+        self.crosshair.setText((tr("整列", "Column") if self.snap_mode == "all" else tr("最近点", "Nearest"))
+                               if self.snap_enabled else tr("十字", "Crosshair"))
+        if was_column and not self._column_active():
+            self._show_sample(self.plot.viewRange()[0][1], endpoint=True)
         if not self.snap_enabled:
             self.snap_dot.setVisible(False)
             self.snap_dot.setData([], [])
@@ -1134,9 +1248,9 @@ class PlotPanel(FrostedCard):
         return vals
 
     def _on_mouse_moved(self, scene_pos) -> None:
-        if not self.crosshair.isChecked():
+        if not self.crosshair.isChecked() or self.readout_layout.drag is not None:
             return
-        if not self.plot.sceneBoundingRect().contains(scene_pos):
+        if not self.plot.getViewBox().sceneBoundingRect().contains(scene_pos):
             self._hide_crosshair()
             return
         self._last_mouse_scene = scene_pos
@@ -1155,20 +1269,32 @@ class PlotPanel(FrostedCard):
                        and math.isfinite(values[i])]
             else:
                 pts = []
+            for spec, curve in zip(self.sources, self.extra):
+                xs, ys = curve.getData()
+                if xs is None or not len(xs) or not xs[0] <= x <= xs[-1]:
+                    continue
+                j = int(np.searchsorted(xs,x))
+                if j and x-xs[j-1] <= xs[j]-x:
+                    j -= 1
+                if math.isfinite(ys[j]):
+                    pts.append((scope_tools.label(spec),float(xs[j]),float(ys[j])))
             self.cross_v.setPos(x)
             self.cross_v.setVisible(True)
             self.cross_h.setVisible(False)
             if pts:
-                text = f"X = {x:.3f} s"
-                for name, _, value in pts:
+                text = f"X = {x:.6f} s"
+                for name, at, value in pts:
                     text += f"\n{name}  {decimal_text(value)}"
+                    if abs(at-x)>1e-6:
+                        text += f"  ({at:.6f} s)"
                 self.snap_dot.setData([q[1] for q in pts], [q[2] for q in pts])
                 self.snap_dot.setVisible(True)
             else:
-                text = f"X = {x:.3f} s"
+                text = f"X = {x:.6f} s"
                 self.snap_dot.setVisible(False)
                 self.snap_dot.setData([], [])
-            self.cursor_text.setText(text)
+            self._show_sample(x if pts else x1, endpoint=not pts)
+            self.cursor_text.setText(f"X = {x:.6f} s" if self.readout.isChecked() else text)
             try:
                 self.cursor_text.setAnchor((0, 1))
             except Exception:
@@ -1239,7 +1365,12 @@ class PlotPanel(FrostedCard):
             self.changed.emit()
 
     def _on_readout_toggled(self, enabled: bool) -> None:
-        if not enabled:
+        if enabled:
+            if self._last_mouse_scene is not None:
+                self._on_mouse_moved(self._last_mouse_scene)
+            if not self._column_active():
+                self._show_sample(self.plot.viewRange()[0][1], endpoint=True)
+        else:
             for item in self.readout_items.values():
                 item.setVisible(False)
         self._rebuild_legend()
@@ -1261,9 +1392,12 @@ class PlotPanel(FrostedCard):
     def channel_indices(self):
         return self.line_channels | self.bar_channels
 
+    def _has_math_bars(self):
+        return any(spec.get("display") == "bar" for spec in self.sources)
+
     def _update_bar_controls(self, visible=None):
         visible = self.channel_visible if visible is None else visible
-        enabled = any(i < len(visible) and visible[i] for i in self.bar_channels)
+        enabled = self._has_math_bars() or any(i < len(visible) and visible[i] for i in self.bar_channels)
         if self.bars.isVisible() != enabled:
             self.bars.setVisible(enabled)
             self.bar_center.setVisible(enabled)
@@ -1276,34 +1410,38 @@ class PlotPanel(FrostedCard):
                 self.bar_bounds.setData([], [])
 
     def update_bars(self, values, visible, interval):
-        indices = [i for i in sorted(self.bar_channels) if i < len(values) and visible[i]]
+        entries = [(self.channel_names[i], self.channel_colors[i], float(values[i]))
+                   for i in sorted(self.bar_channels) if i < len(values) and visible[i]]
+        for spec, curve in zip(self.sources, self.extra):
+            if spec.get("display") == "bar":
+                entries.append((scope_tools.label(spec), curve.opts["pen"].color().name(),
+                                scope_tools.math_value(spec, values)))
         left, right = interval
-        width = (right - left) / max(len(indices), 1)
-        slots = [left + (n + 0.5) * width for n in range(len(indices))]
+        width = (right - left) / max(len(entries), 1)
+        slots = [left + (n + 0.5) * width for n in range(len(entries))]
         center = self.bar_center.value()
-        key = (interval, center, tuple((i, float(values[i]), self.channel_names[i], self.channel_colors[i]) for i in indices))
+        key = (interval, center, tuple(entries))
         if key == self._bar_render_key:
             return
         self._bar_render_key = key
         xs, heights, colors = [], [], []
-        while len(self.bar_labels) < len(indices):
+        while len(self.bar_labels) < len(entries):
             label = pg.TextItem(anchor=(0.5, 1))
             self.plot.addItem(label, ignoreBounds=True)
             self.bar_labels.append(label)
-        for n, (x, channel) in enumerate(zip(slots, indices)):
+        for n, (x, (_, ink, value)) in enumerate(zip(slots, entries)):
             label = self.bar_labels[n]
-            value = float(values[channel])
-            label.setColor(self.channel_colors[channel])
+            label.setColor(ink)
             label.setText(decimal_text(value))
             label.setPos(x, max(center, value) if math.isfinite(value) else center)
             label.show()
             if math.isfinite(value):
                 xs.append(x)
                 heights.append(value - center)
-                color = QtGui.QColor(self.channel_colors[channel])
+                color = QtGui.QColor(ink)
                 color.setAlpha(85)
                 colors.append(pg.mkBrush(color))
-        for label in self.bar_labels[len(indices):]:
+        for label in self.bar_labels[len(entries):]:
             label.hide()
         self.bars.setOpts(x=xs, y0=center, height=heights, width=0.78 * width, brushes=colors)
         self.bar_midline.setValue(center)
@@ -1311,8 +1449,8 @@ class PlotPanel(FrostedCard):
             self.bar_bounds.setData([xs[0], xs[-1]], [center, center])
         else:
             self.bar_bounds.setData([], [])
-        self.plot.getAxis("top").setTicks([[(x, self.channel_names[channel]) for x, channel in zip(slots, indices)],
-                                           [(left + n * width, "") for n in range(len(indices) + 1)]])
+        self.plot.getAxis("top").setTicks([[(x, entry[0]) for x, entry in zip(slots, entries)],
+                                           [(left + n * width, "") for n in range(len(entries) + 1)]])
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if (event.mimeData().hasFormat(CHANNEL_MIME) or event.mimeData().hasFormat(PANEL_MIME)
@@ -1411,14 +1549,21 @@ class PlotPanel(FrostedCard):
         self.channel_names = list(names[:count])
         self.channel_colors = list(colors[:count])
         self.channel_visible = list(visible[:count])
-        self._rebuild_menu()
+        self._menu_dirty = True
         self._rebuild_curves()
         self._update_bar_controls()
         self._update_count()
 
-    def _rebuild_menu(self) -> None:
+    @property
+    def menu_actions(self):
+        self._ensure_channel_menu()
+        return self._menu_actions
+
+    def _ensure_channel_menu(self) -> None:
+        if not self._menu_dirty:
+            return
         self.channel_menu.clear()
-        self.menu_actions = []
+        self._menu_actions.clear()
         self.menu_checks = []
         n = len(self.channel_names)
         for i in range(n):
@@ -1437,22 +1582,25 @@ class PlotPanel(FrostedCard):
             act = QtWidgets.QWidgetAction(self.channel_menu)
             act.setDefaultWidget(row)
             self.channel_menu.addAction(act)
-            self.menu_actions.append(act)
+            self._menu_actions.append(act)
             self.menu_checks.append(name)
         if hasattr(self.plot,"scope_menu"):
-            self.channel_menu.addAction(tr("电机与计算通道…","Motor and math channels…"), self.open_sources)
+            self.channel_menu.addAction(tr("数据源","Data sources"), self.open_sources)
         self.channel_menu.addSeparator()
         all_act = self.channel_menu.addAction(tr("全选"))
         all_act.triggered.connect(lambda: self.select_channels(range(n)))
         none_act = self.channel_menu.addAction(tr("清空"))
         none_act.triggered.connect(lambda: self.select_channels([]))
-        first_act = self.channel_menu.addAction(tr("前 4 路"))
-        first_act.triggered.connect(lambda: self.select_channels(range(min(4, n))))
+        self.channel_menu.addAction(tr("通道设置…", "Channel settings…"),
+                                    lambda: self.window()._show_settings("channels"))
+        self._menu_dirty = False
 
     def _toggle_channel(self, index: int, checked: bool, line: bool) -> None:
         target = self.line_channels if line else self.bar_channels
         if checked:
             target.add(index)
+            if index < len(self.channel_visible) and not self.channel_visible[index]:
+                self.window()._on_visibility(index,True)
         else:
             target.discard(index)
         if line:
@@ -1468,7 +1616,7 @@ class PlotPanel(FrostedCard):
         added = selected - self.channel_indices
         self.line_channels = (self.line_channels & selected) | added
         self.bar_channels.intersection_update(selected)
-        self._rebuild_menu()
+        self._menu_dirty = True
         self._rebuild_curves()
         self._update_bar_controls()
         self._update_count()
@@ -1485,6 +1633,7 @@ class PlotPanel(FrostedCard):
 
     def _rebuild_curves(self) -> None:
         self._display_ts = None
+        self.single_points.hide()
         for curve in self.curves.values():
             self.plot.removeItem(curve)
         for item in self.readout_items.values():
@@ -1495,42 +1644,71 @@ class PlotPanel(FrostedCard):
             if idx >= len(self.channel_names):
                 continue
             color = self.channel_colors[idx] if idx < len(self.channel_colors) else channel_color(idx)
-            curve = pg.PlotCurveItem(pen=pg.mkPen(color, width=1.0), connect="finite")
+            curve = pg.PlotCurveItem(pen=pg.mkPen(color, width=1.5), connect="finite")
             self.plot.addItem(curve)
             if idx < len(self.channel_visible):
                 curve.setVisible(bool(self.channel_visible[idx]))
             self.curves[idx] = curve
 
-            label = pg.TextItem(
-                "",
-                color=color,
-                anchor=(1, 0.5),
-                fill=pg.mkBrush(10, 16, 22, 190),
-                border=pg.mkPen(color, width=1),
-            )
-            label.setZValue(100)
-            ignore_auto_range(label)
-            try:
-                label.setFont(QtGui.QFont("Microsoft YaHei UI", 8))
-            except Exception:
-                pass
-            label.setVisible(False)
-            self.plot.addItem(label)
-            self.readout_items[idx] = label
+            self._add_reading(idx, color)
         self._rebuild_legend()
 
-    def _rebuild_legend(self) -> None:
+    def _add_reading(self, idx, color):
+        label = pg.TextItem(
+            "",
+            color=color,
+            anchor=(1, 0.5),
+            fill=pg.mkBrush(10, 16, 22, round(2.55*self.readout_opacity)),
+            border=None,
+        )
+        label.setZValue(100)
+        ignore_auto_range(label)
         try:
-            self.legend.clear()
-            for idx, curve in self.curves.items():
-                name = self.channel_names[idx] if idx < len(self.channel_names) else tr("通道{}", "Channel {}").format(idx + 1)
-                self.legend.addItem(curve, name)
-            for spec,curve in zip(self.sources,self.extra):
-                self.legend.addItem(curve,scope_tools.label(spec))
-            self.legend.setVisible(bool(self.extra) or (not self.bar_channels
-                                   and 0 < len(self.curves) <= 8 and not self.readout.isChecked()))
+            label.setFont(QtGui.QFont("Consolas", 9))
         except Exception:
             pass
+        label.setVisible(False)
+        self.plot.addItem(label)
+        # Anchor the overlay in viewport pixels, outside the moving data transform.
+        label.setParentItem(self.plot.getViewBox())
+        self.readout_items[idx] = label
+
+    def _update_math_readings(self, start, end, cursor=None):
+        # Use the visible endpoint, never a rendering neighbour outside the view.
+        changed = False
+        for j, (spec, curve) in enumerate(zip(self.sources, self.extra)):
+            if spec.get("display") == "bar":
+                continue
+            key = -1 - j
+            x, y = curve.getData()
+            last = int(np.searchsorted(x, end, side="right")) - 1 if x is not None else -1
+            if cursor is not None and last >= 0:
+                first = int(np.searchsorted(x, start))
+                if first <= last:
+                    j = min(last, max(first, int(np.searchsorted(x, cursor))))
+                    last = j - 1 if j > first and cursor - x[j-1] <= x[j] - cursor else j
+            if not self.readout.isChecked() or last < 0 or x[last] < start or not curve.isVisible():
+                if key in self.readout_items and self.readout_items[key].isVisible():
+                    self.readout_items[key].hide()
+                    changed = True
+                continue
+            if key not in self.readout_items:
+                self._add_reading(key, curve.opts["pen"].color())
+            item = self.readout_items[key]
+            label = decimal_text(float(y[last]))
+            text = f"{scope_tools.label(spec)}  {label:>10}"
+            if item.toPlainText() != text:
+                item.setText(text)
+                changed = True
+            if not item.isVisible():
+                item.show()
+                changed = True
+        if changed:
+            self.readout_layout.arrange()
+
+    def _rebuild_legend(self) -> None:
+        self.legend.clear()
+        self.legend.hide()
 
     def update_channel_name(self, index: int, name: str) -> None:
         if 0 <= index < len(self.channel_names):
@@ -1547,20 +1725,54 @@ class PlotPanel(FrostedCard):
         visible: list[bool],
         latest_ts: Optional[float] = None,
         channel_rows=None,
+        endpoint=None,
     ) -> None:
         if ts is None or not ts.size or data is None:
             return
         last_t = float(ts[0, -1] if ts.ndim == 2 else ts[-1])
-        antialias = ts.shape[-1] * len(self.curves) <= 1800 and (
-            self.plot.viewport().height() >= 100 or ts.shape[-1] < 200)
+        dpr = self.plot.viewport().devicePixelRatioF()
+        pixels = self.plot.getViewBox().width() * dpr
+        antialias = (ts.shape[-1] <= max(200, pixels)
+                     and ts.shape[-1] * len(self.curves) <= 1800
+                     and (self.plot.viewport().height() >= 100 or ts.shape[-1] < 200))
+        # Cosmetic pens use physical pixels. A single row can disappear when
+        # fractional desktop scaling resamples the backing store.
+        base_width = self.line_width or (1.5 if antialias else 1.)
         for idx, curve in self.curves.items():
             row = idx if channel_rows is None else channel_rows.get(idx, data.shape[0])
             if row >= data.shape[0] or idx >= len(visible) or not visible[idx]:
                 curve.setVisible(False)
                 continue
+            width = base_width
+            if not self.line_width and dpr > 1:
+                # Keep dense varying traces on Qt's fast single-pixel path.
+                # Extrema sampling may duplicate each point twice, so look
+                # for a genuine plateau, not just two equal neighbours.
+                values = data[row]
+                same = values[1:] == values[:-1]
+                if (same[:-1] & same[1:]).any():
+                    width = 2.
+            if curve.opts["pen"].widthF() != width:
+                pen = QtGui.QPen(curve.opts["pen"])
+                pen.setWidthF(width)
+                curve.setPen(pen)
             if self._display_ts is not ts or not curve.isVisible():
                 curve.setVisible(True)
-                curve.setData(ts[row] if ts.ndim == 2 else ts, data[row], connect="finite", antialias=antialias)
+                x_values = ts[row] if ts.ndim == 2 else ts
+                finite = bool(np.isfinite(data[row]).all() and np.isfinite(x_values).all())
+                curve.setData(x_values, data[row],
+                              connect="all" if finite else "finite",
+                              skipFiniteCheck=finite, antialias=antialias)
+        if ts.size == 1 and self._display_ts is not ts:
+            points = []
+            for i, curve in self.curves.items():
+                x,y = curve.getData()
+                if curve.isVisible() and y is not None and len(y) and math.isfinite(y[0]):
+                    points.append(dict(pos=(float(x[0]),float(y[0])), brush=curve.opts["pen"].color()))
+            self.single_points.setData(spots=points)
+            self.single_points.show()
+        elif ts.size != 1 and self.single_points.isVisible():
+            self.single_points.hide()
         data_changed = self._display_ts is not ts
         self._display_ts = ts
 
@@ -1579,60 +1791,45 @@ class PlotPanel(FrostedCard):
 
         now = time.perf_counter()
         if self.readout.isChecked():
-            if now - self._last_readout >= 0.2:
+            if self._column_active():
+                return
+            if now - self._last_readout >= 0.2 or (data_changed and not self.follow.isChecked()):
                 self._last_readout = now
+                # A clipped line can be visible between samples without a reading.
+                if endpoint is not None:
+                    if not endpoint.size:
+                        for key, item in self.readout_items.items():
+                            if key >= 0:
+                                item.hide()
+                        return
+                    data = endpoint
                 self._update_readouts(last_t, data, visible, channel_rows)
         else:
             for item in self.readout_items.values():
                 item.setVisible(False)
 
     def _update_readouts(self, last_t: float, data: np.ndarray, visible: list[bool], channel_rows=None) -> None:
-        x0, x1 = self.plot.viewRange()[0]
-        y0, y1 = self.plot.viewRange()[1]
-        x = x1 - (x1 - x0) * 0.004
-        rows = channel_rows if channel_rows is not None else {i: i for i in range(data.shape[0])}
-        indices = [i for i in sorted(self.curves) if i in rows and i < len(visible) and visible[i]]
-        spacing = (y1 - y0) / max(len(indices), self.plot.height() / 22, 1)
-        for item in self.readout_items.values():
-            item.hide()
-        for slot, idx in enumerate(indices):
-            item = self.readout_items[idx]
-            value = float(data[rows[idx], -1])
-            label = decimal_text(value)
-            item.setText(f"{self.channel_names[idx]} {label}")
-            item.setPos(x, y1 - spacing * (slot + 0.5))
-            item.show()
+        rows = channel_rows if channel_rows is not None else {i:i for i in range(data.shape[0])}
+        for i, item in self.readout_items.items():
+            if i < 0:
+                continue
+            show = i in rows and i < len(visible) and visible[i]
+            if show:
+                label = decimal_text(float(data[rows[i], -1]))
+                # A stable value column keeps the card fixed as signs change.
+                item.setText(f"{self.channel_names[i]}  {label:>10}")
+            if item.isVisible() != show:
+                item.setVisible(show)
+        self.readout_layout.arrange()
 
     def fit(self) -> None:
         """只按当前窗口内、当前窗口所选通道的数据缩放 Y，不改 X。"""
         vb = self.plot.getPlotItem().getViewBox()
-        x0, x1 = vb.viewRange()[0]
-        ymin = None
-        ymax = None
-        for idx, curve in self.curves.items():
-            if idx >= len(self.channel_visible) or not self.channel_visible[idx]:
-                continue
-            x, y = curve.getData()
-            if x is None or y is None or len(x) < 1:
-                continue
-            x = np.asarray(x)
-            y = np.asarray(y)
-            mask = (x >= x0) & (x <= x1)
-            if not bool(np.any(mask)):
-                continue
-            yy = y[mask]
-            yy = yy[np.isfinite(yy)]
-            if yy.size < 1:
-                continue
-            lo = float(np.min(yy))
-            hi = float(np.max(yy))
-            ymin = lo if ymin is None else min(ymin, lo)
-            ymax = hi if ymax is None else max(ymax, hi)
-        for curve in self.extra:
-            lo,hi = curve.dataBounds(1)
+        ymin = ymax = None
+        for lo, hi in self._visible_line_bounds():
             if lo is not None and hi is not None and math.isfinite(lo) and math.isfinite(hi):
-                ymin = min(lo, ymin) if ymin is not None else lo
-                ymax = max(hi, ymax) if ymax is not None else hi
+                ymin = lo if ymin is None else min(ymin, lo)
+                ymax = hi if ymax is None else max(ymax, hi)
         heights = self.bars.opts.get("height", [])
         if self.bars.isVisible() and len(heights):
             base = self.bar_center.value()
@@ -1652,9 +1849,9 @@ class PlotPanel(FrostedCard):
         self.changed.emit()
 
     def clear_data(self, reset_slider=True) -> None:
+        self.single_points.hide()
         if reset_slider:
             self.time_slider.sync((0.0, 0.0), (0.0, 0.0))
-        self.sample_lookup = None
         self._bar_render_key = None
         self.bars.setOpts(x=[], height=[], brushes=[])
         self.bar_bounds.setData([], [])
@@ -1681,85 +1878,26 @@ class PlotPanel(FrostedCard):
             "follow": bool(self.follow.isChecked()),
             "readout": bool(self.readout.isChecked()),
             "crosshair": bool(self.crosshair.isChecked()),
+            "reading_positions": self.readout_layout.positions.copy(),
         }
 
 
-class BottomResizeHandle(QtWidgets.QWidget):
-    def __init__(self, on_start, on_delta, on_end=None, parent=None):
-        super().__init__(parent)
-        self._start_y = 0.0
-        self._dragging = False
-        self._on_start = on_start
-        self._on_delta = on_delta
-        self._on_end = on_end
-        self.setObjectName("bottomResize")
-        self.setFixedHeight(9)
-        self.setCursor(QtCore.Qt.CursorShape.SizeVerCursor)
-        self.setToolTip(tr("拖动调整最下方子窗口高度"))
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self._dragging = True
-            self._start_y = event.globalPosition().y()
-            if self._on_start:
-                self._on_start()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._dragging:
-            self._on_delta(int(event.globalPosition().y() - self._start_y))
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if self._dragging and event.button() == QtCore.Qt.MouseButton.LeftButton:
-            self._dragging = False
-            if self._on_end:
-                self._on_end()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def enterEvent(self, event) -> None:  # noqa: N802
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        painter = QtGui.QPainter(self)
-        bg = "#2f81f7" if self.underMouse() else "#16222e"
-        painter.fillRect(self.rect(), QtGui.QColor(bg))
-        painter.setPen(QtGui.QPen(QtGui.QColor("#2b3d50"), 1))
-        painter.drawLine(0, 0, self.width(), 0)
-        if not self.underMouse():
-            painter.setPen(QtGui.QPen(QtGui.QColor("#3b5064"), 2))
-            cy = self.height() // 2
-            for x in range(16, self.width(), 28):
-                painter.drawPoint(x, cy)
-        painter.end()
-
 GUIDE = (
     ("connection", "连接与采集", "Connection and capture",
-     "先选端口、波特率和协议，再点连接。也可随时点击左上角 Logo 连接或断开串口。列表默认只显示 USB，蓝牙和虚拟端口可通过「显示所有串口」查看。JustFloat 用于浮点帧，FireWater 用于 CSV 文本，RawData 用于查看字节。无设备时点连接侧栏底部的「演示数据」。停止接收会丢弃这段时间的数据，冻结画面则继续接收和录制。",
-     "Click the top-left logo to toggle serial from any page. Select a port, bitrate and protocol, then Connect. Show all ports includes Bluetooth and virtual serial ports. Use JustFloat for floating-point frames, FireWater for CSV text, and RawData for bytes. Demo works without hardware. Stop receiving discards new input; Freeze keeps acquisition and recording running."),
+     "先选端口、波特率和协议，再点连接。也可随时点击左上角 Logo 连接或断开串口。列表默认只显示 USB，蓝牙和虚拟端口可通过「显示所有串口」查看。JustFloat 用于浮点帧，FireWater 用于 CSV 文本，RawData 用于查看字节。无设备时点连接侧栏底部的「演示数据」。冻结画面可继续接收和录制，断开连接可结束采集。",
+     "Click the top-left logo to toggle serial from any page. Select a port, bitrate and protocol, then Connect. Show all ports includes Bluetooth and virtual serial ports. Use JustFloat for floating-point frames, FireWater for CSV text, and RawData for bytes. Demo works without hardware. Freeze keeps acquisition and recording running. Disconnect ends capture."),
     ("navigation", "工作台与模板", "Workbenches and templates",
-     "启动页右上角可切换语言。双击打开工程，选中后按 F2 或右键重命名。右键也可固定工程、导出配置和已保存的串口历史。顶部在波形工作台 INFINILOG 和 CAN 工作台 INFINICAN 间切换。「工作区工具」可同步当前页的时间轴、全部跟随、导出缓冲 CSV，以及保存或载入通道和工作区模板。「布局预设」新建单图、双图或四宫格。「回放 CSV」可独立选通道、暂停、调速和跳转时间。",
-     "Choose a language at startup. Double-click a project to open it, press F2 to rename it, or right-click to pin or export it with saved serial history. Switch between INFINILOG and INFINICAN at the top. Workspace tools synchronizes the current tab, follows live in all plots, exports buffered CSV, and saves or loads templates. Layouts creates single, dual or four-plot pages. Replay CSV supports channel selection, pause, speed and seek."),
+     "启动页右上角可切换语言。双击打开工程，选中后按 F2 或右键重命名。右键也可固定工程、导出配置和已保存的串口历史。顶部在波形工作台 INFINILOG 和 CAN 工作台 INFINICAN 间切换。页面加号紧跟最后一页，悬停页签显示关闭按钮。右侧的滑杆图标打开「工作区工具」，可冻结画面、清空数据、同步当前页的时间轴、全部跟随、导出缓冲 CSV，以及保存或载入通道和工作区模板。「布局预设」新建单图、双图或四宫格。「回放 CSV」可独立选通道、暂停、调速和跳转时间。",
+     "Choose a language at startup. Double-click a project to open it, press F2 to rename it, or right-click to pin or export it with saved serial history. Switch between INFINILOG and INFINICAN at the top. Hover over a page to close it. The sliders button opens Workspace tools for Freeze, Clear and synchronization. This menu synchronizes the current tab, follows live in all plots, exports buffered CSV, and saves or loads templates. Layouts creates single, dual or four-plot pages. Replay CSV supports channel selection, pause, speed and seek."),
     ("plots", "波形、柱形与时间导航", "Plots, bars and time navigation",
      "左侧设置上方的文件夹用于切换工程。左键 AUTO 持续适配 Y，右键可选单次适配。点 + 新建工作区或图卡，双击工作区页签重命名。拖动图卡标题栏可交换位置。下方输入时间窗长度，拖动滑条回看历史。重新开启跟随会保留时间窗宽度。默认只画曲线。坐标使用普通十进制。在「通道」菜单分别勾选曲线和柱形，可同时显示曲线和视窗右端读数；上方为通道名，下方仍是时间。中线可设置柱形基准。从右侧拖入已启用的电机反馈或 CAN 解码信号。右键波形可添加计算通道、打开双游标统计、导出选区内的多源 CSV。未选择时导出可见范围。",
      "Use the folder above Settings to switch projects. Click AUTO to toggle Y tracking or right-click for a single fit. Use + for new workspaces and plots, double-click a tab to rename it, and drag plot titles to swap positions. Type a time span and drag the navigator to inspect history. Follow preserves span. The Channel menu selects lines and bars independently; bars show the right-edge sample; Baseline sets the bar origin. Drag motor feedback or decoded CAN signals from the right sidebar. Right-click a plot for math channels, cursor statistics or multi-source CSV. Export uses the selection or the visible range."),
     ("channels", "通道数据", "Channel data",
-     "从右侧拖动通道名或数值到某张图，双击名称可编辑。点击小色块换色，勾选框控制全局显示。窄窗口用顶部「通道」打开右栏。清空采样会保留各图卡的通道选择。",
-     "Drag a channel name or value into a plot, double-click to rename, click a swatch to recolor, and use the checkbox for global visibility. On small windows, Channels opens the right panel. Clearing samples keeps selections."),
+     "从右侧拖动通道名或数值到某张图，双击名称可编辑。点击小色块换色，在图卡「通道」中选择曲线或柱形。点击光标旁的箭头可选 X 轴全曲线。按住中键拖动读数，中键双击复位。「通道设置」可调背景不透明度、选择整组或单独拖动。窄窗口用顶栏侧栏图标打开右栏。清空采样会保留各图卡的通道选择。",
+     "Drag a channel name or value into a plot, double-click to rename, click a swatch to recolor, and select lines or bars in Channels. Use the cursor arrow to select all curves on X. Drag readings with middle click, double middle-click to reset. Search Settings for opacity and drag mode. The sidebar icon opens the right panel. Clearing samples keeps selections."),
     ("markers", "标记与定位", "Markers and navigation",
      "默认 Ctrl+左键在波形中添加标记。左侧书签按钮可查看和删除标记，也可切换标记线或名称的显示。",
-     "Ctrl+click marks a plot time. The left bookmark panel lists markers and controls marker lines and labels."),
+     "Ctrl+left-click marks a plot time. The left bookmark panel lists markers and controls marker lines and labels."),
     ("commands", "命令预设", "Command presets",
      "左侧命令页保存常用发送命令，可将预设载入终端或直接发送。命令可分组，支持文本、十六进制和行尾设置。",
      "Save and group frequent commands here, then load them into the terminal or send them directly. Presets support text, hex and line endings."),
@@ -1767,8 +1905,8 @@ GUIDE = (
      "双击组件或拖到图卡边缘分屏。点 ⋯ 绑定通道，拖动标题把手到另一张卡中央交换位置。页签旁的锁防止误改布局。按钮和滑条默认禁止发送，核对命令与设备后再启用。",
      "Double-click a component or drop it at an edge. Bind channels via ⋯. Drag titles to swap cards. Lock the layout beside the workspace tabs. Check the command and device before enabling output."),
     ("terminal", "串口终端与 CSV", "Serial terminal and CSV",
-     "底部终端显示 RX、TX 和 AI TX，可切换文本或十六进制。发送前可选择行尾和转义。录制 CSV 会逐帧写盘，结束录制后完成文件。历史恢复和缓冲导出适用于已经采到的数据。",
-     "The terminal labels RX, TX and AI TX and supports text and hex. Set line endings or escapes before sending. CSV recording streams frames to disk and finalizes when stopped. Restore and export captured samples from history."),
+     "底部终端显示 RX、TX 和 AI TX，可切换文本或十六进制。点格式按钮向上设置行尾和正文转义。「历史」搜索并回填成功发送的内容，不会自动发送。录制 CSV 会逐帧写盘，结束录制后完成文件。历史恢复和缓冲导出适用于已经采到的数据。",
+     "The terminal labels RX, TX and AI TX and supports text and hex. Open Format to set endings and escapes. History recalls successful sends without resending. CSV recording streams frames to disk and finalizes when stopped. Restore and export captured samples from history."),
     ("ai_settings", "AI 接口与授权", "AI interface and permissions",
      "在 AI 设置开启本机接口，勾选允许的操作，再复制一条接入命令。默认只读，授权可随时撤销。",
      "Start the local API from AI settings and copy a request example. Reading, control and preset sending have separate permissions."),
@@ -1776,8 +1914,8 @@ GUIDE = (
      "底部 AI 活动可查看读取区间、命令参数、结果和分析摘要，也能复制 JSON。分析包含时间范围时，点「定位波形」查看对应区间并添加异常标记。",
      "AI activity shows read ranges, commands and analysis. Use Locate waveform to jump to a reported interval and mark anomalies."),
     ("can", "CAN 分析", "CAN analysis",
-     "在 INFINICAN 刷新设备、选择适配器并开始分析。串口可同时接收。点击带箭头的列名组合筛选，漏斗表示已筛选，导出 CSV 可选当前筛选或全部缓存（最近 10 万帧）。总线负载页显示最近 60 秒估算值。点选帧暂停查看，后台继续接收。ID 聚合页可加载 JSON 解码插件，双击返回对应报文。",
-     "Refresh devices in INFINICAN, select the adapter and start capture. Serial capture continues. Filter via header arrows (funnel when active) and export filtered or buffered frames (last 100,000). Bus load shows 60 seconds of estimates."),
+     "在 INFINICAN 刷新设备、选择适配器并开始分析。串口可同时接收。点击带箭头的列名组合筛选，漏斗表示已筛选，导出 CSV 可选当前筛选或全部缓存（最近 10 万帧）。总线统计包含最近 60 秒负载和按 ID 统计。数据解析页切换插件视图。点选帧暂停查看，后台继续接收。按 ID 统计页可加载 JSON 解码插件，双击返回对应报文。",
+     "Refresh devices in INFINICAN, select the adapter and start capture. Serial capture continues. Filter via header arrows (funnel when active) and export filtered or buffered frames (last 100,000). Statistics includes bus load and ID summaries. Open Data views for plugin pages."),
     ("settings", "使用说明与重看引导", "Help and replaying this guide",
      "在左侧插件中选择主题。左下角设置可调整语言、刷新率、吸附和快捷键。点左下角「?」打开使用说明，再点窗口底部「重新体验新手引导」。端口不可用时检查占用，崩溃后可在程序目录找 infinilog_crash.log。",
      "Use Plugins for themes and Settings for language, refresh, snap and shortcuts. Help reopens this guide. Check port ownership if unavailable. Look for infinilog_crash.log beside the executable after a crash."),
@@ -1789,7 +1927,7 @@ SHORTCUTS = (
     ("follow", "跟随最新", "Follow latest", "Alt+F"),
     ("snap", "吸附波形", "Snap to waveform", "Alt+S"),
     ("crosshair", "十字光标", "Crosshair", ""),
-    ("readout", "末端读数", "End readout", ""),
+    ("readout", "数据读数", "Readings", ""),
     ("fit_btn", "仅适配一次 Y 轴", "Fit Y once", ""),
     ("pause_btn", "冻结或恢复画面", "Freeze or resume plots", ""),
     ("follow_all", "全部跟随最新", "Follow latest in all plots", ""),
@@ -1804,8 +1942,8 @@ MARKER_MODIFIERS = (
 
 HELP_TOPICS = GUIDE + (
     ("layout","分屏、交换与撤销","Split, swap and undo",
-     "将组件拖到图卡边缘，预览区域表示新卡的位置。拖动已有图卡左上角把手到另一张卡中央可交换位置，拖到边缘重新分屏。双击页签可改名，拖动页签可排序。锁只固定当前页布局，其他页仍可编辑。误操作后先解锁，在工作区工具的布局预设里撤销。恢复默认布局会跳过锁定页。",
-     "Drop at an edge to split or drag a title to the center to swap. Double-click tabs to rename and drag to reorder. Unlock the page before undoing a layout change in Layouts. Reset skips locked pages."),
+     "将组件拖到图卡边缘，预览区域表示新卡的位置。拖动已有图卡左上角把手到另一张卡中央可交换位置，拖到边缘重新分屏。双击页签可改名，拖动页签可排序。锁只固定当前页布局，其他页仍可编辑。Ctrl+Z 撤销标记或当前页布局，Ctrl+Y 重做。锁定页仍可撤销标记。恢复默认布局会跳过锁定页。",
+     "Drop at an edge to split or drag a title to the center to swap. Double-click tabs to rename and drag to reorder. Ctrl+Z undoes marker or layout edits. Ctrl+Y redoes them. Locking protects layouts only. Reset skips locked pages."),
     ("imu","姿态与加速度","Attitude and acceleration",
      "点击组件右上角三个点绑定输入，按通道序号匹配。姿态可选 wxyz、xyzw、欧拉角或六轴融合。欧拉角依次为横滚、俯仰、航向。融合依次绑定 Ax、Ay、Az、Gx、Gy、Gz，角速率单位要与设备一致。六轴航向会漂移。加速度去重力需要额外的 wxyz 四元数，已去重力的数据请关闭该选项。左键旋转、中键平移、滚轮缩放、双击恢复取景。姿态归零只改变显示参考系。勾选「二维 XY 方向及轨迹」查看投影方向及最近 60 次更新的端点轨迹，并非位置轨迹。",
      "Use the three dots to bind by channel index. Select wxyz, xyzw, roll/pitch/yaw or fusion with Ax Ay Az Gx Gy Gz. Check gyro units. Yaw may drift. Gravity removal requires wxyz and raw acceleration. Left drag rotates, middle drag pans, wheel zooms and double-click resets the camera. Zero changes the reference orientation."),
@@ -1813,11 +1951,11 @@ HELP_TOPICS = GUIDE + (
      "先配置命令和行尾，检查目标设备后勾选启用控制。按钮支持单击、按住或切换，后两种需填写松开或关闭命令。滑条例子 SET {value} 会插入目标数值。频率为 0 时松手发送，连续发送上限为 20 Hz。已发送仅表示串口写入成功，实际状态请查看反馈通道。切页、失焦或重连后请重新核对授权。断线时松开命令可能无法送达。",
      "Check command, line ending and device before enabling output. Hold and toggle require a release/off command. SET {value} inserts the slider value. Zero Hz sends on release, continuous rate is limited to 20 Hz. A write does not confirm device state. Check feedback and rearm after focus or connection changes."),
     ("files","录制、回放与历史","Recording, replay and history",
-     "需要完整数据时，开始采集后立即录制 CSV，停止录制后等待文件写完。未录制时可从工作区工具的 CSV 数据中导出当前缓冲，已被覆盖的帧无法导出。回放文件首列为 time_s，按时间递增排列。打开回放前先在工作区配置显示组件，回放时可选只读副本，通道列序应与绑定一致。停止接收会丢弃期间的新帧，冻结画面仍会采集。",
-     "Record CSV for complete sessions. Export buffered CSV only includes retained samples. Replay expects time_s first in timestamp order. Configure a display card before replay and match its channel order. Freezing keeps capture running. Stopping reception discards incoming frames."),
+     "需要完整数据时，开始采集后立即录制 CSV，停止录制后等待文件写完。未录制时可从工作区工具的 CSV 数据中导出当前缓冲，已被覆盖的帧无法导出。回放文件首列为 time_s，按时间递增排列。打开回放前先在工作区配置显示组件，回放时可选只读副本，通道列序应与绑定一致。冻结画面仍会采集，断开连接可结束采集。",
+     "Record CSV for complete sessions. Export buffered CSV only includes retained samples. Replay expects time_s first in timestamp order. Configure a display card before replay and match its channel order. Freezing keeps capture running. Disconnect ends capture."),
     ("updates","更新、备份与回退","Updates and backups",
-     "点击顶栏版本号检查更新。设置下载源可选自动、GitHub 或 Gitee。手动选源只查询对应平台。自动模式并行查询两个平台，优先选择可校验的最新版本，同版本摘要冲突时停止。离线时可从打开下载源进入发行页，核对可信摘要后把 ZIP 和同名 .sha256 放在一起，从本地 ZIP 更新。仅接受更高版本。更新前停止录制并导出完整配置。旧版回退可恢复配置旁的 .v2.bak 或 .v1.bak，1.3 波形模板不含组件和布局比例。",
-     "Open the version menu to check updates or choose Auto, GitHub or Gitee. Manual sources work independently. Auto chooses the newest available version and stops on conflicting checksums for the same version. For offline updates verify the ZIP and keep its .sha256 alongside it. Only newer versions are accepted. Finish recording and export settings first. Restore .v2.bak or .v1.bak for rollback. Legacy plot templates omit components and split ratios."),
+     "点击左上角工程名旁的版本号检查更新，右键或长按打开版本菜单。设置下载源可选自动、GitHub 或 Gitee。手动选源只查询对应平台。自动模式并行查询两个平台，优先选择可校验的最新版本，同版本摘要冲突时停止。离线时可从打开下载源进入发行页，核对可信摘要后把 ZIP 和同名 .sha256 放在一起，从本地 ZIP 更新。仅接受更高版本。更新前停止录制并导出完整配置。旧版回退可恢复配置旁的 .v2.bak 或 .v1.bak，1.3 波形模板不含组件和布局比例。",
+     "Click the version next to the project name to check for updates. Right-click or hold to choose Auto, GitHub or Gitee. Manual sources work independently. Auto chooses the newest available version and stops on conflicting checksums for the same version. For offline updates verify the ZIP and keep its .sha256 alongside it. Only newer versions are accepted. Finish recording and export settings first. Restore .v2.bak or .v1.bak for rollback. Legacy plot templates omit components and split ratios."),
 )
 
 
@@ -2060,6 +2198,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.resize(700, 510)
 
         lay = QtWidgets.QVBoxLayout(self)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText(tr("搜索设置，例如：读数、吸附、刷新频率", "Search settings, e.g. readings, snap, refresh"))
+        self.search.setClearButtonEnabled(True)
+        lay.addWidget(self.search)
         body = QtWidgets.QHBoxLayout()
         nav = QtWidgets.QListWidget()
         nav.setMaximumWidth(155)
@@ -2080,6 +2222,11 @@ class SettingsDialog(QtWidgets.QDialog):
             return QtWidgets.QFormLayout(page)
 
         form = section(tr("界面"))
+        from app.ui.dock_layout import choices
+        self.docking = QtWidgets.QComboBox()
+        self.docking.addItems(choices())
+        self.docking.setCurrentIndex(main.dock_mode)
+        form.addRow(tr("终端布局", "Terminal layout"), self.docking)
         self.projects = QtWidgets.QPushButton(tr("打开或新建工程…", "Open or create project…"))
         self.projects.setToolTip(tr("关闭设置并选择工程，未应用的修改将取消", "Discard unapplied changes and choose a project"))
         self.projects.clicked.connect(self.open_projects)
@@ -2122,10 +2269,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.zoom_spin.setSuffix(" %")
         self.zoom_spin.setValue(main.ui_zoom)
         form.addRow(tr("文字缩放"), self.zoom_spin)
-        self.refresh_spin = QtWidgets.QSpinBox()
-        self.refresh_spin.setRange(10, 60)
-        self.refresh_spin.setSuffix(" fps")
-        self.refresh_spin.setValue(main.refresh_rate)
+        self.refresh_spin = RefreshChoice(main.refresh_rate)
         form.addRow(tr("刷新频率"), self.refresh_spin)
 
         form = section(tr("波形"))
@@ -2143,6 +2287,35 @@ class SettingsDialog(QtWidgets.QDialog):
         self.history_spin.setValue(float(main.history_spin.value()))
         form.addRow(tr("历史缓冲"), self.history_spin)
 
+        waveform_form = form
+        form = section(tr("通道设置", "Channel settings"))
+        channel_page = nav.count()-1
+        self.stack_sources = QtWidgets.QCheckBox(tr("上下分区显示通道和 CAN 数据", "Stack channels and CAN data vertically"))
+        self.stack_sources.setChecked(main.stack_sources)
+        form.addRow(tr("右栏布局","Data sidebar"),self.stack_sources)
+        self.restore_hidden = QtWidgets.QCheckBox(tr("恢复旧工程中全局隐藏的通道", "Restore globally hidden channels from older projects"))
+        self.restore_hidden.setEnabled(not all(main.channel_visible))
+        form.addRow(tr("通道可见性", "Channel visibility"), self.restore_hidden)
+        self.line_width = QtWidgets.QDoubleSpinBox()
+        self.line_width.setRange(0, 4)
+        self.line_width.setSingleStep(.5)
+        self.line_width.setSpecialValueText(tr("自动", "Auto"))
+        self.line_width.setSuffix(" px")
+        self.line_width.setValue(main.line_width)
+        self.line_width.setToolTip(tr("自动线宽随屏幕缩放和曲线密度调整。手动值按物理像素设置。", "Auto adjusts to screen scale and curve density. Manual widths are in physical pixels."))
+        form.addRow(tr("曲线宽度", "Line width"), self.line_width)
+        self.opacity = QtWidgets.QSpinBox()
+        self.opacity.setRange(0,100)
+        self.opacity.setSuffix(" %")
+        self.opacity.setValue(main.readout_opacity)
+        form.addRow(tr("读数背景不透明度", "Reading background opacity"), self.opacity)
+        self.separate = QtWidgets.QComboBox()
+        self.separate.addItems([tr("整组移动", "Move together"), tr("单独移动", "Move separately")])
+        self.separate.setCurrentIndex(int(main.separate_readings))
+        form.addRow(tr("读数拖动", "Move readings"), self.separate)
+        hint = QtWidgets.QLabel(tr("按住中键拖动读数，中键双击复位。", "Drag readings with middle mouse. Double middle-click to reset."))
+        hint.setWordWrap(True)
+        form.addRow(hint)
         self.snap_cb = QtWidgets.QCheckBox(tr("吸附波形"))
         self.snap_cb.setChecked(bool(main.snap_enabled))
         form.addRow(tr("吸附"), self.snap_cb)
@@ -2164,6 +2337,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self.near_cb.setChecked(bool(main.snap_near_point))
         form.addRow(tr("吸附标签"), self.near_cb)
 
+        self.cursor_requested = False
+        def request_cursor(*_):
+            self.cursor_requested = True
+            self.snap_cb.setChecked(True)
+        self.snap_mode_combo.activated.connect(request_cursor)
+        self.snap_mode_combo.currentIndexChanged.connect(lambda *_: self.snap_spin.setEnabled(self.snap_mode_combo.currentIndex()==0))
+        self.snap_spin.setEnabled(self.snap_mode_combo.currentIndex()==0)
+        form = waveform_form
         self.markers_cb = QtWidgets.QCheckBox(tr("显示标记"))
         self.markers_cb.setChecked(bool(main.show_markers))
         form.addRow(tr("标记"), self.markers_cb)
@@ -2175,6 +2356,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self.raw_ts_cb = QtWidgets.QCheckBox(tr("原始数据时间戳"))
         self.raw_ts_cb.setChecked(bool(main.raw_ts.isChecked()))
         form.addRow(tr("时间戳"), self.raw_ts_cb)
+        self.remember_sent = QtWidgets.QCheckBox(tr("保存本工程最近 200 条手动发送记录", "Remember 200 manual sends per project"))
+        self.remember_sent.setChecked(main.send_history.enabled)
+        form.addRow(tr("发送历史", "Send history"), self.remember_sent)
 
         self.zoom_unfollow_cb = QtWidgets.QCheckBox(tr("缩放 X 轴时取消“跟随最新”"))
         self.zoom_unfollow_cb.setChecked(bool(main.auto_unfollow_zoom))
@@ -2223,7 +2407,34 @@ class SettingsDialog(QtWidgets.QDialog):
             self.marker_modifier.addItem(tr("禁用", "Disabled") if modifier is None else name + tr("+左键", "+left click"), name)
         self.marker_modifier.setCurrentIndex(max(0, self.marker_modifier.findData(main.marker_modifier)))
         form.addRow(tr("点击波形添加标记", "Mark time with mouse"), self.marker_modifier)
-        nav.setCurrentRow(can_page if section_name == "can" else 0)
+        self.nav = nav
+        nav.setCurrentRow({"can":can_page, "channels":channel_page}.get(section_name, 0))
+        empty = QtWidgets.QLabel(tr("没有匹配的设置", "No matching settings"))
+        body.addWidget(empty)
+        empty.hide()
+        def search_settings(text):
+            query = text.strip().casefold()
+            matches = []
+            for i in range(nav.count()):
+                layout = pages.widget(i).widget().layout()
+                entire = query in nav.item(i).text().casefold()
+                found = entire
+                for j in range(layout.rowCount()):
+                    fields = [layout.itemAt(j, role) for role in QtWidgets.QFormLayout.ItemRole]
+                    labels = [item.widget().text() for item in fields if item and
+                              isinstance(item.widget(), (QtWidgets.QLabel, QtWidgets.QAbstractButton))]
+                    show = entire or any(query in label.casefold() for label in labels)
+                    layout.setRowVisible(j, show)
+                    found |= show
+                nav.item(i).setHidden(not found)
+                if found:
+                    matches.append(i)
+            empty.setVisible(not matches)
+            pages.setVisible(bool(matches))
+            if matches and nav.currentRow() not in matches:
+                nav.setCurrentRow(matches[0])
+        self.search.textChanged.connect(search_settings)
+        QtGui.QShortcut(QtGui.QKeySequence.StandardKey.Find, self, activated=self.search.setFocus)
 
         row = QtWidgets.QHBoxLayout()
         row.addStretch(1)
@@ -2265,14 +2476,30 @@ class SettingsDialog(QtWidgets.QDialog):
         m.keep_version = self.keep_version.isChecked()
         m._select_source(self.update_source.currentData())
         m.qsettings.setValue("integrated", not self.system_caption.isChecked())
+        if self.docking.currentIndex() != m.dock_mode:
+            from app.ui.dock_layout import arrange
+            arrange(m, self.docking.currentIndex())
         m.ui_zoom = self.zoom_spin.value()
         m.refresh_rate = self.refresh_spin.value()
-        m.timer.setInterval(round(1000 / m.refresh_rate))
+        m.timer.set_rate(m.refresh_rate)
         m.select_skin(self.theme_combo.currentData())
         m.extension_panel.refresh()
         m.window_spin.setValue(float(self.window_spin.value()))
         m.history_spin.setValue(float(self.history_spin.value()))
         m.save_history_enabled = bool(self.history_enabled_cb.isChecked())
+        m.stack_sources = self.stack_sources.isChecked()
+        m._place_sources()
+        if self.restore_hidden.isChecked():
+            for i, visible in enumerate(m.channel_visible):
+                if not visible:
+                    m._on_visibility(i, True)
+            m._rebuild_channel_rows(m.channel_count)
+        m.line_width = self.line_width.value()
+        m.readout_opacity = self.opacity.value()
+        m.separate_readings = bool(self.separate.currentIndex())
+        for panel in m._all_panels():
+            m._style_readings(panel)
+        activate = self.snap_cb.isChecked() and (self.cursor_requested or not m.snap_enabled or m.snap_mode != self.snap_mode_combo.currentData())
         m.snap_near_point = bool(self.near_cb.isChecked())
         m.snap_mode = str(self.snap_mode_combo.currentData() or "point")
         if hasattr(m, "snap_mode_combo"):
@@ -2285,7 +2512,10 @@ class SettingsDialog(QtWidgets.QDialog):
         m.show_markers_cb.setChecked(bool(self.markers_cb.isChecked()))
         m.show_marker_labels_cb.setChecked(bool(self.labels_cb.isChecked()))
         m.raw_ts.setChecked(bool(self.raw_ts_cb.isChecked()))
+        m.send_history.enabled = self.remember_sent.isChecked()
         m._on_snap_changed()
+        if activate:
+            m._activate_cursor_mode()
         m._refresh_markers()
         m._schedule_save()
         self.accept()
@@ -2441,9 +2671,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.ui_zoom = self.cfg.get("ui_zoom", 100)
         if not isinstance(self.ui_zoom, int) or not 85 <= self.ui_zoom <= 140:
             self.ui_zoom = 100
-        self.refresh_rate = self.cfg.get("refresh_rate", 25)
-        if not isinstance(self.refresh_rate, int) or not 10 <= self.refresh_rate <= 60:
-            self.refresh_rate = 25
+        self.refresh_rate = display_rate(self.cfg.get("refresh_rate"))
         from app.plugins.extension_store import Store
         self.extensions = Store(Path(self.config_path).parent / ".extensions")
         self.skins = SKINS
@@ -2487,6 +2715,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         for i, v in enumerate(self.cfg.get("visible", [])[:MAX_CHANNELS]):
             self.channel_visible[i] = bool(v)
 
+        self.marker_history = {"undo": [], "redo": []}
         self.markers: list[dict] = []
         for item in self.cfg.get("markers", []) if isinstance(self.cfg.get("markers"), list) else []:
             if not isinstance(item, dict):
@@ -2509,6 +2738,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         except (TypeError, ValueError):
             self.snap_px = 12
         self.snap_near_point = bool(self.cfg.get("snap_near_point", True))
+        width = self.cfg.get("line_width",0)
+        self.line_width = width if type(width) in (int,float) and 0 <= width <= 4 else 0.
+        opacity = self.cfg.get("readout_opacity", 75)
+        self.readout_opacity = opacity if type(opacity) is int and 0 <= opacity <= 100 else 75
+        self.separate_readings = bool(self.cfg.get("separate_readings", False))
         self.snap_mode = str(self.cfg.get("snap_mode", "point"))
         if self.snap_mode not in ("point", "all"):
             self.snap_mode = "point"
@@ -2544,14 +2778,14 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self._last_raw_update = 0.0
         self._next_readouts = 0.0
         self.draw_ms = deque(maxlen=120)
-        self._next_draw = time.perf_counter() + .35  # let the initial layout settle before streaming
+        self._next_draw = 0.0
         self._draw_cursor = 0
         self._timed_draw = False
         self._last_plot_cost = 0.0
         self._drawn_plots = 0
         self._last_refresh_tick = None
         self._slow_paint_until = 0.0
-        self._busy_until = time.perf_counter() + 1.0
+        self._busy_until = 0.0  # Throttle only after an actual late tick.
         self._draw_components_next = False
         self._next_checkpoint = time.monotonic() + 15.0
         self._checkpoint_thread = None
@@ -2590,9 +2824,10 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if self._history_loaded:
             self.state_label.setText(tr("已加载历史 · {} 点", "History loaded · {} samples").format(self.buffer.count))
 
-        self.timer = QtCore.QTimer(self)
+        self.timer = DisplayTimer(self)
         self.timer.timeout.connect(self._tick)
-        self.timer.start(round(1000 / self.refresh_rate))
+        self.timer.set_rate(self.refresh_rate)
+        self.timer.start()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -2619,25 +2854,32 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.project_caption.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.project_caption.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.project_btn = ActivityButton("projects", tr("工程", "Projects"))
+        self.project_caption.setParent(self.project_btn)
+        self.project_caption.setStyleSheet("background: transparent; border: none; padding: 0; font-weight:600; font-size:10.5pt;")
+        self.project_btn.setFixedHeight(30)
         self._update_project_name()
         self.project_btn.clicked.connect(self._choose_project)
         self.settings_btn = ActivityButton("settings", tr("设置"))
         self.settings_btn.clicked.connect(self._show_settings)
         self.help_btn = ActivityButton("help", tr("使用说明"))
         self.help_btn.clicked.connect(self._show_help)
-        self.record_btn = QtWidgets.QPushButton(tr("○  录制 CSV…", "○  Record CSV…"))
+        self.record_btn = QtWidgets.QPushButton("○ CSV")
         self.record_btn.setObjectName("captureAction")
         self.record_btn.setToolTip(tr("先选保存位置，确认后开始录制。第一列为时间（秒），其余为通道名。", "Choose a path to start. Time (s) first, then named channels."))
         self.record_btn.clicked.connect(self._toggle_recording)
         self.workbench_tabs = ModeTabs()
+        self.workbench_tabs.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Expanding)
         self.workbench_tabs.setMinimumHeight(34)
         self.workbench_tabs.setObjectName("modeTabs")
         self.workbench_tabs.addTab("INFINILOG")
         self.workbench_tabs.addTab("INFINICAN")
         header.addWidget(self.workbench_tabs)
-        header.addWidget(self.project_caption)
-        tools_btn = QtWidgets.QToolButton()
-        tools_btn.setText(tr("工作区工具", "Workspace tools"))
+        header.insertWidget(0, self.project_btn)
+        self.project_space = QtWidgets.QWidget()
+        self.project_space.setStyleSheet("background:transparent;")
+        self.project_space.setFixedWidth(0)
+        header.insertWidget(1, self.project_space)
+        tools_btn = Symbol("tools", tr("工作区工具", "Workspace tools"), None)
         tools_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
         self.workspace_menu = tools_menu = QtWidgets.QMenu(tools_btn)
         self.sync_action = tools_menu.addAction(tr("同步时间轴", "Synchronize X axes"))
@@ -2667,7 +2909,23 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         tools_btn.setMenu(tools_menu)
         tools_btn.setToolTip(tr("工作区工具", "Workspace tools"))
         self.tools_btn = tools_btn
-        layouts.addAction(tr("撤销布局操作","Undo layout change"),self._undo_layout)
+        self.layout_actions = {}
+        for key, label, sequence, callback in (
+            ("undo", tr("撤销标记或布局操作", "Undo marker or layout edit"), "Ctrl+Z", self._undo_layout),
+            ("redo", tr("重做标记或布局操作", "Redo marker or layout edit"), "Ctrl+Y", self._redo_layout),
+        ):
+            action = layouts.addAction(label, callback)
+            action.setText(label + "\t" + sequence)
+            action.setEnabled(False)
+            self.layout_actions[key] = action
+            button = Symbol(key, label, None)
+            button.clicked.connect(action.trigger)
+            action.enabledChanged.connect(button.setEnabled)
+            button.setEnabled(action.isEnabled())
+            button.setToolTip(f"{label} ({sequence})")
+            button.setFixedSize(28, 30)
+            header.insertWidget(header.indexOf(self.workbench_tabs), button)
+            setattr(self, key + "_btn", button)
         files.addAction(tr("导出 1.3 波形模板","Export 1.3 plots"),self._legacy_template)
         self.update_task = None
         self.update_dialog = None
@@ -2675,15 +2933,20 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.cached_archive = None
         self.update_btn = QtWidgets.QToolButton()
         self.update_btn.setText(f"v{VERSION}")
-        self.update_btn.setToolTip(tr("检查更新 · 选择下载源", "Check for updates · Select source"))
         self.version_menu = update_menu = QtWidgets.QMenu(self.update_btn)
         update_menu.addAction(tr("检查更新", "Check for updates"), self._check_update)
         update_menu.addAction(tr("设置下载源", "Download source settings"), self._source_settings)
         self.release_links = links = update_menu.addMenu(tr("打开下载源", "Open release page"))
         for name, url in (("GitHub","https://github.com/tofuture-1/infinilog/releases"), ("Gitee",GITEE)):
             links.addAction(name, lambda checked=False, link=url: QtGui.QDesktopServices.openUrl(QtCore.QUrl(link)))
+        update_menu.addAction(tr("本次更新", "What's new"), self._show_release_notes)
         self.update_btn.setMenu(update_menu)
-        self.update_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.update_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.DelayedPopup)
+        self.update_btn.clicked.connect(self._version_clicked)
+        self.update_btn.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.update_btn.customContextMenuRequested.connect(lambda _: self.update_btn.showMenu())
+        self.update_btn.setToolTip(tr("单击检查更新，右键或长按打开版本菜单",
+                                      "Click to check updates. Right-click or hold for version options."))
         if _FROZEN and sys.platform == "win32":
             advanced = update_menu.addMenu(tr("更多更新选项", "More update options"))
             advanced.addAction(tr("从本地 ZIP 更新", "Install local ZIP"), self._local_update)
@@ -2696,20 +2959,19 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.auto_check.setCheckable(True)
             self.auto_check.setChecked(self.qsettings.value("checkUpdates", True, type=bool))
             self.auto_check.toggled.connect(lambda enabled: self.qsettings.setValue("checkUpdates", enabled))
-        header.addStretch(1)
-        header.addWidget(self.update_btn)
-        self.channel_panel_btn = QtWidgets.QToolButton()
-        self.channel_panel_btn.setText(tr("通道"))
+        self.header_gap = QtWidgets.QWidget()
+        self.header_gap.setStyleSheet("background:transparent;")
+        header.addWidget(self.header_gap, 1)
+        self.channel_panel_btn = SidebarToggle()
+        self.channel_panel_btn.setToolTip(tr("展开或收起数据栏", "Toggle data sidebar"))
         self.channel_panel_btn.setCheckable(True)
         self.channel_panel_btn.toggled.connect(self._toggle_channel_sidebar)
         self.channel_panel_override = None
-        header.addWidget(self.channel_panel_btn)
-        self.fps_label = QtWidgets.QLabel(tr("0 帧/秒"))
-        self.fps_label.setMinimumWidth(72)
-        self.fps_label.setStyleSheet("color:#7d8fa3;")
-        self.receive_rate = self.fps_label
+
+        self.receive_rate = QtWidgets.QLabel(tr("0 帧/秒"))
         self.fps_label = QtWidgets.QLabel("— FPS")
         header.addWidget(self.fps_label)
+        header.insertWidget(header.indexOf(self.project_space), self.update_btn)
 
         main_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         main_split.setChildrenCollapsible(False)
@@ -2725,12 +2987,35 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.left_scroll = left
         self.center_pages = QtWidgets.QStackedWidget()
         self.center_pages.addWidget(self._build_plot_area())
+        self.header_tabs = PageTabs()
+        self.workspace_strip = WorkspaceStrip(self)
+        self.header_tabs.tabMoved.connect(self._move_workspace_tab)
+        self.header_tabs.tabBarDoubleClicked.connect(self._rename_workspace)
+        self.header_tabs.tabBarClicked.connect(self._close_plugin_details)
+        self.header_tabs.currentChanged.connect(self.workspace_tabs.setCurrentIndex)
+        self.header_tabs.tabCloseRequested.connect(self._close_workspace)
+        self.header_tabs.setToolTip(tr("拖动排序，双击重命名", "Drag to reorder, double-click to rename"))
+        self.header_tabs.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.header_tabs.customContextMenuRequested.connect(self._tab_context_menu)
+        header.insertWidget(header.indexOf(self.header_gap), self.workspace_strip, 1)
+        self._sync_header_tabs()
         self.can_workbench = CanWorkbench(self, _HERE,
             lambda: SettingsDialog(self, section_name="can").exec(), SKINS[self.theme])
         self.can_panel = self.can_workbench.panel
+        self.can_panel.pages.tabBar().hide()
+        self.can_panel.pages.currentChanged.connect(self._sync_can_selection)
         self.right_sidebar = self._build_channel_panel()
+        self.right_sidebar.setMinimumWidth(221 if self.integrated else 190)
         self.sidebar = QtWidgets.QStackedWidget()
-        self.sidebar.addWidget(left)
+        self.connection_pages = QtWidgets.QStackedWidget()
+        self.connection_pages.addWidget(left)
+        can_scroll = QtWidgets.QScrollArea()
+        can_scroll.setWidgetResizable(True)
+        can_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        can_scroll.setWidget(self.can_panel.connection_box)
+        self.connection_pages.addWidget(can_scroll)
+        self.sidebar.addWidget(self.connection_pages)
+        self.left_toggle.toggled.connect(lambda visible: self._slide_sidebar(self.sidebar, visible))
         top_split.addWidget(self.sidebar)
         top_split.addWidget(self.center_pages)
         top_split.addWidget(self.right_sidebar)
@@ -2768,19 +3053,46 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.sidebar_actions.addButton(button, index)
             rail.addWidget(button)
         self.connection_btn.setChecked(True)
-        self.sidebar_actions.idClicked.connect(self.sidebar.setCurrentIndex)
+        self.sidebar_actions.idClicked.connect(self._show_sidebar_page)
+        self.rail_marker = QtWidgets.QFrame(activity)
+        self.rail_marker.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.rail_marker.setFixedSize(3, 24)
+        self.rail_slide = QtCore.QPropertyAnimation(self.rail_marker, b"pos", self)
+        self.rail_slide.setDuration(160)
+        self.rail_slide.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self.left_toggle.toggled.connect(self.rail_marker.setVisible)
+        self.sidebar.currentChanged.connect(self._move_rail_marker)
+        QtCore.QTimer.singleShot(0, self, lambda: self._move_rail_marker(self.sidebar.currentIndex(), False))
         self.workbench_tabs.currentChanged.connect(self._switch_workbench)
-        self.workbench_tabs.currentChanged.connect(lambda index: tools_btn.setVisible(index == 0))
+
         self.bottom_tabs.currentChanged.connect(lambda index: self._update_ai_preview() if index == 1 else self._update_raw_view())
         rail.addStretch()
-        for button in (self.project_btn, self.settings_btn, self.help_btn):
+        for button in (self.settings_btn, self.help_btn):
             rail.addWidget(button)
         main_split.addWidget(self.bottom_tabs)
         main_split.setStretchFactor(0, 3)
         main_split.setStretchFactor(1, 1)
         main_split.setSizes([650, 245])
-        root.addWidget(main_split)
+        from app.ui.dock_layout import arrange
+        self.upper_split = top_split
+        self.main_split = main_split
+        main_split.splitterMoved.connect(self._fit_terminal_boundary)
+        self.top_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        self.top_split.setChildrenCollapsible(False)
+        self.top_split.addWidget(main_split)
+        self.top_split.splitterMoved.connect(self._remember_channel_width)
+        root.addWidget(self.top_split)
+        arrange(self, self.cfg.get("dock_mode", 3))
+        from app.ui.dock_layout import TerminalHeader
+        self.terminal_header = TerminalHeader(self)
+        self.bottom_tabs.setCornerWidget(self.terminal_header)
+        self.bottom_tabs.installEventFilter(self)
+        self.bottom_tabs.currentChanged.connect(self.terminal_header.arrange)
+        self.bottom_tabs.tabBarDoubleClicked.connect(self.terminal_header.collapse)
         self._install_header(central,header)
+        self.right_sidebar.installEventFilter(self)
+        QtCore.QTimer.singleShot(0, self._place_tabs)
+        self._place_tabs()
         self.drop_hint = QtWidgets.QFrame(self.centralWidget())
         self.drop_hint.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.drop_hint.setStyleSheet("background:rgba(119,159,223,45);border:2px solid #779FDF;border-radius:8px")
@@ -2798,29 +3110,68 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         for lbl in (self.receive_rate, self.rx_label, self.tx_label, self.frame_label, self.drop_label):
             lbl.setStyleSheet("color:#7d8fa3; padding:0 8px;")
             sb.addPermanentWidget(lbl)
+        self.update_btn.setStyleSheet("QToolButton {padding: 1px 6px; min-height: 18px;}"
+                                      "QToolButton::menu-indicator {image:none; width:0;}")
+
         sb.addWidget(self.state_label, 1)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_channel_sidebar()
         if hasattr(self, "fps_label"):
-            self.fps_label.setVisible(self.width() >= 970 * self.ui_zoom / 100)
-            self.project_caption.setVisible(self.width() >= 1060 * self.ui_zoom / 100)
-            compact = self.width() < 820 * self.ui_zoom / 100
+            compact = self.width() < 980 * self.ui_zoom / 100
             self.workbench_tabs.setTabText(0,"LOG" if compact else "INFINILOG")
             self.workbench_tabs.setTabText(1,"CAN" if compact else "INFINICAN")
-            self.channel_panel_btn.setText("◫" if compact else tr("通道"))
+            self._align_header()
+
 
     def _remember_channel_width(self, position, index):
         if self.right_sidebar.isVisible():
             self.channel_width = self.right_sidebar.width()
+            self._align_header()
             self._schedule_save()
+
+    def _move_rail_marker(self, index, animate=True):
+        button = self.sidebar_actions.button(index)
+        if button is None:
+            return
+        button.setChecked(True)
+        target = QtCore.QPoint(button.parentWidget().width() - self.rail_marker.width(), button.y() + (button.height() - self.rail_marker.height()) // 2)
+        self.rail_slide.stop()
+        if animate and self.style().styleHint(QtWidgets.QStyle.StyleHint.SH_Widget_Animate):
+            self.rail_slide.setStartValue(self.rail_marker.pos())
+            self.rail_slide.setEndValue(target)
+            self.rail_slide.start()
+        else:
+            self.rail_marker.move(target)
+
+    def _show_sidebar_page(self, index):
+        self.sidebar.setCurrentIndex(index)
+        self.left_toggle.setChecked(True)
+
+    def _slide_sidebar(self, panel, visible):
+        if not self.isVisible() or not self.style().styleHint(QtWidgets.QStyle.StyleHint.SH_Widget_Animate):
+            panel.setVisible(visible)
+            return
+        from app.ui.dock_layout import SidebarTransition
+        for side in (self.sidebar, self.right_sidebar):
+            previous = getattr(side, "_slide_overlay", None)
+            if previous:
+                previous.finish()
+        overlay = SidebarTransition(self, panel, visible)
+        panel._slide_overlay = overlay
+        panel.setVisible(visible)
+        panel.parentWidget().refresh()
+        self._align_header()
+        overlay.begin()
 
     def _toggle_channel_sidebar(self, visible):
         self.channel_panel_override = visible
+        self._slide_sidebar(self.right_sidebar, visible)
         self._update_channel_sidebar()
 
     def _switch_workbench(self, index):
+        self._sync_history_actions()
         # Coalesce intermediate splitter sizes into a single visible paint.
         if self.isVisible() and self.top_split.updatesEnabled():
             self.top_split.setUpdatesEnabled(False)
@@ -2829,8 +3180,19 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         # already uses the final viewport width.
         if index == 0:
             self._update_channel_sidebar()
+        self.connection_pages.setCurrentIndex(index)
+        self.terminal_pages.setCurrentIndex(index)
+        self.bottom_tabs.setTabText(self.send_tab, tr("发送报文", "Send frame") if index
+                                    else tr("串口终端", "Serial terminal"))
+        self.terminal_header.arrange()
+        self._switch_data_panel(index)
+        self._refresh_connection_lamp(time.perf_counter())
+        if self.sidebar.currentIndex() != 0 and index == 1:
+            self.sidebar.setCurrentIndex(0)
+            self._move_rail_marker(0)
         self.center_pages.setCurrentIndex(index)
         if index != 0:
+            self.workspace_strip.sync_can()
             self._update_channel_sidebar()
 
     def _finish_workbench_switch(self):
@@ -2845,12 +3207,13 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
     def _update_channel_sidebar(self):
         if not hasattr(self, "right_sidebar"):
             return
-        waveform = self.workbench_tabs.currentIndex() == 0
-        visible = self.channel_panel_override if self.channel_panel_override is not None else self.width() >= max(720, round(720 * self.ui_zoom / 100))
-        self.channel_panel_btn.setVisible(waveform)
+        visible = self.channel_panel_override if self.channel_panel_override is not None else self.width() >= max(900, round(900 * self.ui_zoom / 100))
+        self.channel_panel_btn.setVisible(True)
         with QtCore.QSignalBlocker(self.channel_panel_btn):
             self.channel_panel_btn.setChecked(visible)
-        self.right_sidebar.setVisible(waveform and visible)
+            self.channel_panel_btn.update()
+        self.right_sidebar.setVisible(visible)
+        self._place_tabs()
 
     def _build_left_panel(self) -> QtWidgets.QWidget:
         panel = QtWidgets.QWidget()
@@ -2859,7 +3222,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         v.setContentsMargins(2, 2, 2, 2)
         v.setSpacing(8)
 
-        g1 = QtWidgets.QGroupBox(tr("连接"))
+        g1 = QtWidgets.QGroupBox(tr("串口连接", "Serial connection"))
         f1 = QtWidgets.QFormLayout(g1)
         f1.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         f1.setContentsMargins(8, 8, 8, 8)
@@ -2914,7 +3277,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self._lamp_bytes = 0
         self._lamp_opened = None
         self._lamp_last_rx = None
-        btn_row.addWidget(self.connection_lamp)
+        self.connection_lamp.hide()
         btn_row.addWidget(self.connect_btn, 1)
         self.demo_btn.setObjectName("demoLink")
         self.demo_btn.setFlat(True)
@@ -3003,7 +3366,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.snap_spin.setRange(4, 60)
         self.snap_spin.setValue(int(self.snap_px))
         self.snap_spin.setSuffix(" px")
-        self.snap_spin.setEnabled(bool(self.snap_enabled))
+        self.snap_spin.setEnabled(self.snap_enabled and self.snap_mode == "point")
         self.snap_spin.valueChanged.connect(self._on_snap_changed)
         self.snap_mode_combo = QtWidgets.QComboBox()
         self.snap_mode_combo.addItem(tr("最近一点"), "point")
@@ -3011,9 +3374,14 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         si = self.snap_mode_combo.findData(self.snap_mode)
         self.snap_mode_combo.setCurrentIndex(max(0, si))
         self.snap_mode_combo.currentIndexChanged.connect(self._on_snap_changed)
-        f3.addRow(self.snap_cb)
-        f3.addRow(tr("吸附范围"), self.snap_spin)
-        f3.addRow(tr("模式"), self.snap_mode_combo)
+        self.snap_mode_combo.activated.connect(self._activate_cursor_mode)
+        self.snap_cb.clicked.connect(lambda checked: self._activate_cursor_mode() if checked else None)
+        for option in (self.snap_cb, self.snap_spin, self.snap_mode_combo):
+            option.setParent(self.window_spin.parentWidget())
+            option.hide()
+        self.cursor_settings_btn = settings = QtWidgets.QPushButton(tr("通道与光标设置", "Channels and cursor"))
+        settings.clicked.connect(lambda: self._show_settings("channels"))
+        f3.addRow(settings)
 
         self.rx_pause_btn = QtWidgets.QPushButton(tr("停止接收"))
         self.rx_pause_btn.setCheckable(True)
@@ -3022,18 +3390,14 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         )
         self.rx_pause_btn.toggled.connect(self._on_rx_pause)
         self.rx_pause_btn.setEnabled(False)
-        f3.addRow(self.rx_pause_btn)
+        self.rx_pause_btn.hide()
 
-        self.pause_btn = QtWidgets.QPushButton(tr("冻结画面"))
+        self.workspace_menu.addSeparator()
+        self.pause_btn = self.workspace_menu.addAction(tr("冻结画面"))
         self.pause_btn.setCheckable(True)
         self.pause_btn.toggled.connect(self._on_pause)
         self.pause_btn.setToolTip(tr("只冻结绘图刷新，串口和缓冲继续接收"))
-        self.clear_btn = QtWidgets.QPushButton(tr("清空"))
-        self.clear_btn.clicked.connect(self._clear_data)
-        row2 = QtWidgets.QHBoxLayout()
-        row2.addWidget(self.pause_btn)
-        row2.addWidget(self.clear_btn)
-        f3.addRow(row2)
+        self.clear_btn = self.workspace_menu.addAction(tr("清空数据…", "Clear data…"), self._clear_data)
         v.addWidget(g3)
         v.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
         for group in (g1, g2, g3):
@@ -3094,23 +3458,38 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.workspace_tabs.tabCloseRequested.connect(self._close_workspace)
         self.workspace_tabs.currentChanged.connect(self._switch_workspace)
         self.workspace_tabs.tabBarDoubleClicked.connect(self._rename_workspace)
-        self.ws_add_btn = QtWidgets.QToolButton()
-        self.ws_add_btn.setIcon(plot_action_icon("add"))
+        self.ws_add_btn = Symbol("add", tr("新建工作区", "New workspace"), None)
         self.ws_add_btn.setObjectName("topIcon")
         self.ws_add_btn.setToolTip(tr("新建工作区"))
-        self.ws_add_btn.setFixedSize(26, 26)
         self.ws_add_btn.clicked.connect(self._add_workspace)
         corner = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(corner)
-        row.setContentsMargins(3,3,4,5)
-        row.setSpacing(6)
-        self.lock_btn = Symbol("lock",tr("锁定布局","Lock layout"),self._lock_workspace)
-        for button in (self.tools_btn,self.lock_btn,self.ws_add_btn):
-            button.setStyleSheet("QToolButton { min-height: 0; padding: 0 5px; }")
-            button.setFixedHeight(26)
+        row.setContentsMargins(0, 0, 3, 0)
+        row.setSpacing(1)
+        self.lock_btn = Symbol("lock", tr("锁定布局", "Lock layout"), self._lock_workspace)
+        self.left_toggle = SidebarToggle()
+        self.left_toggle.setProperty("leftSide", True)
+        self.left_toggle.setCheckable(True)
+        self.left_toggle.setChecked(True)
+        self.left_toggle.setToolTip(tr("展开或收起左栏", "Toggle left sidebar"))
+        self.page_list = Symbol("pages", tr("切换工作区", "Switch workspace"), None)
+        self.page_list.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QtWidgets.QMenu(self.page_list)
+        menu.aboutToShow.connect(self._populate_pages)
+        self.page_list.setMenu(menu)
+        for button in (self.lock_btn, self.tools_btn, self.page_list,
+                       self.left_toggle, self.channel_panel_btn):
+            button.setFixedSize(30, 30)
+            button.setStyleSheet("QToolButton { padding:0; min-height:0; border:0; }"
+                                 "QToolButton::menu-indicator { image:none; width:0; }")
             row.addWidget(button)
-        self.workspace_tabs.setCornerWidget(corner, QtCore.Qt.Corner.TopRightCorner)
-        v.addWidget(self.workspace_tabs, 1)
+        self.ws_add_btn.setFixedSize(30, 30)
+        self.ws_add_btn.setStyleSheet("QToolButton { padding:0; border:0; min-height:0; }")
+        self.workspace_corner = corner
+        self.workspace_tabs.tabBar().hide()
+        self.plot_pages = QtWidgets.QStackedWidget()
+        self.plot_pages.addWidget(self.workspace_tabs)
+        v.addWidget(self.plot_pages, 1)
 
         self.workspace_tabs.blockSignals(True)
         saved_ws = self.cfg.get("workspaces") if isinstance(self.cfg.get("workspaces"), list) else []
@@ -3146,6 +3525,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         layout_scroll = QtWidgets.QScrollArea()
         layout_scroll.setWidgetResizable(True)
+        layout_scroll.setSizeAdjustPolicy(QtWidgets.QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         layout_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         host = WorkbenchSurface()
         host.setObjectName("workspaceSurface")
@@ -3167,7 +3547,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             "id": ws_cfg.get("id") or tree.uid(),
             "locked": bool(ws_cfg.get("layout_locked", False)),
             "tree": ws_cfg.get("layout"),
-            "undo": [],
+            "undo": [], "redo": [],
             "page": page,
             "scroll": layout_scroll,
             "host": host,
@@ -3175,15 +3555,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             "splitter": splitter,
             "panels": [],
             "maximized": None,
-            "bottom_handle": None,
         }
-        bottom_handle = BottomResizeHandle(
-            lambda w=ws: self._bottom_resize_start(w),
-            lambda delta, w=ws: self._bottom_resize_move(w, delta),
-            parent=host,
-        )
-        ws["bottom_handle"] = bottom_handle
-        host_layout.addWidget(bottom_handle, 0)
         self.workspaces.append(ws)
         self.workspace_tabs.addTab(page, name)
         self._refresh_tab_buttons()
@@ -3207,6 +3579,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             raise RuntimeError("no workspace")
         if cfg.get("type", "plot") != "plot":
             panel = Component(self, cfg, PanelGrip())
+            panel.frosted = self.theme != "classic"
             if panel.view:
                 panel.view.apply_skin(SKINS[self.theme])
             if panel.view:
@@ -3263,10 +3636,22 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         )
         panel.set_snap(self.snap_enabled, self.snap_px, self.snap_near_point, self.snap_mode)
         panel.set_interaction_options(self.auto_unfollow_zoom, self.auto_unfollow_drag)
+        panel.sample_lookup = self._lookup_sample(panel)
         panel.changed.connect(lambda p=panel: self._on_panel_changed(p))
         panel.close_requested.connect(lambda p=panel: self._remove_panel(p))
         panel.marker_requested.connect(self._add_marker_at)
         panel.plot.viewport().installEventFilter(self)
+        panel.mark_click = MarkClick(panel.plot.viewport(), lambda: dict(MARKER_MODIFIERS).get(self.marker_modifier))
+        def mark_position(point):
+            view = panel.plot.getViewBox()
+            scene = panel.plot.mapToScene(point.toPoint())
+            if view.sceneBoundingRect().contains(scene):
+                self._add_marker_at(view.mapSceneToView(scene).x(), prompt=False)
+        panel.mark_click.marked.connect(mark_position)
+        # Handle reading drags before the Ctrl+click marker shortcut.
+        panel.plot.viewport().installEventFilter(panel.readout_layout)
+        panel.readout_layout.restore(cfg.get("reading_positions"))
+        self._style_readings(panel)
         panel.plot.range_export_requested.connect(lambda: self._export_region(panel))
         panel.marker_delete_requested.connect(self._delete_marker_at)
         panel.maximize_requested.connect(lambda p=panel: self._toggle_maximize(p))
@@ -3430,39 +3815,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         except (OSError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, tr("配置模板", "Configuration template"), str(exc))
 
-    def _bottom_resize_start(self, ws: dict) -> None:
-        splitter = ws.get("splitter")
-        if splitter is None:
-            return
-        sizes = list(splitter.sizes())
-        if not sizes:
-            return
-        ws["_bottom_sizes"] = sizes
-        ws["_bottom_last"] = sizes[-1]
-        ws["_bottom_host"] = max(ws["host"].height(), sum(sizes))
-
-    def _bottom_resize_move(self, ws: dict, delta: int) -> None:
-        if ws["locked"]:
-            return
-        splitter = ws.get("splitter")
-        sizes = ws.get("_bottom_sizes")
-        last0 = ws.get("_bottom_last")
-        host0 = ws.get("_bottom_host")
-        if splitter is None or sizes is None or last0 is None or host0 is None:
-            return
-        delta = int(delta)
-        if last0 + delta < 160:
-            delta = 160 - last0
-        if host0 + delta < 160:
-            delta = 160 - host0
-        target = list(sizes)
-        target[-1] = last0 + delta
-        ws["host"].setMinimumHeight(max(0, host0 + delta))
-        ws["layout"].activate()
-        splitter.setSizes(target)
-        if not ws["maximized"] and isinstance(ws["tree"],dict):
-            ws["tree"]["sizes"] = [max(1,n) for n in splitter.sizes()]
-            self._schedule_save()
+    def _fit_terminal_boundary(self, *_):
+        # A previously dragged bottom edge must not pin an obsolete canvas
+        # height after the user gives more room to the terminal.
+        for ws in self.workspaces:
+            ws["host"].setMinimumHeight(0)
 
     def _reset_all_window_sizes(self) -> None:
         for ws in self.workspaces:
@@ -3489,20 +3846,134 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         menu = QtWidgets.QMenu(self)
         menu.addAction(tr("新建工作区"), self._add_workspace)
         menu.addAction(tr("重置所有窗口大小"), self._reset_all_window_sizes)
-        menu.exec(self.workspace_tabs.tabBar().mapToGlobal(pos))
+        menu.exec(self.sender().mapToGlobal(pos))
+
+    def _move_workspace_tab(self, source, destination):
+        self.workspace_tabs.tabBar().moveTab(source, destination)
+
+    def _sync_header_tabs(self):
+        if not hasattr(self, "header_tabs"):
+            return
+        bar = self.header_tabs
+        with QtCore.QSignalBlocker(bar):
+            n = self.workspace_tabs.count()
+            while bar.count() > n:
+                bar.removeTab(bar.count()-1)
+            for i in range(n):
+                name = self.workspace_tabs.tabText(i)
+                if i == bar.count():
+                    bar.addTab(name)
+                else:
+                    bar.setTabText(i, name)
+            for index in range(n):
+                side = QtWidgets.QTabBar.ButtonPosition.RightSide
+                btn = bar.tabButton(index, side)
+                if btn is None:
+                    btn = TabClose(bar)
+                    btn.setObjectName("tabClose")
+                    btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+                    btn.setToolTip(tr("关闭工作区"))
+                    btn.setFixedSize(20,20)
+                    btn.setAccessibleName(tr("关闭工作区", "Close workspace"))
+                    btn.clicked.connect(lambda _, button=btn: self._close_workspace(
+                        bar.tabAt(button.mapTo(bar,button.rect().center()))))
+                    bar.setTabButton(index,side,btn)
+                btn.setVisible(n>1)
+                btn.setStyleSheet("QToolButton {padding:0; min-height:0; border:0; background:transparent;}")
+                btn.setEnabled(not self.workspaces[index]["locked"])
+            current = self.workspace_tabs.currentIndex()
+            if current >= 0:
+                bar.setTabVisible(current, True)
+                bar.setCurrentIndex(current)
+
+        if bar.previous != bar.currentIndex():
+            bar.animate_selection(bar.currentIndex())
+        self.workspace_strip.arrange()
+        bar.refresh_hover()
+
+    def _sync_can_selection(self, index):
+        if index >= 0 and self.workbench_tabs.currentIndex() == 1:
+            self.workspace_strip.sync_can()
+
+    def _populate_pages(self):
+        menu = self.page_list.menu()
+        menu.clear()
+        if self.workbench_tabs.currentIndex() != 0:
+            self.workspace_strip.sync_can()
+            bar = self.workspace_strip.can_tabs
+            for i in range(bar.count()):
+                action = menu.addAction(bar.tabText(i))
+                action.setCheckable(True)
+                action.setChecked(i == bar.currentIndex())
+                action.triggered.connect(lambda _, j=i: bar.setCurrentIndex(j))
+            return
+        for index in range(self.workspace_tabs.count()):
+            action = menu.addAction(self.workspace_tabs.tabText(index).replace("&", "&&"))
+            action.setCheckable(True)
+            action.setChecked(index == self.current_workspace)
+            action.triggered.connect(lambda _, i=index: self._activate_page(i))
+
+    def _activate_page(self, index):
+        self._close_plugin_details()
+        self.workspace_tabs.setCurrentIndex(index)
+
+    def _place_tabs(self):
+        if not hasattr(self, "title_strip"):
+            return
+        strip = self.workspace_strip
+        self._align_header()
+        self.workspace_tabs.tabBar().hide()
+        strip.arrange()
+
+    def _align_header(self):
+        # Leave room for the full workbench names even with long project titles.
+        if not hasattr(self, "title_strip"):
+            return
+        x = self.center_pages.mapTo(self, QtCore.QPoint()).x()
+        fixed = (self.quick_connect.width() + 54 + self.update_btn.sizeHint().width()
+                 + self.undo_btn.width() + self.redo_btn.width())
+        space = max(0, x - fixed) if self.sidebar.isVisible() else 0
+        caption = self.project_caption
+        text = caption.toolTip()
+        used = min(space, caption.fontMetrics().horizontalAdvance(text) + 12) if space >= 52 else 0
+        caption.setVisible(bool(used))
+        self.project_btn.setFixedWidth(38 + used)
+        caption.setGeometry(37, 0, max(0, used - 5), self.project_btn.height())
+        caption.setText(caption.fontMetrics().elidedText(text, QtCore.Qt.TextElideMode.ElideMiddle, caption.width()))
+        self.project_space.setFixedWidth(space - used)
+        width = max(55, self.fps_label.fontMetrics().horizontalAdvance("888 FPS") + 8)
+        layout = self.title_strip.layout()
+        tail = sum(layout.itemAt(i).widget().width() + layout.spacing()
+                   for i in range(layout.indexOf(self.pin_button), layout.count()))
+        minimum = width + tail - 4
+        if self.right_sidebar.minimumWidth() != minimum:
+            self.right_sidebar.setMinimumWidth(minimum)
+        if self.right_sidebar.isVisible():
+            right_x = self.right_sidebar.mapTo(self, QtCore.QPoint()).x() - self.title_strip.mapTo(self, QtCore.QPoint()).x()
+            width = max(width, self.title_strip.width() - right_x - tail + 1)
+        if self.fps_label.minimumWidth() != width:
+            self.fps_label.setFixedWidth(width)
+
+        # Keep one full page, Add and all workspace actions accessible even
+        # when the two sidebars have been stretched independently.
+        if not hasattr(self, "workspace_strip"):
+            return
+        reserved = sum(layout.itemAt(i).widget().width() + layout.spacing()
+                       for i in range(layout.count())
+                       if layout.itemAt(i).widget() not in (self.workspace_strip, self.header_gap))
+        wide = self.width() - reserved >= 350
+        strip = self.workspace_strip
+        if wide and strip.parentWidget() is not self.title_strip:
+            header = self.title_strip.layout()
+            header.insertWidget(header.indexOf(self.header_gap), strip, 1)
+        elif not wide and strip.parentWidget() is self.title_strip:
+            self.centralWidget().layout().insertWidget(1, strip)
+        self.header_gap.setVisible(not wide)
+        strip.show()
+        strip.arrange()
 
     def _refresh_tab_buttons(self) -> None:
-        bar = self.workspace_tabs.tabBar()
-        for i in range(self.workspace_tabs.count()):
-            btn = QtWidgets.QToolButton()
-            btn.setText("×")
-            btn.setObjectName("tabClose")
-            btn.setToolTip(tr("关闭工作区"))
-            btn.setFixedSize(17, 17)
-            btn.setVisible(self.workspace_tabs.count() > 1)
-            btn.setEnabled(not self.workspaces[i]["locked"])
-            btn.clicked.connect(lambda _=False, idx=i: self._close_workspace(idx))
-            bar.setTabButton(i, QtWidgets.QTabBar.ButtonPosition.RightSide, btn)
+        self._sync_header_tabs()
 
     def _move_workspace(self, old, new):
         self.workspaces.insert(new, self.workspaces.pop(old))
@@ -3510,10 +3981,24 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self._switch_workspace(self.workspace_tabs.currentIndex())
         self._schedule_save()
 
+    def _close_plugin_details(self, *_):
+        if self.plot_pages.count()>1:
+            page = self.plot_pages.widget(1)
+            self.plot_pages.setCurrentIndex(0)
+            self.plot_pages.removeWidget(page)
+            page.deleteLater()
+
+    def _open_plugin_details(self, page):
+        self.workbench_tabs.setCurrentIndex(0)
+        self._close_plugin_details()
+        self.plot_pages.addWidget(page)
+        self.plot_pages.setCurrentWidget(page)
+
     def _switch_workspace(self, index: int) -> None:
         if index < 0 or index >= len(self.workspaces):
             return
         self.current_workspace = index
+        self._sync_header_tabs()
         self._sync_lock(self.workspaces[index])
         self._refresh_markers()
         self._update_plots_from_buffer()
@@ -3575,6 +4060,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if ok and name.strip():
             ws["name"] = name.strip()[:24]
             self.workspace_tabs.setTabText(index, ws["name"])
+            self._sync_header_tabs()
             self._schedule_save()
 
     def _add_panel(self) -> None:
@@ -3630,6 +4116,19 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.tutorial_seen = True
             self._schedule_save()
 
+    def keyPressEvent(self, event):
+        # Editors consume their own Undo/Redo before events reach the window.
+        focus = QtWidgets.QApplication.focusWidget()
+        editors = (QtWidgets.QLineEdit, QtWidgets.QPlainTextEdit, QtWidgets.QTextEdit,
+                   QtWidgets.QAbstractSpinBox)
+        if event.modifiers() == QtCore.Qt.ControlModifier and not isinstance(focus, editors):
+            key = {QtCore.Qt.Key_Z: "undo", QtCore.Qt.Key_Y: "redo"}.get(event.key())
+            if key and self.layout_actions[key].isEnabled():
+                self.layout_actions[key].trigger()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def _install_shortcuts(self):
         for shortcut in self._shortcuts:
             shortcut.setEnabled(False)
@@ -3652,7 +4151,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self._follow_all()
             return
         if action == "pause_btn":
-            self.pause_btn.click()
+            self.pause_btn.trigger()
             return
         if action == "marker":
             latest = self.buffer.latest_ts()
@@ -3670,28 +4169,25 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 control.click()
 
     def eventFilter(self, watched, event):
+        if event.type() in (QtCore.QEvent.Type.Move, QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.Show) and watched is getattr(self, "right_sidebar", None):
+            self._align_header()
+        if event.type() == QtCore.QEvent.Type.Resize and watched is getattr(self, "bottom_tabs", None) and hasattr(self, "terminal_header"):
+            self.terminal_header.arrange()
         if event.type() in (QtCore.QEvent.Type.Show, QtCore.QEvent.Type.Resize) and watched.property("comboPopup"):
             path = QtGui.QPainterPath()
             path.addRoundedRect(QtCore.QRectF(watched.rect()),8,8)
             watched.setMask(QtGui.QRegion(path.toFillPolygon().toPolygon()))
-        if event.type() == QtCore.QEvent.Type.Paint and hasattr(self,"_paint_pending"):
+        if (event.type() == QtCore.QEvent.Type.Paint and hasattr(self,"_paint_pending")
+                and (self.center_pages.currentIndex() != 0 or
+                     (getattr(self,"_awaiting_plot_paint",False)
+                      and isinstance(watched.parent(),ChinesePlotWidget)))):
+            self._awaiting_plot_paint = False
             if not self._paint_pending:
                 self._paint_pending = True
                 QtCore.QTimer.singleShot(0,self,self._paint_done)
         if event.type() in (QtCore.QEvent.Type.DragEnter,QtCore.QEvent.Type.DragMove,QtCore.QEvent.Type.Drop,QtCore.QEvent.Type.DragLeave):
             if isinstance(watched,(PlotPanel,Component,WorkbenchSurface)) and self._card_event(watched,event):
                 return True
-        if (event.type() == QtCore.QEvent.Type.MouseButtonPress
-                and event.button() == QtCore.Qt.MouseButton.LeftButton):
-            modifier = dict(MARKER_MODIFIERS).get(self.marker_modifier)
-            if modifier is not None and event.modifiers() == modifier:
-                for panel in self.panels:
-                    if panel.plot.viewport() is watched:
-                        view = panel.plot.getViewBox()
-                        scene = panel.plot.mapToScene(event.position().toPoint())
-                        if view.sceneBoundingRect().contains(scene):
-                            self._add_marker_at(view.mapSceneToView(scene).x(), prompt=False)
-                            return True
         return super().eventFilter(watched, event)
 
     def _show_help(self) -> None:
@@ -3740,8 +4236,20 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
-    def _show_settings(self) -> None:
-        SettingsDialog(self).exec()
+    def _show_settings(self, section="") -> None:
+        dialog = SettingsDialog(self, section_name=section)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _style_readings(self, panel):
+        panel.line_width = self.line_width
+        panel._display_ts = None
+        panel.readout_opacity = self.readout_opacity
+        panel.readout_layout.separate = self.separate_readings
+        for item in panel.readout_items.values():
+            item.fill = pg.mkBrush(10, 16, 22, round(2.55*self.readout_opacity))
+            item.update()
+        panel.readout_layout.arrange()
 
     # ------------------------------------------------------------- markers
     def _refresh_markers(self) -> None:
@@ -3799,6 +4307,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 tr("标记名称（可留空）", "Marker name (optional)"), QtWidgets.QLineEdit.EchoMode.Normal, default)
             if not ok:
                 return
+        self._remember_markers()
         self.markers.append({"t": t, "label": str(text).strip()[:40], "visible": True})
         self.markers.sort(key=lambda m: float(m.get("t", 0.0)))
         self._refresh_markers()
@@ -3807,6 +4316,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
 
     def _on_marker_visible(self, index: int, checked: bool) -> None:
         if 0 <= index < len(self.markers):
+            if self.markers[index].get("visible", True) == bool(checked):
+                return
+            self._remember_markers()
             self.markers[index]["visible"] = bool(checked)
             self._refresh_markers()
             self._schedule_save()
@@ -3816,12 +4328,14 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             label = str(text).strip()[:40]
             if self.markers[index].get("label", "") == label:
                 return
+            self._remember_markers()
             self.markers[index]["label"] = label
             self._refresh_markers()
             self._schedule_save()
 
     def _delete_marker(self, index: int) -> None:
         if 0 <= index < len(self.markers):
+            self._remember_markers()
             self.markers.pop(index)
             self._refresh_markers()
             self._refresh_marker_table()
@@ -3838,6 +4352,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if abs(float(self.markers[idx].get("t", 0.0)) - target) > 1e-6:
             return
         label = str(self.markers[idx].get("label", ""))
+        self._remember_markers()
         self.markers.pop(idx)
         self._refresh_markers()
         self._refresh_marker_table()
@@ -3851,6 +4366,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if not rows:
             self.statusBar().showMessage(tr("请先在标记表格里选中要删除的行", "Select marker rows to delete"), 3000)
             return
+        self._remember_markers()
         for row in rows:
             if 0 <= row < len(self.markers):
                 self.markers.pop(row)
@@ -3869,6 +4385,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         box.exec()
         if box.clickedButton() is not yes:
             return
+        self._remember_markers()
         self.markers.clear()
         self._refresh_markers()
         self._refresh_marker_table()
@@ -3884,16 +4401,63 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self._refresh_markers()
         self._schedule_save()
 
+    def _activate_cursor_mode(self, *_):
+        self.snap_cb.setChecked(True)
+        for panel in self.panels:
+            panel.crosshair.setChecked(True)
+        self._on_snap_changed()
+
     def _on_snap_changed(self, *args) -> None:
         self.snap_enabled = bool(self.snap_cb.isChecked())
         self.snap_px = int(self.snap_spin.value())
         if hasattr(self, "snap_mode_combo"):
             self.snap_mode = str(self.snap_mode_combo.currentData() or "point")
-        self.snap_spin.setEnabled(self.snap_enabled)
+        self.snap_spin.setEnabled(self.snap_enabled and self.snap_mode == "point")
         for panel in self._all_panels():
             panel.set_snap(self.snap_enabled, self.snap_px, self.snap_near_point, self.snap_mode)
+            panel.sample_lookup = self._lookup_sample(panel)
+            if panel._last_mouse_scene is not None:
+                panel._on_mouse_moved(panel._last_mouse_scene)
             panel.set_interaction_options(self.auto_unfollow_zoom, self.auto_unfollow_drag)
         self._schedule_save()
+
+    def _lookup_sample(self, panel):
+        return lambda x: self.buffer.nearest_sample(x, *panel.plot.viewRange()[0])
+
+    def _switch_data_panel(self, index):
+        self._data_selections[self.data_primary.currentIndex()] = self.data_tabs.currentIndex()
+        self.data_primary.setCurrentIndex(index)
+        self._can_context_changed()
+        self.data_tabs.setTabText(1, tr("数据源", "Sources") if index else tr("CAN 数据", "CAN data"))
+        self.data_tabs.setCurrentIndex(self._data_selections[index])
+        self._place_sources()
+
+    def _place_sources(self, *_):
+        self.data_tabs.setVisible(not self.stack_sources)
+        for i in range(self.data_pages.count()):
+            self.data_pages.widget(i).setVisible(self.stack_sources or self.data_tabs.currentIndex()==i)
+        if self.stack_sources:
+            self.data_pages.setSizes([380,240])
+
+    def _inspect_can_row(self, index):
+        if index.isValid():
+            self.data_tabs.setCurrentIndex(0)
+            if self.right_sidebar.isHidden():
+                self.channel_panel_btn.setChecked(True)
+                self._update_channel_sidebar()
+
+    def _can_context_changed(self, *_):
+        if not self.data_primary.currentIndex():
+            self.data_tabs.setTabText(0, tr("通道数据", "Channels"))
+            return
+        page = self.can_panel.pages.currentWidget()
+        controls = getattr(page, "controls", None)
+        if controls is not None and self.can_context.indexOf(controls) < 0:
+            self.can_context.addWidget(controls)
+        self.can_context.setCurrentWidget(controls or self.can_panel.detail)
+        self.data_tabs.setTabText(0, tr("电机调试", "Motor tools") if controls else tr("报文详情", "Frame details"))
+        if controls is not None:
+            self.data_tabs.setCurrentIndex(0)
 
     def _build_channel_panel(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
@@ -3902,7 +4466,18 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         v.setContentsMargins(2, 0, 2, 2)
         v.setSpacing(1)
 
-        g = QtWidgets.QGroupBox(tr("通道数据"))
+        from app.ui.titlebar import ModeTabs
+        self.data_tabs = ModeTabs()
+        self.data_tabs.setFixedHeight(34)
+        self.data_tabs.setExpanding(True)
+        self.data_tabs.addTab(tr("通道数据","Channels"))
+        self.data_tabs.addTab(tr("CAN 数据","CAN data"))
+        v.addWidget(self.data_tabs)
+        self.data_pages = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.data_pages.setChildrenCollapsible(False)
+        self.stack_sources = bool(self.cfg.get("stack_sources", False))
+        v.addWidget(self.data_pages, 1)
+        g = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(g)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(4)
@@ -3910,11 +4485,17 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         head = QtWidgets.QHBoxLayout()
         self.channel_count_label = QtWidgets.QLabel(tr("通道数 {}", "{} channels").format(self.channel_count))
         self.channel_count_label.setStyleSheet("font-weight:600;")
-        self.reset_names_btn = QtWidgets.QPushButton(tr("重置名称"))
-        self.reset_names_btn.setToolTip(tr("把所有通道名恢复为 通道1、通道2 ..."))
-        self.reset_names_btn.clicked.connect(self._reset_names)
-        head.addWidget(self.channel_count_label)
-        head.addStretch(1)
+        self.reset_names_btn = QtWidgets.QToolButton()
+        self.reset_names_btn.setText(tr("通道设置", "Channels"))
+        self.reset_names_btn.setStyleSheet("QToolButton { padding: 2px 8px; } QToolButton::menu-indicator { width: 0; image: none; }")
+        self.reset_names_btn.setToolTip(tr("通道工具", "Channel tools"))
+        options = QtWidgets.QMenu(self.reset_names_btn)
+        options.addAction(tr("通道设置…", "Channel settings…"), lambda: self._show_settings("channels"))
+        options.addAction(tr("数据质量", "Data quality"), lambda: scope_tools.show_quality(self))
+        options.addAction(tr("重置名称", "Reset names"), self._reset_names)
+        self.reset_names_btn.setMenu(options)
+        self.reset_names_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        head.addWidget(self.channel_count_label, 1)
         head.addWidget(self.reset_names_btn)
         lay.addLayout(head)
 
@@ -3927,11 +4508,40 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.channel_layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self.channel_scroll.setWidget(self.channel_host)
         lay.addWidget(self.channel_scroll, 1)
-        v.addWidget(g, 1)
-
+        self.data_primary = QtWidgets.QStackedWidget()
+        self.data_primary.addWidget(g)
+        self.can_context = QtWidgets.QStackedWidget()
+        self.can_context.addWidget(self.can_panel.detail)
+        self.data_primary.addWidget(self.can_context)
+        self.can_panel.pages.currentChanged.connect(self._can_context_changed)
+        self.can_panel.table.clicked.connect(self._inspect_can_row)
+        self.data_pages.addWidget(self.data_primary)
+        self._data_selections = [0, 0]
+        can_sources = QtWidgets.QWidget()
+        stack = QtWidgets.QVBoxLayout(can_sources)
         self.source_tree = scope_tools.SourceTree(self)
-        lay.addWidget(self.source_tree)
-        self.sources_btn = QtWidgets.QPushButton(tr("电机与计算通道…","Motor and math channels…"))
+        filters = QtWidgets.QHBoxLayout()
+        self.signal_filter = QtWidgets.QLineEdit()
+        self.signal_filter.setPlaceholderText(tr("搜索分组或信号", "Filter sources"))
+        self.signal_filter.setClearButtonEnabled(True)
+        self.signal_filter.setMinimumWidth(40)
+        self.signal_filter.textChanged.connect(self.source_tree.filter_rows)
+        filters.addWidget(self.signal_filter, 1)
+        expand = QtWidgets.QToolButton()
+        expand.setText("⇵")
+        expand.setToolTip(tr("展开或折叠全部", "Expand or collapse all"))
+        expand.clicked.connect(self.source_tree.toggle_groups)
+        filters.addWidget(expand)
+        stack.addLayout(filters)
+        self.empty_sources = QtWidgets.QLabel(tr("暂无信号 · 从数据源添加", "No signals · Add a data source"))
+        self.empty_sources.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        stack.addWidget(self.empty_sources)
+        stack.setContentsMargins(4, 4, 4, 4)
+        stack.addWidget(self.source_tree, 1)
+        self.data_pages.addWidget(can_sources)
+        self.data_tabs.currentChanged.connect(self._place_sources)
+        self._place_sources()
+        self.sources_btn = QtWidgets.QPushButton(tr("数据源","Data sources"))
         def choose_panel():
             if not self.panels:
                 return
@@ -3943,12 +4553,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.sources_btn.clicked.connect(choose_panel)
         tools = QtWidgets.QHBoxLayout()
         tools.addWidget(self.sources_btn,1)
-        quality = QtWidgets.QToolButton()
-        quality.setText(tr("质量","Quality"))
-        quality.setToolTip(tr("采集、录制和订阅状态","Capture, recording and subscriptions"))
-        quality.clicked.connect(lambda:scope_tools.show_quality(self))
-        tools.addWidget(quality)
-        lay.addLayout(tools)
+        v.addLayout(tools)
         self._rebuild_channel_rows(self.channel_count)
         return w
 
@@ -3981,6 +4586,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
 
     def _build_bottom_tabs(self) -> QtWidgets.QTabWidget:
         tabs = QtWidgets.QTabWidget()
+        tabs.setTabBar(ModeTabs())
         tabs.setObjectName("utilityTabs")
 
         raw = QtWidgets.QWidget()
@@ -3990,13 +4596,15 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         rv.setSpacing(4)
 
         rbar = QtWidgets.QHBoxLayout()
-        rbar.addWidget(QtWidgets.QLabel(tr("显示")))
         self.raw_mode = QtWidgets.QComboBox()
         self.raw_mode.addItem(tr("文本"), "ASCII")
-        self.raw_mode.addItem(tr("十六进制"), "HEX")
+        self.raw_mode.addItem("HEX", "HEX")
+        self.raw_mode.addItem(tr("协议帧", "Frames"), "FRAMES")
+        self.raw_mode.setToolTip(tr("协议帧按换行或 JustFloat 帧尾合并，时间为首批字节到达时间。RawData 使用原始十六进制。",
+                                    "Frames use newline or JustFloat boundaries and the first chunk time. RawData uses hex."))
         rbar.addWidget(self.raw_mode)
 
-        self.raw_ts = QtWidgets.QCheckBox(tr("时间戳"))
+        self.raw_ts = QtWidgets.QCheckBox(tr("时间戳", "Timestamp"))
         self.raw_ts.setToolTip(tr("文本按行显示首批接收时间，精确到毫秒。", "Text lines show the first received chunk time in milliseconds."))
         rbar.addWidget(self.raw_ts)
 
@@ -4006,7 +4614,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                                         "Keep the port open while discarding incoming samples."))
         self.raw_pause_btn.toggled.connect(self._on_raw_pause)
         self.raw_pause_btn.setEnabled(False)
-        rbar.addWidget(self.raw_pause_btn)
+        self.raw_pause_btn.hide()
 
         self.raw_clear_btn = QtWidgets.QPushButton(tr("清空"))
         self.raw_clear_btn.clicked.connect(self._clear_raw)
@@ -4021,7 +4629,13 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.raw_info = QtWidgets.QLabel("0 B")
         self.raw_info.setStyleSheet("color:#7d8fa3;")
         rbar.addWidget(self.raw_info)
-        rv.addLayout(rbar)
+        self.terminal_tools = QtWidgets.QWidget()
+        self.terminal_tools.setLayout(rbar)
+        rbar.setContentsMargins(0, 0, 0, 0)
+        rbar.setSpacing(4)
+        self.terminal_tools.setObjectName("terminalTools")
+        self.terminal_tools.setStyleSheet("QPushButton, QToolButton, QComboBox { min-height:0; padding: 0 5px; }")
+        rv.addWidget(self.terminal_tools)
 
         self._raw_display_key = None
         self.raw_edit = QtWidgets.QPlainTextEdit()
@@ -4047,9 +4661,22 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.find_bar.hide()
         rv.addWidget(self.find_bar)
         search = QtWidgets.QToolButton()
-        search.setText(tr("查找", "Find"))
-        search.setToolTip("Ctrl+F")
+        self.terminal_icons = []
+        for tool, name, hint in (
+            (search, "search", tr("查找", "Find") + "  Ctrl+F"),
+            (self.raw_clear_btn, "clear", tr("清空")),
+            (self.raw_copy_btn, "copy", tr("复制")),
+        ):
+            tool.setText("")
+            tool.setToolTip(hint)
+            tool.setAccessibleName(hint)
+            self.terminal_icons.append((tool, name))
+            tool.setFixedSize(28, 24)
         rbar.insertWidget(rbar.count()-1, search)
+        for index in range(rbar.count()):
+            control = rbar.itemAt(index).widget()
+            if control is not None:
+                control.setFixedHeight(26)
         search.clicked.connect(self._open_find)
         self.terminal_search.returnPressed.connect(self._find_next)
         for target in (self.raw_edit, self.terminal_search):
@@ -4060,25 +4687,17 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
 
         send = QtWidgets.QWidget()
         sv = QtWidgets.QVBoxLayout(send)
-        sv.setContentsMargins(4, 4, 4, 4)
+        sv.setContentsMargins(0, 0, 0, 0)
         sv.setSpacing(4)
 
         self.send_edit = QtWidgets.QPlainTextEdit()
         self.send_edit.setPlaceholderText(tr("输入要发送的内容…  Ctrl+回车 发送"))
-        self.send_edit.setFixedHeight(38)
+        self.send_edit.setFixedHeight(max(31, self.send_edit.fontMetrics().height() + 16))
 
         sbar = QtWidgets.QHBoxLayout()
         sbar.addWidget(self.send_edit, 1)
-        self.send_hex = QtWidgets.QCheckBox(tr("十六进制"))
-        sbar.addWidget(self.send_hex)
-        self.send_escapes = QtWidgets.QCheckBox(tr("转义", "Escapes"))
-        self.send_hex.toggled.connect(self.send_escapes.setDisabled)
-        sbar.addWidget(self.send_escapes)
-        sbar.addWidget(QtWidgets.QLabel(tr("行尾")))
-        self.send_eol = QtWidgets.QComboBox()
-        for ending in LINE_ENDINGS:
-            self.send_eol.addItem(ending or tr("无"), ending)
-        sbar.addWidget(self.send_eol)
+        from app.ui.send_history import SendHistory
+        self.send_history = SendHistory(self, sbar)
         self.send_btn = QtWidgets.QPushButton(tr("发送"))
         self.send_btn.setObjectName("primary")
         self.send_btn.clicked.connect(self._send_data)
@@ -4088,7 +4707,10 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Return"), self.send_edit)
         shortcut.activated.connect(self._send_data)
         rv.addWidget(send)
-        self.send_tab = tabs.addTab(self._scroll_bottom_page(raw), tr("串口终端", "Serial terminal"))
+        self.terminal_pages = QtWidgets.QStackedWidget()
+        self.terminal_pages.addWidget(self._scroll_bottom_page(raw))
+        self.terminal_pages.addWidget(self._scroll_bottom_page(self.can_panel.composer))
+        self.send_tab = tabs.addTab(self.terminal_pages, tr("串口终端", "Serial terminal"))
         tabs.addTab(self._scroll_bottom_page(self._build_ai_page()), tr("AI 活动", "AI activity"))
 
         self.command_presets = CommandPresets(self.cfg.get("commands", []))
@@ -4803,6 +5425,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         for panel in self.panels:
             panel.set_time_view(start, end)
         existing = {item["t"] for item in self.markers}
+        if any(stamp not in existing for stamp in points):
+            self._remember_markers()
         for stamp in points:
             if stamp in existing:
                 continue
@@ -4830,9 +5454,18 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         accent, surface, edge, _ = SKINS[theme]
         base = "classic" if theme == "classic" else "studio"
         light = QtGui.QColor(surface).lightness() > 150
-        self.workbench_tabs.setProperty("surface", surface)
-        self.workbench_tabs.setProperty("accent", accent)
-        self.workbench_tabs.setProperty("ink", "#354563" if light else "#c5cee0")
+        self.terminal_header.grip.preview.tint = QtGui.QColor(accent)
+        self.channel_panel_btn.setProperty("accent",accent)
+        self.left_toggle.setProperty("accent", accent)
+        self.rail_marker.setStyleSheet(f"background:{accent}; border:0; border-radius:1px;")
+        for bar in (self.workbench_tabs, self.data_tabs, self.bottom_tabs.tabBar(), self.header_tabs, self.workspace_strip.can_tabs, self.can_panel.subpages):
+            bar.setProperty("surface", edge if bar is self.workbench_tabs else surface)
+            bar.setProperty("accent", accent)
+            bar.setProperty("ink", "#354563" if light else "#ffffff" if bar is self.workbench_tabs else "#c5cee0")
+            bar.update()
+        self.header_tabs.refresh_hover()
+        self.ws_add_btn.setProperty("ink", "#354563" if light else "#c5cee0")
+        self.workbench_tabs.setProperty("activeSurface", surface)
         self.workbench_tabs.update()
         self.workbench.setProperty("surface", surface)
         self.workbench.setProperty("dots", edge)
@@ -4864,11 +5497,14 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 border-bottom: 2px solid transparent; padding: 5px 13px 3px; font-weight: 600;
             }
             QWidget#titleStrip QToolButton { padding: 4px 9px; border-radius: 5px; }
-            QWidget#titleStrip QToolButton#versionButton { padding-right: 18px; }
-            QWidget#titleStrip QToolButton#versionButton::menu-indicator {
-                image: url(skinassets:down.svg); subcontrol-origin: padding;
-                subcontrol-position: center right; width: 10px; height: 6px; right: 4px;
-            }
+            QWidget#workspaceStrip QToolButton { background: transparent; border: 0; color: @headerInk; }
+            QWidget#workspaceStrip QToolButton:hover { background: @edge; }
+            QTabBar#canSubpages::tab { border: none; padding: 5px 12px; margin-right: 4px; border-radius: 5px; }
+            QTabBar#canSubpages::tab:selected { color: #779FDF; background: @edge; }
+            QTabBar#workspaceHeaderTabs::tab { background: transparent; color: @headerInk;
+                border: 0; border-top-left-radius: 7px; border-top-right-radius: 7px; }
+            QTabBar#workspaceHeaderTabs::tab:hover:!selected { background: @surface; color: #779FDF; }
+            QTabBar#workspaceHeaderTabs::tab:selected { background: @edge; color: @headerInk; }
             QWidget#titleStrip QToolButton#captionControl { padding: 0; }
             QWidget#titleStrip QToolButton:checked { color: #779FDF; }
             QWidget#titleStrip QToolButton:hover {
@@ -4894,10 +5530,6 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; right: 3px;
                 width: 18px; border: none; background: transparent; }
             QComboBox::down-arrow { image: url(skinassets:down.svg); width: 10px; height: 6px; }
-            QMenu::item { padding: 5px 22px; }
-            QMenu::indicator { width: 11px; height: 11px; border-radius: 3px;
-                border: 1px solid #8093ab; background: transparent; image: none; }
-            QMenu::indicator:checked { background: #779FDF; border-color: #779FDF; }
             """
             if theme.startswith("ext-"):
                 spec = self.extension_themes[theme[4:]]
@@ -4910,8 +5542,15 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                     QListWidget::item:selected {{ background: {edge}; border-left: 3px solid {accent}; }}
                 """
             from app.ui.dialogs import dialog_style
+            from app.ui.theme_details import themed_controls
             stylesheet += dialog_style(self.active_skin)
+            stylesheet += themed_controls(self.active_skin, self.ui_zoom)
+            stylesheet += " QPushButton#cursorControl:checked { color: @selectedInk; background: #779FDF; }"
             self.setStyleSheet(stylesheet.replace("@title", QtGui.QColor(surface).darker(108 if light else 150).name()).replace("@headerInk", "#354563" if light else "#c5cee0").replace("#202c3c", QtGui.QColor(surface).lighter(115).name()).replace("@selectedInk","#101925" if QtGui.QColor(accent).lightness()>145 else "white").replace("#779FDF", accent).replace("@surface", surface).replace("@edge", edge))
+        # Account for the active theme's form metrics and scrollbar width.
+        left = self.left_scroll
+        form_width = left.widget().minimumSizeHint().width() + left.verticalScrollBar().sizeHint().width()
+        self.sidebar.setMinimumWidth(max(252, min(280, form_width + 6)))
         for combo in self.findChildren(QtWidgets.QComboBox):
             if not combo.property("styledOptions"):
                 combo.setItemDelegate(QtWidgets.QStyledItemDelegate(combo))
@@ -4920,7 +5559,25 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             if popup is not self and popup.windowType() == QtCore.Qt.WindowType.Popup:
                 popup.setProperty("comboPopup", True)
                 popup.installEventFilter(self)
+        icon_ink = "#354563" if light else "#c5cee0"
+        for button, kind in self.terminal_icons:
+            button.setIcon(plot_action_icon(kind, icon_ink))
+        self.source_tree.setProperty("rowAccent", accent)
+        self.source_tree.setProperty("rowBase", surface)
+        self.source_tree.setStyleSheet(
+            "QTreeWidget { border: none; background: transparent; selection-background-color: transparent; outline: none; }"
+            "QTreeWidget::item { padding: 4px 2px; border: none; }"
+            "QTreeWidget::item:selected, QTreeWidget::item:hover, QTreeWidget::branch:selected,"
+            "QTreeWidget::branch:hover { background: transparent; }"
+        )
         for card in self.findChildren(Component):
+            card.frosted = theme != "classic"
+            card.action_ink = "#253752" if light else "#cfd8dc"
+            for button in card.header.findChildren(CardAction):
+                kind = "close" if button is card.close_btn else "more"
+                if button is card.max_btn:
+                    kind = "restore" if getattr(card, "expanded", False) else "expand"
+                button.setIcon(plot_action_icon(kind, card.action_ink))
             if card.view:
                 card.view.apply_skin(SKINS[theme])
         for panel in self._all_panels():
@@ -4933,7 +5590,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             QPushButton#demoLink:hover {{ color:{accent}; text-decoration:underline; }}
         """)
         self.record_btn.setStyleSheet(f"""
-            QPushButton#captureAction {{ border-radius:12px; border:1px solid {edge}; padding:4px 12px; }}
+            QPushButton#captureAction {{ border-radius:5px; border:none; padding:0 8px; min-height:0; }}
             QPushButton#captureAction:hover {{ border-color:{accent}; }}
             QPushButton#captureAction[recording="true"] {{ background:{accent}; color:{ink}; font-weight:600; }}
             QPushButton#captureAction:pressed {{ padding-top:5px; padding-bottom:3px; }}
@@ -5172,6 +5829,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
 
         proto = str(self.protocol_combo.currentData() or "JustFloat")
         raw_mode = "HEX" if proto in ("JustFloat", "RawData") else "ASCII"
+        if self.raw_mode.currentData() == "FRAMES":
+            raw_mode = "FRAMES"
         idx = self.raw_mode.findData(raw_mode)
         if idx >= 0:
             self.raw_mode.setCurrentIndex(idx)
@@ -5208,7 +5867,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
 
     def _start_demo(self) -> None:
         self._stop_source()
-        self._rebuild_channels(max(18, self.buffer.channels))
+        channels = max(18, self.buffer.channels)
+        if channels != self.channel_count or len(self.rows) != channels:
+            self._rebuild_channels(channels)
         last_ts = self.buffer.latest_ts()
         time_offset = last_ts + 0.05 if last_ts is not None else 0.0
         idx = self.raw_mode.findData("HEX")
@@ -5348,22 +6009,32 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 panel.update_channel_name(index, name)
             self._schedule_save()
 
-    def _choose_channel_color(self, index):
-        dialog = QtWidgets.QDialog(self)
+    def pick_channel_color(self, initial, parent=None):
+        dialog = QtWidgets.QDialog(parent or self)
+        dialog.setObjectName("channelColorPicker")
         dialog.setWindowTitle(tr("选择通道颜色", "Choose channel color"))
         layout = QtWidgets.QVBoxLayout(dialog)
         layout.addWidget(QtWidgets.QLabel(tr("预设颜色", "Color presets")))
         grid = QtWidgets.QGridLayout()
-        field = QtWidgets.QLineEdit(self.channel_palette[index])
+        field = QtWidgets.QLineEdit(initial)
+        field.setPlaceholderText("#RRGGBB")
+        field.setMaxLength(32)
+        field.setObjectName("colorHex")
+        swatches = []
         preview = QtWidgets.QLabel()
         preview.setFixedSize(30, 22)
         for n, preset in enumerate(COLORS):
             button = QtWidgets.QToolButton()
             button.setFixedSize(28, 24)
-            button.setStyleSheet(f"background-color: {preset}")
+            button.setCheckable(True)
+            ink = "#16181d" if QtGui.QColor(preset).lightness() > 145 else "#ffffff"
+            button.setStyleSheet(
+                f"QToolButton {{background:{preset};color:{ink};padding:0;border:1px solid transparent;border-radius:4px;}}"
+                f"QToolButton:hover,QToolButton:checked {{border:2px solid {ink};}}")
+            swatches.append(button)
             button.setToolTip(preset)
             button.setAccessibleName(preset)
-            button.clicked.connect(lambda _, value=preset: field.setText(value))
+            button.clicked.connect(lambda _, value=preset: select_preset(value))
             grid.addWidget(button, n // 8, n % 8)
         layout.addLayout(grid)
         form = QtWidgets.QHBoxLayout()
@@ -5378,21 +6049,56 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
 
+        def select_preset(value):
+            if field.text() == value:
+                update_preview(value)
+            else:
+                field.setText(value)
+
         def update_preview(value):
+            value = value.strip()
             valid = re.fullmatch(r"#[0-9a-fA-F]{6}", value) is not None
+            for button, preset in zip(swatches, COLORS):
+                selected = preset.lower() == value.lower()
+                if button.isChecked() != selected:
+                    button.setChecked(selected)
+                button.setText("✓" if selected else "")
             apply_color.setEnabled(valid)
             preview.setStyleSheet(f"background-color: {value}" if valid else "")
 
         field.textChanged.connect(update_preview)
         update_preview(field.text())
-        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+        accepted = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        color = QtGui.QColor(field.text().strip()) if accepted and apply_color.isEnabled() else QtGui.QColor()
+        dialog.deleteLater()
+        return color
+
+    def _choose_channel_color(self, index):
+        color = self.pick_channel_color(self.channel_palette[index])
+        if not color.isValid() or color == QtGui.QColor(self.channel_palette[index]):
             return
-        color = QtGui.QColor(field.text())
-        if color.isValid():
-            self.channel_palette[index] = color.name()
-            self._rebuild_channels(self.channel_count)
-            self._update_plots_from_buffer()
-            self._schedule_save()
+        name = color.name()
+        self.channel_palette[index] = name
+        if index < len(self.rows):
+            self.rows[index].color = name
+            self.rows[index].set_visible_style(self.channel_visible[index])
+        for panel in self._all_panels():
+            if index >= len(panel.channel_colors):
+                continue
+            panel.channel_colors[index] = name
+            curve = panel.curves.get(index)
+            if curve is not None:
+                pen = QtGui.QPen(curve.opts["pen"])
+                pen.setColor(color)
+                curve.setPen(pen)
+            if index in panel.readout_items:
+                panel.readout_items[index].setColor(color)
+            if index in panel.bar_channels:
+                panel._bar_render_key = None
+            if panel.single_points.isVisible():
+                panel._display_ts = None
+        self._update_plots_from_buffer()
+        self._schedule_save()
 
     def _on_visibility(self, index: int, visible: bool) -> None:
         if 0 <= index < MAX_CHANNELS:
@@ -5516,6 +6222,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         if not self.raw_segments and not self.terminal_tx:
             return
         mode = self.raw_mode.currentData()
+        if mode == "FRAMES":
+            protocol = "JustFloat" if self.is_demo else self.protocol_combo.currentData()
+            mode = {"JustFloat":"BINARY_FRAME","FireWater":"TEXT_FRAME"}.get(protocol,"HEX")
         timestamps = self.raw_ts.isChecked()
         last_rx = self.raw_segments[-1] if self.raw_segments else None
         last_tx = self.terminal_tx[-1] if self.terminal_tx else None
@@ -5535,11 +6244,18 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 break
         parts = []
         batches = reversed(selected)
-        for ts, direction, chunk in (batches if mode == "HEX" else terminal_lines(batches)):
+        if mode in ("BINARY_FRAME", "TEXT_FRAME"):
+            limit_cut = sum(len(chunk) for _, direction, chunk in selected if direction=="RX") < self.raw_total
+            batches = terminal_frames(batches, JF_TAIL if mode=="BINARY_FRAME" else b"\n", limit_cut)
+        elif mode != "HEX":
+            batches = terminal_lines(batches)
+        for ts, direction, chunk in batches:
             prefix = f"[{direction}] "
             if timestamps:
                 prefix = time.strftime("[%H:%M:%S", time.localtime(ts)) + f".{int(ts*1000)%1000:03d}] " + prefix
-            if mode == "HEX":
+            if mode == "BINARY_FRAME":
+                parts.append(prefix + chunk.hex(" ").upper())
+            elif mode == "HEX":
                 lines = [chunk[i:i + 16].hex(" ").upper() for i in range(0, len(chunk), 16)]
                 parts.append(prefix + ("\n" + " " * len(prefix)).join(lines))
             else:
@@ -5569,30 +6285,37 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             return
         try:
             data = encode_payload(
-                text, self.send_hex.isChecked(), self.send_eol.currentData(), self.send_escapes.isChecked()
+                text, self.send_hex.isChecked(), self.send_history.ending, self.send_escapes.isChecked()
             )
         except ValueError as exc:
             QtWidgets.QMessageBox.warning(self, tr("发送内容"), str(exc))
             return
 
-        self._queue_send(data)
+        item = self.send_history.capture()
+        def completed(status, written):
+            if status == "sent" and written == len(data):
+                self.send_history.delivered.emit(item)
+        self._queue_send(data, completed=completed)
 
     def _load_command(self, item):
         self.send_edit.setPlainText(item["text"])
         self.send_hex.setChecked(item["hex"])
         self.send_escapes.setChecked(item.get("escapes", False))
-        self.send_eol.setCurrentIndex(self.send_eol.findData(item["ending"]))
+        self.send_history.ending = item["ending"]
+        self.send_history.label()
+        if self.workbench_tabs.currentIndex() != 0:
+            self.workbench_tabs.setCurrentIndex(0)
         self.bottom_tabs.setCurrentIndex(self.send_tab)
         self.bottom_tabs.show()
 
-    def _queue_send(self, data):
+    def _queue_send(self, data, *, completed=None):
         if not data:
             return
         w = self.worker
         if not isinstance(w, SerialWorker):
             QtWidgets.QMessageBox.information(self, tr("串口不可用"), tr("请先连接真实串口后再发送。"))
             return
-        if not w.send(data):
+        if not w.send(data, completed=completed):
             self.statusBar().showMessage(tr("发送请求未入队，串口尚未打开或发送队列已满"), 6000)
 
     def _update_csv_button(self) -> None:
@@ -5607,7 +6330,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.record_btn.setText(tr("■  停止并保存", "■  Stop & save") if recording else tr("正在导出 CSV…"))
             self.record_btn.setEnabled(recording)
         else:
-            self.record_btn.setText(tr("○  录制 CSV…", "○  Record CSV…"))
+            self.record_btn.setText("○ CSV")
             w = self.worker
             self.record_btn.setEnabled(w is not None and not (
                 isinstance(w, SerialWorker) and isinstance(w.parser, RawParser)
@@ -5723,9 +6446,11 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self._syncing_x = previous
 
     def _render_buffer(self) -> None:
+        last_ts, last_values = self.data_bus.read("latest")
+        if not self._timed_draw or time.perf_counter() >= self._next_readouts:
+            self._refresh_latest_rows(time.perf_counter(), last_values)
         if self.plot_paused:
             return
-        last_ts, last_values = self.data_bus.read("latest")
         ws = self._active_ws()
         cards = [card for card in ws["panels"] if isinstance(card, Component) and card.isVisible()] if ws else []
         # Under sustained pressure alternate the 3D and curve repaints instead
@@ -5827,35 +6552,43 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 else:
                     if channels:
                         ts, data = self.data_bus.read("serial", t0, t1, channels=channels)
-                        snapshots[key] = peak_samples(ts, data, max_points) if ts is not None else None
+                        drawing = display_samples(self.buffer, t0, t1, channels, ts, data, max_points)
+                        # Copy one real column so a sampled plot never pins the full input.
+                        endpoint = data[:, -1:].copy() if data is not None else np.empty((0, 0))
+                        snapshots[key] = (drawing, endpoint)
                     else:
-                        snapshots[key] = None
-            snapshot = snapshots[key]
-            panel.sample_lookup = (
-                lambda x, start=t0, end=t1: self.buffer.nearest_sample(x, start, end)
-            ) if panel.snap_enabled and panel.snap_mode == "all" else None
-            if snapshot is not None:
-                panel.update_data(*snapshot, self.channel_visible, latest_ts=panel._live_edge, channel_rows=rows)
-            if panel.bar_channels:
+                        snapshots[key] = (None, None)
+            drawing, endpoint = snapshots[key]
+            if drawing is not None:
+                panel.update_data(*drawing, self.channel_visible, latest_ts=panel._live_edge, channel_rows=rows, endpoint=endpoint)
+            if panel.bar_channels or panel._has_math_bars():
                 sample = self.buffer.nearest_sample(t1, t0, t1) if t1 != serial_edge else (serial_edge, last_values)
                 values = sample[1] if sample is not None else None
                 if values is not None:
                     panel.update_bars(values, self.channel_visible, tuple(panel.plot.viewRange()[0]))
-                elif snapshot is None and (panel._display_ts is not None or panel._bar_render_key is not None):
+                elif drawing is not None:
+                    panel.update_bars([], self.channel_visible, tuple(panel.plot.viewRange()[0]))
+                elif panel._display_ts is not None or panel._bar_render_key is not None:
                     panel.clear_data(reset_slider=False)
-            elif snapshot is None and panel._display_ts is not None:
+            elif drawing is None and panel._display_ts is not None:
                 panel.clear_data(reset_slider=False)
             if panel.sources:
                 scope_tools.render(self,panel,t0,t1,max_points)
+                if panel.readout.isChecked():
+                    panel._update_math_readings(t0, t1, panel.cross_v.value() if panel._column_active() else None)
             panel.update_auto_y()
+            # Apply the range transform before Qt starts painting. Deferring
+            # this until prepareForPaint can invalidate the same scene again.
+            panel.plot.getViewBox().updateMatrix()
             panel.time_slider.sync((panel._live_edge-history,panel._live_edge), tuple(panel.plot.viewRange()[0]),
                                    oldest_ts)
         self.plot_snapshots = snapshots
-        now = time.perf_counter()
-        if last_values is not None and (not self._timed_draw or now >= self._next_readouts):
-            self._next_readouts = now + (.18 if now < self._busy_until else .08)
-            for i, row in enumerate(self.rows):
-                row.set_value(float(last_values[i]) if i < last_values.size else float("nan"))
+
+    def _refresh_latest_rows(self, now, last_values):
+        self._next_readouts = now + (.18 if now < self._busy_until else .08)
+        for i, row in enumerate(self.rows):
+            value = float(last_values[i]) if last_values is not None and i < len(last_values) else float("nan")
+            row.set_value(value)
 
     def _refresh_connection_lamp(self, now):
         worker = self.worker
@@ -5883,7 +6616,14 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         self.connection_lamp.show_state(state, bright, label)
         if hasattr(self, "quick_connect"):
             action = (tr("停止演示") if self.is_demo else tr("断开")) if worker else tr("连接")
-            self.quick_connect.show_state(state, bright, label, action)
+            can = self.can_panel
+            can_state = "off"
+            if can.mounted and can.opened:
+                can_state = "receiving" if can.load else "waiting"
+            if worker and self.is_demo:
+                state, label = "demo", tr("演示数据", "Demo")
+            self.quick_connect.show_state(state, bright, label, action, can_state,
+                                          self.workbench_tabs.currentIndex() == 1, can.mounted)
 
     def _collect_terminal_tx(self, worker):
         if isinstance(worker, SerialWorker):
@@ -5895,7 +6635,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         now = time.perf_counter()
         interval = self.timer.interval() / 1000
         if self._last_refresh_tick and now - self._last_refresh_tick > max(.060, interval * 1.5):
-            self._busy_until = now + 3.0
+            self._busy_until = now + 1.0
         if self._last_refresh_tick and now - self._last_refresh_tick > max(.09, interval * 2):
             # An overdue timer can otherwise trigger another full repaint
             # immediately. Leave room for input and service data every tick.
@@ -5904,7 +6644,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         slow = now < self._slow_paint_until
         self._refresh_connection_lamp(now)
         self.scope.update()
-        if not self.isMinimized() and self.right_sidebar.isVisible() and now >= getattr(self,"_source_refresh",0):
+        if not self.isMinimized() and self.right_sidebar.isVisible() and (self.stack_sources or self.data_tabs.currentIndex()==1) and now >= getattr(self,"_source_refresh",0):
             self.source_tree.refresh()
             self._source_refresh = now + (.35 if now < self._busy_until else .2)
         if getattr(self,"scope_result",""):
@@ -5945,6 +6685,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                     old_key = self._raw_display_key
                     self._update_raw_view()
                     terminal_repaint = self._raw_display_key is not old_key
+        if now >= self._next_readouts and self.right_sidebar.isVisible():
+            self._refresh_latest_rows(now, self.data_bus.read("latest")[1])
         if now >= self._next_checkpoint:
             self._next_checkpoint = now + 15.0
             self._checkpoint_history()
@@ -5952,7 +6694,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
         # the same paint pass when the event loop is already behind.
         if terminal_repaint and now < self._busy_until and now - self._next_draw < .12:
             return
-        if self.center_pages.currentIndex() != 0 or self._page_settle.isActive() or self.isMinimized():
+        if self.center_pages.currentIndex() != 0 or self.plot_pages.currentIndex() or self._page_settle.isActive() or self.isMinimized():
             return
         if now >= self._next_draw:
             started = time.perf_counter()
@@ -5962,6 +6704,8 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             finally:
                 self._timed_draw = False
             finished = time.perf_counter()
+            if self._drawn_plots and w is not None and not self.plot_paused:
+                self._awaiting_plot_paint = True
             if self._drawn_plots:
                 per_plot = (finished - started) / self._drawn_plots
                 self._last_plot_cost = .8 * self._last_plot_cost + .2 * min(per_plot, .2)
@@ -5969,10 +6713,12 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             self.draw_ms.append((finished - started) * 1000)
             # Make room for input, logging and timers during sustained slow
             # paints. Never change source or recording rates.
-            delay = min(.12, (finished - started) * .75)
+            # The timer and deferred paint already pace the next frame. Only
+            # reserve extra idle time when preparation exhausts its budget.
+            delay = min(.12, max(0., finished - started - interval) * .75)
             if self.worker and now < self._busy_until:
-                # Include deferred Qt painting when the event loop falls behind.
-                delay = max(delay, .11 if slow else min(.09, max(interval, .05)))
+                # Don't turn one late tick into a multi-second low-FPS lock.
+                delay = max(delay, min(.06, interval) if slow else .003)
             self._next_draw = finished + delay
 
     # ------------------------------------------------------------- config
@@ -6082,6 +6828,9 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             "version": SCHEMA_VERSION,
             "tutorial_seen": self.tutorial_seen,
             "shortcuts": self.shortcut_keys,
+            "source_expansion": self.source_tree.expansion(),
+            "remember_sent": self.send_history.enabled,
+            "clear_after_send": self.send_history.clear_after,
             "marker_modifier": self.marker_modifier,
             "theme": self.theme,
             "disabled_plugins": sorted(self.components.disabled),
@@ -6118,10 +6867,16 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             "markers": self.markers,
             "show_markers": bool(self.show_markers),
             "show_marker_labels": bool(self.show_marker_labels),
+            "source_colors": self.cfg.get("source_colors", {}),
             "snap_enabled": bool(self.snap_enabled),
             "snap_px": int(self.snap_px),
             "snap_near_point": bool(self.snap_near_point),
+            "stack_sources": self.stack_sources,
+            "dock_mode": self.dock_mode,
             "snap_mode": self.snap_mode,
+            "line_width": self.line_width,
+            "readout_opacity": self.readout_opacity,
+            "separate_readings": self.separate_readings,
             "auto_unfollow_zoom": bool(self.auto_unfollow_zoom),
             "auto_unfollow_drag": bool(self.auto_unfollow_drag),
             "save_history": bool(self.save_history_enabled),
@@ -6171,7 +6926,10 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
     def _update_project_name(self):
         from app.ui.projects import project_name
         name = project_name(self.config_path, CONFIG_PATH)
-        self.project_caption.setText("   /   "+self.project_caption.fontMetrics().elidedText(name, QtCore.Qt.TextElideMode.ElideMiddle,158))
+        self.project_caption.setToolTip(name)
+        self.project_caption.setText(self.project_caption.fontMetrics().elidedText(name, QtCore.Qt.TextElideMode.ElideMiddle,158))
+        if hasattr(self, "title_strip"):
+            self._align_header()
         self.project_btn.setToolTip(tr("打开或新建工程", "Open or create project")+" · "+name)
 
     def _choose_project(self):
@@ -6367,6 +7125,7 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
             column.addWidget(self.update_bar)
             column.addWidget(self.update_detail)
             background = QtWidgets.QPushButton(tr("后台运行","Run in background"))
+            background.setMinimumWidth(background.fontMetrics().horizontalAdvance(background.text()) + 44)
             background.clicked.connect(dialog.hide)
             column.addWidget(background,0,QtCore.Qt.AlignmentFlag.AlignRight)
             dialog.show()
@@ -6442,6 +7201,22 @@ class MainWindow(WindowChrome, LayoutMixin, QtWidgets.QMainWindow):
                 self.update_btn.setText(f"↑ {release.version}")
                 self.statusBar().showMessage(tr("有可用更新，点击版本菜单查看", "Update available in the version menu"), 8000)
         self._run_update_task(lambda: find_update(self.update_source), announce, "", quiet=True)
+
+    def _version_clicked(self):
+        if self.cached_archive or self.pending_update:
+            self._resume_update()
+        else:
+            self._check_update()
+
+    def _show_release_notes(self):
+        path = Path(getattr(sys, "_MEIPASS", _HERE)) / "docs" / "release-notes.json"
+        try:
+            notes = json.loads(path.read_text(encoding="utf8"))[VERSION][tr("zh", "en")]
+            body = "\n\n".join(f"• {text}" for text in notes)
+        except (OSError, ValueError, KeyError, TypeError):
+            body = tr("本版本尚未附带更新摘要。", "This release has no bundled notes.")
+        dialog = message_panel(self, tr("本次更新", "What's new"), f"INFINILOG {VERSION}", body)
+        dialog.show()
 
     def _check_update(self):
         self._run_update_task(lambda: find_update(self.update_source), self._offer_download, tr("正在检查更新…", "Checking for updates…"))
@@ -6592,7 +7367,7 @@ def main() -> int:
     from app.ui.dialogs import install
     install(app, ICON_PATH)
     app.setStyle("Fusion")
-    app.setFont(QtGui.QFont("Microsoft YaHei UI", 9))
+    app.setFont(chart_font(QtGui.QFont("Microsoft YaHei UI", 10)))
 
     def excepthook(exc_type, exc, tb) -> None:
         text = "".join(traceback.format_exception(exc_type, exc, tb))
@@ -6645,10 +7420,7 @@ def main() -> int:
         win.qsettings.setValue("lastSeenVersion", VERSION)
         upgraded = (Path(_HERE) / "infinilog_update.log").is_file() or any(Path(_HERE).glob(".infinilog-update-*/previous/INFINILOG.exe"))
         if previous != VERSION and (previous or upgraded) and win.tutorial_seen:
-            notice = message_panel(win, tr("更新完成", "Update complete"), f"INFINILOG {VERSION}", tr(
-                "左栏「插件」统一管理主题和达妙解码，语言在设置中切换。AI 接入命令可同时读取串口采样与 CAN 摘要。",
-                "Use Plugins for themes and DM decoding, Settings for language. One AI request reads serial samples and CAN summaries."))
-            notice.show()
+            win._show_release_notes()
     if not (args.demo or args.screenshot or args.port or win.tutorial_seen):
         QtCore.QTimer.singleShot(0, win._show_tutorial)
     if args.port:

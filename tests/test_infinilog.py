@@ -227,7 +227,8 @@ class WindowTests(unittest.TestCase):
         self.assertIs(window.sidebar.currentWidget(), window.command_presets)
         self.assertNotIn("命令", [window.bottom_tabs.tabText(i) for i in range(window.bottom_tabs.count())])
         window.connection_btn.click()
-        self.assertIs(window.sidebar.currentWidget(), window.left_scroll)
+        self.assertIs(window.sidebar.currentWidget(), window.connection_pages)
+        self.assertIs(window.connection_pages.currentWidget(), window.left_scroll)
         self.assertEqual(window.connection_lamp.state, "off")
         source = SerialWorker(window.buffer, "test", 115200, "RawData")
         window.worker = source
@@ -456,10 +457,9 @@ class WindowTests(unittest.TestCase):
 
     def test_compact_display_controls_and_dragging(self):
         window = self.window
-        controls = (
-            window.window_spin, window.history_spin, window.snap_cb, window.snap_spin,
-            window.snap_mode_combo, window.rx_pause_btn, window.pause_btn,
-        )
+        controls = (window.window_spin, window.history_spin, window.cursor_settings_btn)
+        for detail in (window.snap_cb, window.snap_spin, window.snap_mode_combo):
+            self.assertTrue(detail.isHidden())
         scroll = window.left_scroll
         for width, height in ((640, 360), (768, 432), (1024, 600)):
             with self.subTest(width=width, height=height):
@@ -469,10 +469,10 @@ class WindowTests(unittest.TestCase):
                     self.assertLess(upper.geometry().bottom(), lower.geometry().top())
                     self.assertGreaterEqual(upper.height(), upper.sizeHint().height())
                 self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
-                scroll.ensureWidgetVisible(window.clear_btn, 0, 0)
-                button_top = window.clear_btn.mapTo(scroll.viewport(), QtCore.QPoint())
+                scroll.ensureWidgetVisible(window.cursor_settings_btn, 0, 0)
+                button_top = window.cursor_settings_btn.mapTo(scroll.viewport(), QtCore.QPoint())
                 self.assertGreaterEqual(button_top.y(), 0)
-                self.assertLessEqual(button_top.y() + window.clear_btn.height(), scroll.viewport().height())
+                self.assertLessEqual(button_top.y() + window.cursor_settings_btn.height(), scroll.viewport().height())
 
         window.resize(1480, 910)
         self.app.processEvents()
@@ -496,11 +496,8 @@ class WindowTests(unittest.TestCase):
                 )
                 QtWidgets.QApplication.sendEvent(handle, event)
             self.assertNotEqual(split.sizes(), before)
-        last_height = splitter.sizes()[-1]
-        window._bottom_resize_start(ws)
-        window._bottom_resize_move(ws, 100)
-        self.app.processEvents()
-        self.assertGreater(splitter.sizes()[-1], last_height)
+        self.assertNotIn("bottom_handle", ws)
+        self.assertEqual(ws["host"].minimumHeight(), 0)
 
         panel = window.panels[0]
         panel.select_channels([0])

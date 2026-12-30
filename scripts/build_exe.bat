@@ -54,6 +54,7 @@ if not defined VERSION goto :fail
   --add-data "%CD%\examples\dm_feedback.json;examples" ^
   --add-data "%CD%\examples\dji_speed.json;examples" ^
   --add-data "%CD%\version.txt;." ^
+  --add-data "%CD%\docs\release-notes.json;docs" ^
   --add-binary "%CD%\build\release-core\infinilog_core.dll;." ^
   --add-data "%~dp0apply_update.ps1;." ^
   --distpath "%CD%\build\%PORTABLE_DIR%" --workpath "%CD%\build" --specpath "%CD%\build" ^
@@ -63,6 +64,7 @@ if errorlevel 1 goto :fail
 copy /Y "examples\demo_config.json" "build\%PORTABLE_DIR%\INFINILOG\" >nul
 if errorlevel 1 goto :fail
 copy /Y "README.md" "build\%PORTABLE_DIR%\INFINILOG\" >nul
+copy /Y "UPDATE.md" "build\%PORTABLE_DIR%\INFINILOG\" >nul
 if errorlevel 1 goto :fail
 mkdir "build\%PORTABLE_DIR%\INFINILOG\docs"
 copy /Y "docs\RELEASING.md" "build\%PORTABLE_DIR%\INFINILOG\docs\" >nul
@@ -70,7 +72,7 @@ if errorlevel 1 goto :fail
 
 mkdir "build\%PORTABLE_DIR%\INFINILOG\docs\images"
 mkdir "build\%PORTABLE_DIR%\INFINILOG\examples"
-for %%F in (docs\ROADMAP.md docs\MANUAL.md docs\images\can-summary.png examples\dm_feedback.json examples\dji_speed.json) do (
+for %%F in (docs\ROADMAP.md docs\MANUAL.md docs\images\can-summary.png examples\dm_feedback.json examples\dji_speed.json examples\example-percent.ilog examples\build_meter.py) do (
   copy /Y "%%F" "build\%PORTABLE_DIR%\INFINILOG\%%F" >nul
   if errorlevel 1 goto :fail
 )

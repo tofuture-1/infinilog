@@ -1,4 +1,4 @@
-"""Read-only CAN instruments. Commands are prepared locally, never sent here."""
+"""CAN instruments and offline frame previews. Manual actions live in motor_sidebar."""
 from collections import deque
 from itertools import islice
 import time
@@ -7,13 +7,11 @@ import io
 import struct
 import math
 
-import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets as W
-from app.ui.decimal_axis import DecimalAxis
 from app.ui.localization import tr
 
 from app.plugins.motor_protocol import (
-    DM_ACTIONS, DM_RANGES, FAULTS, REDUCTIONS, dji_output, feedback, output_delta,
+    DM_ACTIONS, DM_NAMES, DM_SUGGESTED, DM_DOCUMENTED_READ, DM_RANGES, FAULTS, REDUCTIONS, dji_output, feedback, output_delta,
 )
 
 
@@ -112,36 +110,50 @@ class MotorPage(W.QScrollArea):
         self.setWidget(body)
         layout = W.QVBoxLayout(body)
         layout.setSpacing(10)
-        head = W.QHBoxLayout()
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+        self.section = W.QLabel()
+        self.section.setStyleSheet("font-weight: 600; padding: 4px 0;")
+        head = self.head = W.QGridLayout()
         layout.addLayout(head)
         self.model = W.QComboBox()
         self.model.addItems([tr("DM6248 · 旧版","DM6248 · legacy"), tr("自定义量程", "Custom ranges"),
-                             tr("J4310 · 示例","J4310 · example"), tr("J6248P · 示例","J6248P · example")] if dm else
+                             tr("J4310 · 示例","J4310 · example"), tr("J6248P · 示例","J6248P · example"),
+                             *DM_NAMES[4:]] if dm else
                             ["M3508 · C620", "M2006 · C610", "GM6020"])
-        head.addWidget(self.model)
+        head.addWidget(self.model, 0, 0)
         self.motor = W.QSpinBox()
         self.motor.setRange(0 if dm else 1, 15 if dm else 8)
         self.motor.setValue(1)
         self.motor.setPrefix("ID  ")
-        head.addWidget(self.motor)
+        head.addWidget(self.motor, 0, 1)
         self.address = W.QSpinBox()
         self.address.setRange(0, 2047)
         self.address.setDisplayIntegerBase(16)
         self.address.setPrefix("RX  0x")
         self.address.setReadOnly(not dm)
-        head.addWidget(self.address)
+        head.addWidget(self.address, 0, 2)
         self.state = W.QLabel()
         self.state.setWordWrap(True)
-        head.addWidget(self.state, 1)
-        self.export = W.QPushButton(tr("趋势 CSV…", "Trend CSV…"))
+        head.addWidget(self.state, 0, 3)
+        self.export = W.QPushButton(tr("导出趋势 CSV", "Export trend CSV"))
         self.export.clicked.connect(self.save_trend)
-        head.addWidget(self.export)
+        self.controls = W.QScrollArea()
+        self.controls.setWidgetResizable(True)
+        self.controls.setFrameShape(W.QFrame.Shape.NoFrame)
+        side = W.QWidget()
+        self.controls.setWidget(side)
+        actions = W.QVBoxLayout(side)
+        actions.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+        self.target = W.QLabel()
+        self.target.setWordWrap(True)
+        actions.addWidget(self.target)
+        actions.addWidget(self.export)
         self.limits = []
         if dm:
-            command = W.QPushButton(tr("指令…","Frames…"))
+            command = W.QPushButton(tr("指令预览","Frame preview"))
             command.clicked.connect(self.show_commands)
-            head.addWidget(command)
-            form = W.QHBoxLayout()
+            actions.addWidget(command)
+            form = self.ranges = W.QBoxLayout(W.QBoxLayout.Direction.LeftToRight)
             layout.addLayout(form)
             for title, value in zip(("P ±", "V ±", "T ±"), (12.566, 20, 120)):
                 spin = W.QDoubleSpinBox()
@@ -165,7 +177,9 @@ class MotorPage(W.QScrollArea):
                       if dm else [tr("单圈角","Angle")+" · °", tr("转速","Speed")+" · rpm",
                                   tr("电流","Current")+" · raw", tr("温度","Temp")+" · °C", tr("编码器","Encoder"),
                                   tr("输出转速","Output")+" · rpm", tr("相对输出角","Relative output")+" · °"])
+        layout.addWidget(self.section)
         grid = W.QGridLayout()
+        self.grid = grid
         layout.addLayout(grid)
         self.cards = []
         self.readings = []
@@ -188,41 +202,19 @@ class MotorPage(W.QScrollArea):
             btn.clicked.connect(lambda _, n=i: self.select(n))
             grid.addWidget(btn, i//3, i%3, 1, 3 if i == 6 else 1)
             self.cards.append(btn)
-        self.graph = pg.PlotWidget(axisItems={k: DecimalAxis(k) for k in ("left","bottom")})
-        self.graph.getPlotItem().hideButtons()
-        self.graph.setMinimumSize(300, 165)
-        self.graph.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Ignored)
-        self.graph.showGrid(x=True, y=True, alpha=.2)
-        self.graph.setLabel("bottom", tr("相对时间 (s)", "Relative time (s)"))
-        self.line = self.graph.plot()
-        layout.addWidget(self.graph, 1)
-        self.hint = hint = W.QLabel(tr("点击读数切换曲线 · 量程须与电调一致 · 位置为单圈反馈，未展开。",
-                           "Select a reading to plot. Match drive ranges. Position is not unwrapped.")
-                        if dm else tr("点击读数切换曲线 · 转子侧反馈，未换算减速比。M2006 第 7 字节保留。",
-                                      "Select a reading to plot. Rotor values before reduction. M2006 byte 7 reserved."))
+        self.hint = hint = W.QLabel(tr("选中读数后加入波形 · 量程须与电调一致 · 位置为单圈反馈，未展开。",
+                           "Select a reading and use Add to plot. Match drive ranges. Position is not unwrapped.")
+                        if dm else tr("选中读数后加入波形 · 转子侧反馈，未换算减速比。M2006 第 7 字节保留。",
+                                      "Select a reading and use Add to plot. Rotor values before reduction. M2006 byte 7 reserved."))
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        if not dm:
-            tools = W.QHBoxLayout()
-            layout.addLayout(tools)
-            self.templates = W.QComboBox()
-            self.templates.addItems(["STATUS","PING","PID:SPEED,Kp,Ki,Kd","PID:POSITION,Kp,Ki,Kd",
-                                     "SMC:SPEED,k1,k2,k3","SMC:POSITION,k1,k2,k3"])
-            tools.addWidget(self.templates)
-            copy = W.QPushButton(tr("编辑并复制…","Edit & copy…"))
-            copy.clicked.connect(self.prepare)
-            tools.addWidget(copy)
-            names = W.QPushButton(tr("C 板八通道命名","C-board labels"))
-            names.clicked.connect(self.rename)
-            tools.addWidget(names)
-        options = W.QHBoxLayout()
-        layout.addLayout(options)
-        attach = W.QPushButton(tr("加入波形…","Add to plot…"))
+        options = actions
+        attach = W.QPushButton(tr("加入波形","Add to plot"))
         from app.ui.scope_tools import add_motor
         attach.clicked.connect(lambda: add_motor(self))
         options.addWidget(attach)
         if dm:
-            detect = W.QPushButton(tr("查找反馈 ID…","Find feedback IDs…"))
+            detect = W.QPushButton(tr("查找反馈 ID","Find feedback IDs"))
             def candidates():
                 found = sorted({(row["id"],int(row["data"][:2],16)&15)
                                 for row in islice(reversed(panel.session.frames),2000)
@@ -256,6 +248,8 @@ class MotorPage(W.QScrollArea):
             zero.clicked.connect(self.zero_angle)
             for widget in (self.ratio,self.reverse,zero):
                 options.addWidget(widget)
+        from app.plugins.motor_sidebar import setup
+        setup(self, actions, layout)
         self.points = deque(maxlen=2000)
         self.select(1)
         for field in self.fields:
@@ -271,13 +265,6 @@ class MotorPage(W.QScrollArea):
         dialog = FramePreview(self)
         dialog.exec()
         dialog.deleteLater()
-
-    def prepare(self):
-        value, ok = W.QInputDialog.getText(self, "CBoard HAL PID",
-            tr("仅复制到剪贴板，不发送。按固件要求替换参数。", "Clipboard only. Replace placeholders for your firmware."),
-            text=self.templates.currentText())
-        if ok and value.strip():
-            W.QApplication.clipboard().setText(value.strip())
 
     def save_trend(self):
         rows = tuple(self.points)
@@ -299,22 +286,38 @@ class MotorPage(W.QScrollArea):
             W.QMessageBox.warning(self,"CSV",file.errorString())
 
     def zero_angle(self):
+        self.turn_start = None
+        self.turn_result.clear()
         if self.points:
             origin = self.points[-1][1][-1]
             self.points = deque(((t,(*v[:-1],v[-1]-origin)) for t,v in self.points),maxlen=2000)
             self.readings[-1].setText("0.000")
-            self.draw()
 
     def configure(self):
         if self.dm:
-            preset = DM_RANGES[self.model.currentIndex()]
+            index = self.model.currentIndex()
+            preset = DM_RANGES[index]
+            saved_ranges = self.main.cfg.get("dm_display_ranges")
+            if not isinstance(saved_ranges, dict):
+                saved_ranges = self.main.cfg["dm_display_ranges"] = {}
+            if self.sender() is self.model:
+                values = saved_ranges.get(str(index))
+                if not (isinstance(values, list) and len(values) == 3 and
+                        all(type(v) in (int, float) and .001 <= v <= 100000 for v in values)):
+                    values = DM_SUGGESTED.get(index, (12.5, 30, 10))
+                for spin, value in zip(self.limits, values):
+                    with QtCore.QSignalBlocker(spin):
+                        spin.setValue(value)
+                self.read_format.setCurrentIndex(0 if index in DM_DOCUMENTED_READ else 1)
             for i, spin in enumerate(self.limits):
                 spin.setEnabled(preset is None)
                 if preset:
                     with QtCore.QSignalBlocker(spin):
                         spin.setValue(preset[i])
-            self.hint.setText(tr("量程示例仅供对照。请按实机读回的 PMAX、VMAX、TMAX 设置。位置不展开，多电机可分别加入波形。",
-                                 "Example ranges only. Match drive PMAX, VMAX and TMAX. Position is not unwrapped."))
+            saved_ranges[str(index)] = [spin.value() for spin in self.limits]
+            self.hint.setText((tr("手册有读参定义。", "Read format documented. ") if index in DM_DOCUMENTED_READ
+                               else tr("请确认当前固件支持寄存器读取。", "Check firmware register support. ")) +
+                              tr("量程为本地显示值，请核对 PMAX、VMAX、TMAX。", "Verify local scaling against PMAX, VMAX and TMAX."))
         else:
             gm = self.model.currentIndex() == 2
             self.motor.setMaximum(7 if gm else 8)
@@ -326,25 +329,38 @@ class MotorPage(W.QScrollArea):
             self.main.cfg["dji_output"] = [self.ratio.value(), self.reverse.isChecked()]
             self.hint.setText(tr("减速比 {}:1 · 单圈角与转速为转子值。相对输出角从首帧累积，要求相邻反馈转动小于半圈，断流后重新计零。M2006 无温度。",
                                  "Ratio {}:1 · Relative output starts at zero. Requires <½ rotor turn per frame. Gaps reset zero. M2006 has no temperature.").format(ratio))
+        self.target.setText(f"{self.model.currentText()}   ID {self.motor.value()}  ·  RX 0x{self.address.value():X}")
+        if self.dm:
+            for row in range(self.registers.rowCount()):
+                self.registers.takeItem(row, 2)
+            self.notice.clear()
+            self.request = None
         self.main.cfg[self.key] = [self.model.currentIndex(), *[f.value() for f in self.fields[1:]]]
         if self.sender() is not None:
             self.main._schedule_save()
         self.reset()
 
-    def rename(self):
-        if W.QMessageBox.question(self, "CBoard HAL PID", tr("替换前八个串口通道名？已开始的录制仍沿用原表头。",
-                "Replace the first eight serial labels? Active recording retains its header.")) != W.QMessageBox.StandardButton.Yes:
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, "cards"):
             return
-        for i, name in enumerate(tr("目标转速,实际转速,目标位置,实际位置,电流指令,温度,在线状态,控制输出",
-                                   "Target RPM,RPM,Target angle,Angle,Current command,Temperature,Online,Control output").split(",")):
-            self.main._on_rename(i, name)
-        self.main._rebuild_channels(self.main.channel_count)
+        narrow = self.viewport().width() < 570
+        columns = 2 if narrow else 3 if self.dm else 4
+        if getattr(self, "_cols", None) == columns:
+            return
+        self._cols = columns
+        for i, field in enumerate((self.model, self.motor, self.address, self.state)):
+            self.head.removeWidget(field)
+            self.head.addWidget(field, *divmod(i, 2 if narrow else 4))
+        if self.dm:
+            self.ranges.setDirection(W.QBoxLayout.Direction.TopToBottom if narrow else W.QBoxLayout.Direction.LeftToRight)
+        for i, card in enumerate(self.cards):
+            self.grid.removeWidget(card)
+            self.grid.addWidget(card, i // columns, i % columns)
 
     def apply_skin(self, bg, accent, ink):
-        self.graph.setBackground(bg)
-        self.line.setPen(pg.mkPen(accent, width=1))
-        for side in ("bottom", "left"):
-            self.graph.getAxis(side).setTextPen(ink)
+        if self.dm:
+            self.registers.setStyleSheet(self.panel.table.styleSheet())
         for card, reading in zip(self.cards, self.readings):
             reading.setObjectName("metricValue")
             card.setStyleSheet(f"QPushButton{{min-height:54px;max-height:54px;border-radius:10px;padding:0;font-weight:600;}}"
@@ -356,29 +372,31 @@ class MotorPage(W.QScrollArea):
 
     def select(self, index):
         self.index = index
+        self.section.setText(tr("当前读数", "Selected reading") + "   ·   " + self.names[index])
         for i, btn in enumerate(self.cards):
             btn.setChecked(i == index)
             value = self.readings[i]
             value.setProperty("selected", i == index)
             value.style().unpolish(value)
             value.style().polish(value)
-        self.graph.setLabel("left", self.names[index])
-        self.graph.enableAutoRange()
-        self.draw()
+
+    def hideEvent(self, event):
+        if hasattr(self, "reset_jog"):
+            self.reset_jog()
+        super().hideEvent(event)
 
     def reset(self):
+        if hasattr(self, "reset_jog"):
+            self.reset_jog()
+        self.turn_start = None
+        if hasattr(self, "turn_result"):
+            self.turn_result.clear()
         self.cursor = 0
         self.points.clear()
         self.export.setEnabled(False)
-        self.line.clear()
         self.state.setText(tr("等待反馈","Waiting"))
         for reading in self.readings:
             reading.setText("—")
-
-    def draw(self):
-        if getattr(self, "points", None):
-            end = self.points[-1][0]
-            self.line.setData([t-end for t,v in self.points], [v[self.index] for t,v in self.points])
 
     def refresh(self):
         if not self.isVisible():
@@ -392,7 +410,6 @@ class MotorPage(W.QScrollArea):
         changed = False
         if count > 5000 and not self.dm:
             self.points.clear()
-            self.line.clear()
             self.export.setEnabled(False)
             self.state.setText(tr("等待反馈","Waiting"))
             for reading in self.readings:
@@ -410,6 +427,13 @@ class MotorPage(W.QScrollArea):
                     self.points.clear()
                 ratio = self.ratio.value() * (-1 if self.reverse.isChecked() else 1)
                 values = dji_output(values, self.model.currentIndex(), ratio, self.points[-1][1] if self.points else None)
+            if not self.dm and self.turn_start is not None:
+                if not self.points:
+                    self.turn_start = None
+                    self.turn_result.setText(tr("反馈中断，检查已取消", "Feedback gap, check cancelled"))
+                else:
+                    self.peak = max(self.peak, abs(values[5]))
+                    self.turn_delta = values[-1] - self.turn_start
             self.points.append((row["ts"],values))
             changed = True
         if not self.points:
@@ -420,8 +444,13 @@ class MotorPage(W.QScrollArea):
         if self.dm:
             desc = tr(*FAULTS[values[-1]]) if values[-1] in FAULTS else tr("未知","Unknown")
             self.state.setText(f"{self.state.text()} · 0x{values[-1]:X} {desc}")
+        if not self.dm and self.turn_start is not None:
+            if not live:
+                self.turn_start = None
+                self.turn_result.setText(tr("反馈中断，检查已取消", "Feedback gap, check cancelled"))
+            else:
+                self.turn_result.setText(f"Δ {self.turn_delta:+.2f}°  ·  {self.peak:.1f} rpm")
         if changed:
             self.export.setEnabled(True)
             for reading, v in zip(self.readings,values):
                 reading.setText("—" if v!=v else f"{v:.3f}" if isinstance(v,float) else str(v))
-            self.draw()

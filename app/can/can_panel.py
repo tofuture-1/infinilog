@@ -176,25 +176,38 @@ class CanPanel(QtWidgets.QWidget):
         self.scan.clicked.connect(self.discover)
         self.devices = QtWidgets.QComboBox()
         self.settings = QtWidgets.QPushButton(tr("CAN 设置", "CAN settings"))
-        buttons = QtWidgets.QHBoxLayout()
-        buttons.addWidget(self.devices, 1)
-        buttons.addWidget(self.scan)
+        self.connection_box = QtWidgets.QWidget()
+        side = QtWidgets.QVBoxLayout(self.connection_box)
+        side.setContentsMargins(2, 2, 2, 2)
+        group = QtWidgets.QGroupBox(tr("CAN 连接", "CAN connection"))
+        side.addWidget(group)
+        side.addStretch()
+        buttons = QtWidgets.QVBoxLayout(group)
+        self.devices.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.devices.setMinimumContentsLength(8)
+        self.devices.setPlaceholderText(tr("选择设备", "Select device"))
+        buttons.addWidget(self.devices)
+        options = QtWidgets.QHBoxLayout()
+        options.addWidget(self.scan)
+        buttons.addLayout(options)
         self.install = QtWidgets.QPushButton(tr("安装 CAN 支持", "Install CAN support"))
         self.install.clicked.connect(lambda: self._start_helper("install"))
         self.install.setVisible(not bool(self.library_path()))
         buttons.addWidget(self.install)
-        buttons.addWidget(self.settings)
+        options.addWidget(self.settings)
         self.toggle = QtWidgets.QPushButton(tr("开始分析", "Start capture"))
         self.toggle.setObjectName("primary")
         self.toggle.clicked.connect(self._toggle)
         buttons.addWidget(self.toggle)
         clear = QtWidgets.QPushButton(tr("清空"))
         clear.clicked.connect(self._clear)
-        buttons.addWidget(clear)
-        layout.addLayout(buttons)
+
         self.status = QtWidgets.QLabel(tr("未连接"))
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        buttons.addWidget(self.status)
+        self.report = QtWidgets.QPushButton(tr("总线分析快照", "Bus analysis snapshot"))
+        self.report.clicked.connect(self.show_report)
+        buttons.addWidget(self.report)
         self.stats = QtWidgets.QLabel()
         self.stats.setWordWrap(True)
         self.stats.setObjectName("busStats")
@@ -214,6 +227,7 @@ class CanPanel(QtWidgets.QWidget):
         menu.addAction(tr("全部缓存", "All buffered"), lambda: self.save_csv(False))
         self.export.setMenu(menu)
         self.exported.connect(self.export_done)
+        tools.addWidget(clear)
         tools.addWidget(self.export)
         layout.addLayout(tools)
         self.table = QtWidgets.QTableView()
@@ -228,7 +242,7 @@ class CanPanel(QtWidgets.QWidget):
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self.filter_menu)
         header.setMinimumSectionSize(55)
-        for i,width in enumerate((85,130,95,95,115,125,85,110,230)):
+        for i,width in enumerate((55,108,78,78,86,94,78,82,148)):
             self.table.setColumnWidth(i,width)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setWordWrap(False)
@@ -245,14 +259,15 @@ class CanPanel(QtWidgets.QWidget):
         latest = QtWidgets.QPushButton(tr("回到最新", "Latest"))
         latest.clicked.connect(self._latest)
         actions.addWidget(latest)
-        self.pages.setCornerWidget(toolbar)
+        tools.addWidget(toolbar)
         self.pages.currentChanged.connect(lambda index: toolbar.setVisible(index == 0))
         self.table.clicked.connect(self._inspect)
+        from app.can.composer import FrameComposer
+        self.composer = FrameComposer(self)
         self.detail = QtWidgets.QPlainTextEdit()
         self.detail.setReadOnly(True)
-        self.detail.setMaximumHeight(104)
-        self.detail.hide()
-        self.pages.currentChanged.connect(lambda index: self.detail.setVisible(index == 0 and self.freeze.isChecked() and bool(self.detail.toPlainText())))
+        self.detail.setPlaceholderText(tr("在报文监视中点击一行，在这里查看详情。此区域只读。",
+                                          "Select a row in Frames to inspect it here. Read-only."))
         self.load_chart = None
         self.load_page = QtWidgets.QWidget()
         self.load_layout = QtWidgets.QVBoxLayout(self.load_page)
@@ -299,12 +314,22 @@ class CanPanel(QtWidgets.QWidget):
         column.addWidget(split, 1)
         column.addWidget(QtWidgets.QLabel(tr("全总线 · 双击 ID 查看时间流 · 间隔按主机接收时间计算",
             "All IDs · Double-click to filter frames · Host receive intervals")))
-        self.pages.addTab(overview, tr("ID 聚合", "ID summary"))
+        overview_index = self.pages.addTab(overview, tr("按 ID 统计", "By ID"))
+        self.pages.setTabToolTip(overview_index, tr(
+            "按 ID 和帧格式汇总次数、间隔与最新数据，双击一行查看时间流。",
+            "Count, interval and latest data by ID and format. Double-click a row for its timeline."))
         self.session = CanSession()
         self.summary = ()
         self.pages.currentChanged.connect(lambda index: self._render_groups() if index == 2 else None)
+        from app.ui.titlebar import ModeTabs
+        self.subpages = ModeTabs()
+        self.subpages.setDrawBase(False)
+        self.subpages.setExpanding(False)
+        self.subpages.setObjectName("canSubpages")
+        self.subpages.hide()
+        self.subpages.currentChanged.connect(self._select_subpage)
+        layout.addWidget(self.subpages)
         layout.addWidget(self.pages, 1)
-        layout.addWidget(self.detail)
         self.frames = self.session.frames
         self.filtered = deque()
         self.criteria = ()
@@ -316,6 +341,36 @@ class CanPanel(QtWidgets.QWidget):
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._refresh)
         self.timer.start(250)
+
+    def _select_subpage(self, index):
+        if index >= 0:
+            self.pages.setCurrentIndex(self.subpages.tabData(index))
+
+    def set_subpages(self, members):
+        tabs = self.subpages
+        same_group = [tabs.tabData(i) for i in range(tabs.count())] == members
+        with QtCore.QSignalBlocker(tabs):
+            while not same_group and tabs.count():
+                tabs.removeTab(0)
+            for index, page in enumerate(members):
+                title = self.pages.tabText(page).split("  ")[0]
+                tab = index if same_group else tabs.addTab(title)
+                if same_group and tabs.tabText(tab) != title:
+                    tabs.setTabText(tab, title)
+                tabs.setTabData(tab, page)
+                tabs.setTabToolTip(tab, self.pages.tabToolTip(page))
+                if page == self.pages.currentIndex():
+                    tabs.setCurrentIndex(tab)
+        tabs.setVisible(len(members) > 1)
+        if not same_group:
+            tabs.motion.stop()
+            tabs.previous = tabs.currentIndex()
+        elif tabs.previous != tabs.currentIndex():
+            tabs.animate_selection(tabs.currentIndex())
+        tabs.refresh_hover()
+        tabs.update()
+        for control in (self.device_order, self.reset_filter, self.export):
+            control.setVisible(self.pages.currentIndex() == 0)
 
     def apply_skin(self, skin):
         accent, surface, edge, background = skin
@@ -438,21 +493,20 @@ class CanPanel(QtWidgets.QWidget):
             return
         row = self.model.rows[index.row()]
         self.freeze.setChecked(True)
-        payload = row["data"].split()
-        lines = [f'#{row["seq"]}   {row["time"]}   ID 0x{row["id"]:X}   {row["bus"]}   '
-                 f'CH {row["channel"]}   DLC {row["dlc"]}   {row["length"]} B   '
-                 f'{display_value(6, frame_value(row, "direction"))}']
-        lines.extend(f"{i:02X}   " + " ".join(payload[i:i+16]) for i in range(0, len(payload), 16))
+        payload = bytes.fromhex(row["data"])
+        lines = [f'#{row["seq"]}   {row["time"]}', f'ID  0x{row["id"]:X}   {row["bus"]}',
+                 f'CH {row["channel"]}   DLC {row["dlc"]}   {row["length"]} B',
+                 str(display_value(6, frame_value(row, "direction"))), "EXT" if row["extended"] else "STD",
+                 "RTR" if row["remote"] else "DATA", ""]
+        lines.extend(f"{i:02X}   " + payload[i:i+8].hex(" ").upper() for i in range(0, len(payload), 8))
         if not row.get("anomaly"):
             lines.extend(f"{s['name']}   {s['value']:g} {s['unit']}" for s in decode(row, self.decoder))
         self.detail.setPlainText("\n".join(lines))
-        self.detail.show()
 
     def _freeze_table(self, paused):
         self.freeze.setText(tr("继续显示", "Resume view") if paused else tr("暂停显示", "Pause view"))
         if not paused:
             self.detail.clear()
-            self.detail.hide()
             self._refresh()
 
     def _latest(self):
@@ -474,7 +528,7 @@ class CanPanel(QtWidgets.QWidget):
                     self, "ID", "ID", [display_value(col, v) for v in values], 0, False)
                 if ok:
                     self.set_filter(col, int(value, 0))
-            menu.addAction(tr("选择 ID…", "Choose ID…"), choose)
+            menu.addAction(tr("选择 ID", "Choose ID"), choose)
         else:
             for v in values:
                 action = menu.addAction(display_value(col, v))
@@ -604,7 +658,9 @@ class CanPanel(QtWidgets.QWidget):
             self._start_helper("capture", self.devices.currentData(), *(self.rate_override or ()))
 
     def _handle_message(self, message):
-        if "error" in message:
+        if "tx" in message:
+            self.composer.finish(message["tx"], message["ok"], message.get("zero"))
+        elif "error" in message:
             self.reported_error = True
             self.status.setText(message["error"])
         elif "devices" in message:
@@ -615,6 +671,9 @@ class CanPanel(QtWidgets.QWidget):
                 self.devices.addItem(f"{self.adapter.label} · {index + 1}", index)
             if current is not None and current < count:
                 self.devices.setCurrentIndex(current)
+            elif count == 1:
+                # A placeholder keeps Qt at -1 even after inserting the only option.
+                self.devices.setCurrentIndex(0)
             self.status.setText(tr("发现 {} 个设备", "Found {} devices").format(count))
         elif "opened" in message:
             self.opened = True
@@ -633,6 +692,15 @@ class CanPanel(QtWidgets.QWidget):
 
     def _finished(self, operation, code, stopping, details):
         self.opened = False
+        if operation == "capture":
+            dji = self.motor_pages.get(":motor-dji")
+            if dji is not None:
+                dji.reset_jog()
+            dm = self.motor_pages.get(":motor-dm")
+            if dm is not None:
+                dm.request = None
+                dm.mode_at = 0
+                dm.notice.setText(tr("连接已结束，回读值为历史值。", "Disconnected. Readbacks are historical."))
         self.devices.setEnabled(True)
         self.scan.setEnabled(True)
         self.install.setEnabled(True)
@@ -653,6 +721,10 @@ class CanPanel(QtWidgets.QWidget):
     def _clear(self):
         self.freeze.setChecked(False)
         self.session.clear(self.opened)
+        self.detail.clear()
+        dm = self.motor_pages.get(":motor-dm")
+        if dm is not None:
+            dm.configure()
         for page in self.motor_pages.values():
             page.reset()
         self.filtered.clear()
@@ -665,6 +737,10 @@ class CanPanel(QtWidgets.QWidget):
         self.dirty = True
 
     def add_frame(self, row):
+        dm = self.motor_pages.get(":motor-dm")
+        if dm is not None and dm.request:
+            from app.plugins.motor_sidebar import receive
+            receive(dm, row)
         row = self.session.append(row, self.nominal, self.data_rate)
         if self.criteria:
             if self.filtered and self.filtered[0]["seq"] < self.frames[0]["seq"]:
@@ -695,6 +771,18 @@ class CanPanel(QtWidgets.QWidget):
         if self.load_chart is not None:
             self.load_chart.sample(time.monotonic(), busy, self.opened)
         status["decoder"] = self.decoder_name.text() if self.decoder else None
+        profiles = []
+        for page in self.motor_pages.values():
+            info = dict(model=page.model.currentText(), motor_id=page.motor.value(),
+                        rx_id=page.address.value(), origin="user_configuration")
+            if page.dm:
+                info["display_ranges"] = [f.value() for f in page.limits]
+                info["registers"] = {page.registers.item(i, 1).text(): page.registers.item(i, 2).text()
+                                     for i in range(page.registers.rowCount()) if page.registers.item(i, 2)}
+            else:
+                info.update(ratio=page.ratio.value(), reverse=page.reverse.isChecked())
+            profiles.append(info)
+        status["profiles"] = profiles
         self.summary = self.session.publish(status, self.decoder)
         self._render_groups()
         if not self.isVisible():
@@ -724,6 +812,75 @@ class CanPanel(QtWidgets.QWidget):
         elif anchor and self.model.rows:
             from bisect import bisect_left
             bar.setValue(bisect_left(self.model.rows, anchor, key=lambda r: r["seq"]))
+
+    def show_report(self):
+        self._refresh()
+        result = self.read_can("/can/analysis", {})
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(tr("总线分析 · 只读快照", "Bus analysis · read-only"))
+        dialog.resize(740, 460)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        flags = {
+            "silent_after_periodic_rx": tr("周期信号静默", "Silent after periodic RX"),
+            "time_reversal": tr("时间倒序", "Reversed time"),
+            "arrival_gap": tr("间隔突增", "Arrival gap"),
+            "variable_length": tr("长度变化", "Variable length"),
+            "high_estimated_load": tr("估算负载较高", "High estimated load"),
+            "adapter_queue_drops": tr("接收队列有丢弃", "Receive queue drops"),
+            "offline_snapshot": tr("已离线，显示历史", "Offline history"),
+            "invalid_frames": tr("存在异常帧", "Invalid frames"),
+            "no_recent_frames": tr("超过 1 秒无新帧", "No new frame for over 1 s"),
+            "no_valid_rx_in_window": tr("窗口内无接收数据帧", "No RX data frames"),
+        }
+        layout.addWidget(QtWidgets.QLabel(self.stats.text()))
+        status = tr("最近 {} 帧，最多显示 64 个接收 ID", "Latest {} frames, up to 64 RX IDs").format(result["window"])
+        layout.addWidget(QtWidgets.QLabel(" · ".join([status]+[flags[k] for k in result["warnings"]])))
+        table = QtWidgets.QTableWidget(len(result["groups"]), 6)
+        table.setHorizontalHeaderLabels(["ID", tr("样本", "Count"), tr("中位 ms","Median ms"),
+                                         tr("最长 ms","Max ms"), tr("距今 ms","Age ms"), tr("观察","Observations")])
+        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().hide()
+        table.horizontalHeader().setStretchLastSection(True)
+        for i, group in enumerate(result["groups"]):
+            values = [("EXT " if group["extended"] else "") + f'0x{group["id"]:X}', group["count"],
+                      group["median_ms"], group["max_ms"], group["age_ms"],
+                      " · ".join(flags[k] for k in group["flags"]) or "—"]
+            for j, value in enumerate(values):
+                cell = QtWidgets.QTableWidgetItem("—" if value is None else f"{value:.3f}" if isinstance(value, float) else str(value))
+                cell.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                table.setItem(i, j, cell)
+        layout.addWidget(table)
+        if result["findings"]:
+            reasons = {
+                "shared_configured_rx": tr("多个配置共用 RX，核实来源", "Shared configured RX, verify mapping"),
+                "format_or_id_mismatch": tr("有同 ID 报文，请核对格式和电机编号", "Check format and motor number"),
+                "rx_not_in_window": tr("近期未见此 RX，核对反馈 ID 和缓存范围", "No RX in window, check ID and history"),
+                "stale_feedback": tr("反馈超过 1 秒未更新", "Feedback older than 1 s"),
+                "unexpected_status": tr("状态码异常，核对协议", "Unexpected status, check protocol"),
+                "range_mismatch": tr("本地量程与回读不符", "Local range mismatch"),
+                "dm_status": tr("反馈状态", "Reported status"),
+            }
+            from app.plugins.motor_protocol import FAULTS
+            findings = QtWidgets.QPlainTextEdit()
+            findings.setReadOnly(True)
+            findings.setMaximumHeight(130)
+            for item in result["findings"]:
+                ev = item["evidence"]
+                detail = ""
+                if item["code"] == "dm_status":
+                    detail = tr(*FAULTS.get(ev["status"], ("未知", "Unknown"))) + f' (0x{ev["status"]:X})'
+                if item["code"] == "range_mismatch":
+                    detail = f'{ev["register"]} {ev["display"]} / {ev["readback"]}'
+                seq = f'#{item["seq"]}' if item["seq"] else ""
+                findings.appendPlainText(f'{item["model"]} · ID {item["motor_id"]} · RX 0x{item["rx_id"]:X} {seq}  '
+                                         f'{reasons[item["code"]]} {detail}')
+            layout.addWidget(findings)
+        note = QtWidgets.QLabel(tr("按主机接收时间统计。间隔异常或长度变化不能单独证明 ID 冲突或丢帧。AI 可读取 /can/analysis。",
+                                  "Host arrival timing alone cannot prove ID conflicts or losses. AI endpoint: /can/analysis."))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        dialog.exec()
+        dialog.deleteLater()
 
     def read_can(self, path, query):
         return dict(self.session.read_can(path, query), enabled=self.mounted,

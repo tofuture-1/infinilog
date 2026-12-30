@@ -203,31 +203,82 @@ class ConnectionLamp(QtWidgets.QWidget):
         p.drawEllipse(QtCore.QRectF(4, 4, 9, 9))
 
 
+class CardHeader(QtWidgets.QWidget):
+    """Common sizing and theme hook for all workspace card toolbars."""
+
+    def __init__(self, layout_type=QtWidgets.QHBoxLayout):
+        super().__init__()
+        self.setObjectName("plotHeader")
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(24)
+        layout = layout_type(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+
+
 class CardAction(QtWidgets.QToolButton):
     """Keep the hit target fixed while enlarging the glyph."""
     def __init__(self):
         super().__init__()
         self.setObjectName("plotAction")
-        self.zoom = QtCore.QPropertyAnimation(self, b"iconSize", self)
+        self.setFixedSize(26, 23)
+        self.setIconSize(QtCore.QSize(16, 16))
+        self.setStyleSheet("QToolButton { padding: 0; border-radius: 5px; }")
+        self.zoom = QtCore.QVariantAnimation(self)
+        self.zoom.valueChanged.connect(lambda _: self.update())
         self.zoom.setDuration(120)
         self.zoom.setStartValue(QtCore.QSize(16, 16))
-        self.zoom.setEndValue(QtCore.QSize(19, 19))
+        self.zoom.setEndValue(QtCore.QSize(18, 18))
         self.hint = QtCore.QTimer(self)
         self.hint.setSingleShot(True)
         self.hint.timeout.connect(self.show_hint)
 
+    def paintEvent(self, event):
+        # Never animate iconSize: QToolButton invalidates its layout on every tick.
+        option = QtWidgets.QStyleOptionToolButton()
+        self.initStyleOption(option)
+        option.icon = QtGui.QIcon()
+        painter = QtGui.QPainter(self)
+        if self.isEnabled():
+            self.style().drawComplexControl(QtWidgets.QStyle.ComplexControl.CC_ToolButton,
+                                            option, painter, self)
+            size = self.zoom.currentValue() or self.iconSize()
+        else:
+            painter.setOpacity(.30)
+            size = self.iconSize()
+        box = QtCore.QRect(QtCore.QPoint(), size)
+        box.moveCenter(self.rect().center())
+        self.icon().paint(painter, box)
+        painter.end()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.Type.EnabledChange and not self.isEnabled():
+            self.hint.stop()
+            self.zoom.stop()
+            self.setIconSize(self.zoom.startValue())
+
+    def event(self, event):
+        if event.type() == QtCore.QEvent.Type.ToolTip and not self.isEnabled():
+            return True
+        return super().event(event)
+
     def show_hint(self):
-        if self.isVisible() and self.underMouse() and self.toolTip() and not self.isDown():
+        if self.isEnabled() and self.isVisible() and self.underMouse() and self.toolTip() and not self.isDown():
             QtWidgets.QToolTip.showText(self.mapToGlobal(self.rect().bottomLeft()),
                                         self.toolTip(), self, self.rect(), 7000)
 
     def enterEvent(self, event):
         super().enterEvent(event)
+        if not self.isEnabled():
+            return
         self.hint.start(450)
         self.zoom.setDirection(QtCore.QAbstractAnimation.Direction.Forward)
         self.zoom.start()
 
     def leaveEvent(self, event):
+        if not self.isEnabled():
+            return super().leaveEvent(event)
         self.hint.stop()
         self.zoom.setDirection(QtCore.QAbstractAnimation.Direction.Backward)
         self.zoom.start()
@@ -293,7 +344,7 @@ class ActivityButton(QtWidgets.QToolButton):
             p.drawEllipse(QtCore.QRectF(self.rect()).center(), 8.7, 8.7)
         p.setPen(QtGui.QPen(color, 1.4, QtCore.Qt.PenStyle.SolidLine,
                             QtCore.Qt.PenCapStyle.RoundCap, QtCore.Qt.PenJoinStyle.RoundJoin))
-        p.translate(self.width()/2, self.height()/2)
+        p.translate(19 if self.icon_name == "projects" else self.width()/2, self.height()/2)
         scale = self.zoom.currentValue() or 1.0
         p.scale(scale, scale)
         p.translate(-7.7, -8.3) if self.icon_name == "extensions" else p.translate(-9, -9)
@@ -456,6 +507,19 @@ def plot_action_icon(action, ink="#b7c9e2"):
     pen = QtGui.QPen(QtGui.QColor(ink), 1.5)
     pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
     painter.setPen(pen)
+    if action in ("search", "copy", "clear"):
+        if action == "search":
+            painter.drawEllipse(QtCore.QRectF(2, 2, 9, 9))
+            painter.drawLine(10, 10, 14, 14)
+        elif action == "copy":
+            painter.drawRoundedRect(QtCore.QRectF(5, 5, 9, 9), 1, 1)
+            painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x,y) for x,y in ((2,10),(2,2),(10,2))]))
+        else:
+            painter.drawLine(2, 4, 14, 4)
+            painter.drawLine(6, 2, 10, 2)
+            painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x,y) for x,y in ((4,4),(5,14),(11,14),(12,4))]))
+        painter.end()
+        return QtGui.QIcon(pixmap)
     if action == "more":
         painter.setBrush(pen.color())
         for y in (3,8,13):

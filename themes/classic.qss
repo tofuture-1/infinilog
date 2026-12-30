@@ -241,8 +241,6 @@ QMenu {
     border: 1px solid #2a3a4b;
     padding: 4px;
 }
-QMenu::item { padding: 4px 18px 4px 8px; }
-QMenu::item:selected { background: #1f3a5a; }
 QCheckBox#chanMenuCheck {
     background: transparent;
     border: none;

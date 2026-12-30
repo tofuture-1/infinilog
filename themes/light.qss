@@ -14,7 +14,7 @@ QTabBar#modeTabs::tab:selected, QTabWidget#utilityTabs QTabBar::tab:selected,
 QTabBar::tab:selected, QToolButton:checked, QPushButton:checked, QPushButton#primary {
     background: #779FDF; color: white;
 }
-QPushButton:hover, QToolButton:hover, QMenu::item:selected {
+QPushButton:hover, QToolButton:hover {
     background: @edge; color: #15253b;
 }
 
@@ -32,5 +32,5 @@ QCheckBox::indicator:checked { background: #779FDF; border-color: #779FDF; }
 QPushButton:disabled, QToolButton:disabled, QComboBox:disabled, QLineEdit:disabled {
     background: #e8eef5; color: #64748b; border-color: @edge;
 }
-QMenu::item:selected, QComboBox QAbstractItemView::item:selected { background: #dbe9fa; color: #153b70; }
+QComboBox QAbstractItemView::item:selected { background: #dbe9fa; color: #153b70; }
 QHeaderView::section { background: @surface; color: #253752; border: 1px solid @edge; }

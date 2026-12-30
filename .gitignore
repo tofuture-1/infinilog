@@ -70,3 +70,8 @@ dist/
 /.extensions/
 /AI-recordings/
 /projects/
+
+*.sent.json
+
+# Local development assistants
+/.agents/

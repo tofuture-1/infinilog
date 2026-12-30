@@ -26,11 +26,20 @@ def normalized(spec):
         raise ValueError("Expected source object")
     kind = spec.get("kind")
     if kind == "math":
-        return dict(kind=kind, a=number(spec.get("a"), 0, 31, True),
+        result = dict(kind=kind, a=number(spec.get("a"), 0, 31, True),
                     b=number(spec.get("b", -1), -1, 31, True),
                     scale=number(spec.get("scale", 1), -1e6, 1e6),
                     offset=number(spec.get("offset", 0), -1e9, 1e9),
                     unit=str(spec.get("unit",""))[:12])
+        name = str(spec.get("name") or "").strip()[:32]
+        if name:
+            result["name"] = name
+        color = str(spec.get("color") or "")
+        if len(color) == 7 and color.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in color[1:]):
+            result["color"] = color
+        if spec.get("display") == "bar":
+            result["display"] = "bar"
+        return result
     if kind == "signal":
         f = validate_decoder({"version":1, "signals":[spec.get("signal")]})[0]
         return dict(kind="signal",signal=f.copy(),rx=f["id"],field=0,motor=0)
@@ -52,6 +61,8 @@ def normalized(spec):
 
 def label(s):
     if s["kind"] == "math":
+        if s.get("name"):
+            return f"{s['name']} {s['unit']}".strip()
         sub = f"−CH{s['b']+1}" if s["b"] >= 0 else ""
         text = f"CH{s['a']+1}{sub}"
         if s["scale"] != 1:

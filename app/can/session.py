@@ -91,7 +91,10 @@ class CanSession:
         snapshot = self.snapshot
         status, frames, counts = snapshot[:3]
         result = dict(status,source="can",endpoint=path)
-        if path == "/can/summary":
+        if path == "/can/analysis":
+            from app.can.analysis import analyze
+            result.update(analyze(status, frames))
+        elif path == "/can/summary":
             result["groups"] = snapshot[3] if len(snapshot)>3 else ()
         elif path == "/can/statistics":
             result["ids"] = [dict(id=key[0],extended=key[1],count=n) for key,n in counts]

@@ -8,7 +8,7 @@ def contributions():
         ":motor-dm": dict(id=":motor-dm", kind="analysis", version="1.0.0", bundled=True,
             name=tr("达妙电机调试", "DM motor"), description=tr("MIT 反馈、量程与温度曲线", "MIT readings, ranges and temperature trends")),
         ":motor-dji": dict(id=":motor-dji", kind="analysis", version="1.0.0", bundled=True,
-            name=tr("DJI 电机调试", "DJI motor"), description=tr("转子反馈与 C 板调参模板", "Rotor telemetry and C-board tuning templates")),
+            name=tr("DJI 电机调试", "DJI motor"), description=tr("M2006、M3508、GM6020 的 CAN 反馈与单次点动", "CAN feedback and single pulses for M2006, M3508 and GM6020")),
         ":can": dict(id=":can", kind="workbench", version="1.0.0", bundled=True,
                      name=tr("CAN 工作台", "CAN workbench"),
                      description=tr("帧列表、筛选、ID 聚合与导出。停用时保留本次会话数据。", "Frames, filters, ID summary and export. Session data survives deactivation.")),
@@ -70,6 +70,9 @@ class CanWorkbench:
                 page = panel.motor_pages.pop(key)
                 page.timer.stop()
                 panel.pages.removeTab(panel.pages.indexOf(page))
+                page.controls.deleteLater()
                 page.deleteLater()
         if not enabled or not panel.adapter:
             panel._refresh()
+        if hasattr(main, "workspace_strip") and main.workbench_tabs.currentIndex() == 1:
+            main.workspace_strip.sync_can()

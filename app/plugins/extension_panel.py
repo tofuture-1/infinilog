@@ -94,6 +94,7 @@ class ExtensionPanel(QtWidgets.QWidget):
         self.info = QtWidgets.QLabel()
         self.info.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.info.setWordWrap(True)
+        self.info.hide()
         col.addWidget(self.info)
         actions = QtWidgets.QHBoxLayout()
         col.addLayout(actions)
@@ -190,7 +191,8 @@ class ExtensionPanel(QtWidgets.QWidget):
         new = self.store.available.get(key)
         item = current or new
         self.details_btn.setVisible(bool(item))
-        self.info.setText(info(item)[1] if item else tr("没有匹配项", "No matches"))
+        self.info.setText(tr("没有匹配项", "No matches"))
+        self.info.setVisible(not item)
         self.open_plugin.setVisible(bool(current and current["kind"] == "component" and self.main.extension_active(key)))
         self.activate.setVisible(bool(current))
         self.activate.setText(tr("停用", "Disable") if self.main.extension_active(key) else tr("启用", "Enable"))
@@ -216,9 +218,7 @@ class ExtensionPanel(QtWidgets.QWidget):
         if not item:
             return
         title, body = info(item)
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle(tr("插件详情", "Plugin details"))
-        dialog.resize(510, 390)
+        dialog = QtWidgets.QWidget()
         col = QtWidgets.QVBoxLayout(dialog)
         heading = QtWidgets.QLabel()
         heading.setTextFormat(QtCore.Qt.TextFormat.PlainText)
@@ -243,29 +243,72 @@ class ExtensionPanel(QtWidgets.QWidget):
                 col.addLayout(row)
             steps = tr("点击「应用主题」后全局生效。选择其他主题即可切换。", "Apply globally. Select another theme here to switch.")
             rights = tr("只修改配色与控件样式，不访问设备。", "Style only. No device access.")
-        elif item["kind"] in ("workbench", "adapter"):
+        elif item["kind"] == "workbench":
+            steps = tr("从顶栏选择 INFINICAN。左侧连接页管理设备，帧列表按接收顺序查看明细。「按 ID 统计」每组只保留一行，双击可回到对应的时间流。需要其他页面时可独立启用负载或数据插件。",
+                       "Select INFINICAN in the title bar. Connection options appear on the left. Frames shows events in order. By ID groups them into rows. Double-click a row for the timeline. Additional pages come from plugins.")
+            rights = tr("与串口独立，切换页面不停止采集。设备访问由适配器提供。", "Independent from serial. Switching views keeps capture running. Adapters provide device access.")
+        elif item["kind"] == "adapter":
             steps = tr("启用工作台和达妙适配器后，打开 INFINICAN，选择设备并开始分析。停用前须停止采集。", "Enable both plugins, open INFINICAN and choose a device. Stop capture before disabling.")
-            rights = tr("读取设备帧，独立于串口采集。停用工作台会暂停其所有子插件。", "Receives frames independently of serial. Disabling the workbench suspends its plugins.")
+            rights = tr("独立收帧，手动确认后可发送单帧。停用工作台会暂停其所有子插件。", "Receives frames and supports manually confirmed single sends. Disabling the workbench suspends its plugins.")
+        elif key in (":motor-dm", ":motor-dji"):
+            page = tr("达妙电机", "DM motor") if key == ":motor-dm" else tr("DJI 电机", "DJI motor")
+            steps = tr("在插件中启用 CAN 工作台，进入 INFINICAN → 数据解析 → {}。选择读数卡片后，点击「加入波形」选择工作区图卡。在 INFINILOG 中缩放、对比或查看历史。「趋势 CSV」单独导出本页缓存。",
+                       "Enable the CAN workbench and open INFINICAN → Data views → {}. Select a reading and use Add to plot to compare it in INFINILOG. Trend CSV exports this page’s cached readings.").format(page)
+            rights = tr("使用工作台已有数据。切换页面不会自动发送指令，导出文件由你指定保存位置。",
+                        "Uses workbench data. Switching pages sends no commands. You choose the export destination.")
+            if key == ":motor-dm":
+                steps += tr(" 在中央选择参数行，在右栏逐项读取。核实反馈地址与 ID 后，读取 PMAX、VMAX、TMAX 可更新本地量程。使能前先核对 CTRL_MODE。", " Select a row and read it from the right pane. Verify ID and RX. Read PMAX, VMAX and TMAX for local scaling. Check CTRL_MODE before enabling.")
+                rights = tr("读取参数和 MIT 使能、失能均会发送报文，每次需要手动确认。", "Register reads and MIT enable/disable require manual send confirmation.")
+            else:
+                steps += tr(" 先核对型号、ID 和减速比。手动检查记录角度变化和峰值转速。点动仅限隔离的单台空载电机。", " Verify the model, ID and ratio. The manual check tracks angle change and peak speed. Pulses are for one isolated unloaded motor only.")
+                rights = tr("手动转动检查只读。单次点动写入整个指令组并请求归零，不能作为紧急停止。", "Manual checks are read-only. A pulse writes the entire group and requests zero. It is not an emergency stop.")
         elif item["kind"] == "analysis":
-            steps = tr("启用后打开 INFINICAN → 总线负载。停用时释放图表资源，重新启用从当前时间开始。", "Enable, then open INFINICAN → Bus load. Re-enabling starts fresh.")
+            steps = tr("在 INFINICAN → 总线统计 → 总线负载查看最近 60 秒的估算占用率，用于区分短时峰值和持续高负载。停用后释放图表资源，再次启用从当前时间开始。", "INFINICAN → Statistics → Bus load shows estimated utilization over 60 seconds. Compare short peaks with sustained traffic. Re-enabling starts fresh.")
             rights = tr("只读总线统计，不访问设备。", "Read-only statistics.")
         elif item["kind"] == "component":
             steps = tr("启用后打开左侧「组件」，双击图卡添加或拖至波形边缘分屏。通过图卡的 ⋯ 绑定通道。停用后布局保留，再次启用即可恢复。", "Enable, then add from Widgets and bind channels via ⋯. Disabling retains the layout.")
             rights = (tr("发送前须手动启用控制，重新启用插件不会恢复发送授权。", "Sending needs manual arming after reactivation.")
                       if key == ":controls" else tr("只读通道，不发送指令。", "Read-only channel access."))
         else:
-            steps = tr("启用后打开 INFINICAN → ID 聚合，选择匹配帧。请核对设备 ID、帧布局和量程。停用可恢复原始数据。", "Open CAN → ID summary and check ID, layout and scaling. Disable for raw data.")
+            steps = tr("启用后打开 INFINICAN → 总线统计 → 按 ID 统计，选择匹配帧。请核对设备 ID、帧布局和量程。停用可恢复原始数据。", "Open CAN → Statistics → ID summary and check ID, layout and scaling. Disable for raw data.")
             rights = tr("只读解析接收帧，不向设备发送指令。", "Decodes received frames only.")
         detail = QtWidgets.QTextBrowser()
-        detail.setPlainText(body + "\n\n" + tr("使用方法", "Usage") + "\n" + steps + "\n\n" +
-                            tr("权限范围", "Permissions") + "\n" + rights + "\n\n" +
-                            (f"ID   {key[1:]}" if key in self.local_skins or key in self.main.components.builtins else f"ID   {key}     API   1\nSHA-256   {item['sha256']}"))
+        from html import escape
+        sections = [(tr("使用方法", "Usage"), steps), (tr("权限范围", "Permissions"), rights)]
+        if key.startswith(":"):
+            contract = tr("随应用分发的内置模块，接口由主程序维护。不能用本地 .ilog 安装同等权限的代码。", "Bundled module maintained by the host. A local .ilog cannot install executable modules.")
+        elif key.startswith("@"):
+            contract = tr("本地配色文件，使用主题导入导出，不含可执行代码。", "Local colors imported as theme data. No executable code.")
+        else:
+            contract = tr("数据插件 API 1 · 类型 {}。安装时校验版本、字段和 SHA-256。参见使用说明中的插件格式。", "Data plugin API 1 · {}. Version, fields and SHA-256 are verified. See the manual for the package format.").format(item["kind"])
+        if item["kind"] == "component" and not key.startswith(":"):
+            if key in self.store.installed:
+                try:
+                    meter = verify(item, self.store.payload(item))
+                except (OSError, ValueError, RecursionError):
+                    summary = tr("本地文件校验失败，请重新安装。", "Local verification failed. Reinstall this meter.")
+                else:
+                    shape = tr("条形", "Bar") if meter["style"] == "bar" else tr("圆弧", "Arc")
+                    color = meter.get("color", tr("跟随主题", "Theme accent"))
+                    summary = tr("{} · 范围 {} 至 {} {} · 保留 {} 位小数 · {}",
+                                 "{} · Range {} to {} {} · {} decimal places · {}").format(
+                        shape, meter["min"], meter["max"], meter["unit"], meter["precision"], color)
+                sections.insert(0, (tr("仪表参数", "Meter parameters"), summary))
+            contract += tr(" 仪表绑定一个数值通道。style 可选 bar 或 arc，min 和 max 定义量程，precision 为 0–6，unit 是单位，color 可选 #RRGGBB。示例见 examples/build_meter.py。",
+                           " Bind one numeric channel. Use bar or arc for style, min and max for the range, precision from 0 to 6, unit for units and optional #RRGGBB color. See examples/build_meter.py.")
+        elif item["kind"] == "theme" and not key.startswith("@"):
+            contract += tr(" accent、surface、edge、plot 分别控制强调色、面板、边框与绘图区。可选 radius 为 0–14，padding 为 0–8。",
+                           " Set accent, surface, edge and plot colors. Optional radius ranges from 0 to 14 and padding from 0 to 8.")
+        sections.append((tr("插件接口", "Plugin interface"), contract))
+        detail.setHtml("<p>" + escape(body) + "</p>" + "".join(
+            f"<h3>{escape(name)}</h3><p>{escape(text)}</p>" for name, text in sections
+        ) + f"<hr><p>ID　{escape(key.lstrip(':'))}</p>")
+        detail.document().setDocumentMargin(16)
         col.addWidget(detail)
         close = QtWidgets.QPushButton(tr("关闭", "Close"))
-        close.clicked.connect(dialog.accept)
+        close.clicked.connect(self.main._close_plugin_details)
         col.addWidget(close)
-        dialog.exec()
-        dialog.deleteLater()
+        self.main._open_plugin_details(dialog)
 
     def run(self, action, item=None, data=None):
         try:
